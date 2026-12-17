@@ -208,3 +208,6 @@ Checked against doc 18 section 4:
 - DEMO3 (remote devices through Xross): not applicable in this repo round (first round forbids Xross production changes).
 - SLIM: markers 0 in cua products, plist strings per profile, binary sizes, cold start/RSS for the Rust host recorded; still unreported: signed install size and process counts for the Swift products.
 Doc 18 also asks for the baselines `cargo test --workspace` (done), `swift test` (done), and `(cd bindings/ts && node --test ...)` (re-run: 6 tests pass).
+
+### Typed host dir in the Sample: PASS (2026-12-17)
+Clipboard paste (`clipboard_write` + cmd+v) enters text into the SwiftUI field where AX `set_value` does not commit. With a synthetic `monio-host --approve all` in `/Volumes/Portable2TB/tmp/mh`, pasting that path and clicking "Use host" made the Video source list show `Host: FixtureOne` and `Host: FixtureTwo` next to the camera and the test pattern. First connect to a host dir on an external volume triggers a macOS "access files on a removable volume" prompt for MonioSample (answered by the owner). Host stopped by pid afterwards.
