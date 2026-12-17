@@ -62,5 +62,48 @@ MCP (`monio mcp --tools ...`, off until named):
 Not verified: the fragmented MP4/M4A readability question (design 05 section 2.5), the TCC attribution of a recording
 helper, a real recording of any window, and Windows or Linux.
 
+## Restart and versions (protocol 0.2)
+Host identity:
+- Every host process has a random `hostId` (16 hex, equal to `hostEpoch`). It is in the hello result, `host.describe`,
+  `host.health` and every `session.open` result. A restarted host is a new process with a new socket, a new token (unless
+  the embedder passes the same one over `--token-fd`) and a new `hostId`.
+- Every id the host hands out is scoped to that process: `<hostId>.<rest>` for sessions, target refs, subscriptions,
+  data-channel tickets and element tokens (`<hostId>.<snapshot>:<i>`). Recording ids are random per recording.
+- A later host process refuses any of them with code `stopped` + reason `hostRestarted` (not retryable,
+  `nextAction: session.open`). It never re-binds, never acts on them, and never answers a bare `notFound`. The same
+  refusal applies to a request whose `hostId` field pins another process (including `host.hello`, which then closes
+  the connection) and to a `recordingId` this process never returned that names a recording an earlier host left in
+  the recordings directory. Ids of no host-scoped form keep their old refusals.
+- The only way back is a new connection and a new `session.open` (the policy and approvals run again).
+
+Clients:
+- Rust: `Client::host_id()`, `Client::connect_pinned(dir, name, host_id)`, `ClientError::is_host_restarted()`.
+  `open_session*` sends `hostId` and `protocolVersion`. `HostHandle::restart()` invalidates every client it connected
+  BEFORE killing the old child, so their next call fails `hostRestarted` (also when the call races the restart), and
+  emits `HostEvent::Restarted { generation }` once, after the new child is ready (`HostHandle::on_event`).
+- MCP (`monio mcp`): the server binds to the first host process it opens a session on. When that host dies and
+  another one serves the runtime dir, every tool call answers a tool error `{"code":"stopped","reason":"hostRestarted"}`
+  until the MCP process itself is restarted; it never opens a session on the new host with the old selection. While no
+  host runs at all, calls fail with a transport error (not `hostRestarted`); the first call after a new host appears
+  latches `hostRestarted`.
+
+Versions:
+- The host speaks `protocolVersion` `0.2` and serves clients from `minClientVersion` `0.1` (both in hello and
+  `host.describe`; `session.open` returns the negotiated `protocolVersion` plus `hostProtocolVersion`).
+- `host.hello` with another major is refused (`versionMismatch`, reason `versionMismatch`, connection closed).
+- `session.open` checks the client version before any capability: `protocolVersion` (`"major.minor"`, optional; else
+  the hello version) with another major, or older than `minClientVersion`, is `unsupported` + reason
+  `versionMismatch` and grants nothing. A malformed `protocolVersion` is `badRequest` + `badParams`.
+- A NEWER minor is served at the host's minor: unknown params are ignored, and unknown capability names are denied
+  with reason `unknownCapability` (never granted). A client of the same or an older minor that names an unknown
+  capability is still refused with `badRequest`.
+- The Rust client refuses a host whose `minClientVersion` is newer than itself (`unsupported` + `versionMismatch`,
+  before any session) and exposes `Client::host_version()`. MCP protocol negotiation stays rmcp's.
+
+Orphans: a host started with `--token-fd` exits when its parent (the embedder) dies (polled every 500 ms;
+`--no-parent-watch` disables it). A host started WITHOUT `--token-fd` is not watched: it keeps running and serving its
+runtime dir after its parent is SIGKILLed and must be stopped explicitly (or, once it exists, started with
+`--exit-when-parent-dies`). Tests: `host/tests/restart_{ids,client,version,mcp,orphan,record}.rs`.
+
 ## Not verified
 Whether macOS attributes a spawned child's permission to the embedder or to the helper (design 19 test T1, must be run first); embedding in Xross itself (round 1 does not touch Xross); Windows and Linux hosts.
