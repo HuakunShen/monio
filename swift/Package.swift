@@ -60,6 +60,9 @@ let package = Package(
     // Permission checks ported from Xross (PERM-1): free status reads, explicit requests, presentation, stale-grant identity. No UI.
     .library(name: "MonioPermissionKit", targets: ["MonioPermissionKit"]),
     .executable(name: "monio-permissions", targets: ["MonioPermissionsCLI"]),
+    // Glass and material design kit for Studio and demo apps (UI-1), and its gallery window.
+    .library(name: "MonioDesignKit", targets: ["MonioDesignKit"]),
+    .executable(name: "monio-design-gallery", targets: ["MonioDesignGallery"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -104,5 +107,8 @@ let package = Package(
     .target(name: "MonioPermissionKit", exclude: ["README.md"]),
     .executableTarget(name: "MonioPermissionsCLI", dependencies: ["MonioPermissionKit"]),
     .testTarget(name: "MonioPermissionKitTests", dependencies: ["MonioPermissionKit"]),
+    .target(name: "MonioDesignKit", exclude: ["README.md"]),
+    .executableTarget(name: "MonioDesignGallery", dependencies: ["MonioDesignKit"]),
+    .testTarget(name: "MonioDesignKitTests", dependencies: ["MonioDesignKit"]),
   ]
 )
