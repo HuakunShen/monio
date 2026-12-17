@@ -53,9 +53,9 @@ fn main() {
             }
             "--require-challenge" => require_challenge = true,
             "--approval-cmd" => {
-                approval_cmd = a.next().filter(|c| !c.is_empty());
+                approval_cmd = a.next().filter(|c| c.starts_with('/'));
                 if approval_cmd.is_none() {
-                    eprintln!("--approval-cmd needs the path of an approver program");
+                    eprintln!("--approval-cmd needs the ABSOLUTE path of an approver program");
                     std::process::exit(2);
                 }
             }

@@ -33,7 +33,12 @@ pub fn sanitize_label(l: &str) -> String {
 /// cannot stack dialogs); `timeout` bounds how long a session open can be held by the user's answer.
 pub fn command_policy(approver: PathBuf, timeout: Duration) -> SessionPolicy {
     let gate = Arc::new(Mutex::new(()));
+    // A relative path would resolve through PATH; refuse it (deny everything).
+    let absolute = approver.is_absolute();
     Arc::new(move |label: &str, requested: &[String]| -> Vec<String> {
+        if !absolute {
+            return vec![];
+        }
         let _one_at_a_time = gate.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(mut child) = Command::new(&approver)
             .arg(sanitize_label(label))
@@ -71,6 +76,8 @@ pub fn command_policy(approver: PathBuf, timeout: Duration) -> SessionPolicy {
         if !ok {
             return vec![]; // do not wait for the reader: nothing it read can be trusted
         }
+        // Exit 0 but a descendant may still hold stdout: kill the group so the reader cannot block the gate.
+        unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
         let text = reader.join().unwrap_or_default();
         serde_json::from_str::<serde_json::Value>(text.trim())
             .ok()

@@ -33,6 +33,7 @@ final class Approver: NSObject, NSWindowDelegate {
   let window: NSWindow
   var boxes: [(String, NSButton)] = []
   var decided = false
+  var allowButton: NSButton?
 
   override init() {
     let w: CGFloat = 520, rowH: CGFloat = 30
@@ -66,15 +67,18 @@ final class Approver: NSObject, NSWindowDelegate {
       y -= rowH
     }
     let allow = NSButton(title: GuideText.t("Allow", "允许"), target: self, action: #selector(allowClicked))
-    allow.keyEquivalent = "\r"
+    allow.isEnabled = false  // a stray Return/click right as the dialog appears must not grant anything
+    self.allowButton = allow
     allow.frame = NSRect(x: w - 24 - 100, y: 18, width: 100, height: 32)
     let deny = NSButton(title: GuideText.t("Deny", "拒绝"), target: self, action: #selector(denyClicked))
-    deny.keyEquivalent = "\u{1b}"
+    deny.keyEquivalent = "\r"  // Return = Deny; there is no default-allow key
     deny.frame = NSRect(x: w - 24 - 100 - 112, y: 18, width: 100, height: 32)
     root.addSubview(allow)
     root.addSubview(deny)
     window.center()
   }
+
+  func armAllow() { allowButton?.isEnabled = true }
 
   @objc func allowClicked() {
     decided = true
@@ -93,6 +97,7 @@ MainActor.assumeIsolated {
   let a = Approver()
   a.window.makeKeyAndOrderFront(nil)
   app.activate(ignoringOtherApps: true)
+  Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { _ in MainActor.assumeIsolated { a.armAllow() } }
   let secs = Double(ProcessInfo.processInfo.environment["MONIO_APPROVER_TIMEOUT"] ?? "") ?? 55
   Timer.scheduledTimer(withTimeInterval: secs, repeats: false) { _ in exit(1) }
   withExtendedLifetime(a) { app.run() }
