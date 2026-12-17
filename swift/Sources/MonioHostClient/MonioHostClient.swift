@@ -1,0 +1,272 @@
+// Swift client of monio-host: 4-byte big-endian length framing, JSON-RPC 2.0 over a unix socket.
+// Port of bindings/ts/src/index.ts (handshake, private-endpoint check, data channel). Foundation + CryptoKit only.
+import Foundation
+import CryptoKit
+#if canImport(Darwin)
+import Darwin
+#endif
+
+public let monioProtocolMajor = 0
+let maxControlFrame = 256 * 1024
+
+public struct MonioHostError: Error, CustomStringConvertible {
+  public let code: String
+  public let stage: String
+  public let message: String
+  public let retryable: Bool
+  public var description: String { "\(code) at \(stage): \(message)" }
+}
+
+public enum MonioHostClientError: Error, Equatable, CustomStringConvertible {
+  case untrustedEndpoint(String)
+  case io(String)
+  case protocolViolation(String)
+  case authFailed(String)
+  public var description: String {
+    switch self {
+    case .untrustedEndpoint(let m): return "untrusted host endpoint: \(m)"
+    case .io(let m): return "io: \(m)"
+    case .protocolViolation(let m): return "protocol: \(m)"
+    case .authFailed(let m): return "auth failed: \(m)"
+    }
+  }
+}
+
+public struct HostTarget: Sendable, Equatable {
+  public let target: String, kind: String, app: String, title: String?
+  public let geometryRevision: Int
+}
+
+public struct HostFrameMeta: Sendable {
+  public let seq: UInt64
+  public let captureMonotonicNs: UInt64
+  public let format: String
+  public let width: Int, height: Int
+  public let status: String
+}
+public struct HostFrame: Sendable {
+  public let meta: HostFrameMeta
+  public let payload: Data
+}
+
+/// HMAC-SHA256 over labelled, length-prefixed parts (must match monio-native-core `proof`).
+func monioProof(token: String, label: String, parts: [String]) -> String {
+  var h = HMAC<SHA256>(key: SymmetricKey(data: Data(token.utf8)))
+  for p in [label] + parts {
+    let b = Data(p.utf8)
+    var len = UInt32(b.count).bigEndian
+    h.update(data: Data(bytes: &len, count: 4))
+    h.update(data: b)
+  }
+  return h.finalize().map { String(format: "%02x", $0) }.joined()
+}
+
+func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+  let x = Array(a.utf8), y = Array(b.utf8)
+  guard x.count == y.count else { return false }
+  var d: UInt8 = 0
+  for i in 0..<x.count { d |= x[i] ^ y[i] }
+  return d == 0
+}
+
+/// Refuse to send anything to an impostor: private dir and socket owned by us.
+func assertPrivateEndpoint(_ dir: String) throws {
+  let me = getuid()
+  var d = stat(), s = stat()
+  guard lstat(dir, &d) == 0 else { throw MonioHostClientError.untrustedEndpoint("runtime dir missing") }
+  guard lstat(dir + "/host.sock", &s) == 0 else { throw MonioHostClientError.untrustedEndpoint("host.sock missing") }
+  if (d.st_mode & S_IFMT) != S_IFDIR || d.st_uid != me || (d.st_mode & 0o077) != 0 {
+    throw MonioHostClientError.untrustedEndpoint("runtime dir must be a private directory owned by the current user")
+  }
+  if (s.st_mode & S_IFMT) == S_IFLNK || s.st_uid != me || (s.st_mode & 0o077) != 0 {
+    throw MonioHostClientError.untrustedEndpoint("socket must be owned by the current user and private")
+  }
+}
+
+/// Blocking framed unix-socket connection. Not thread safe by itself; owners serialize access.
+final class FramedSocket: @unchecked Sendable {
+  private var fd: Int32
+  init(path: String) throws {
+    fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw MonioHostClientError.io("socket() failed") }
+    var one: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(path.utf8)
+    let cap = MemoryLayout.size(ofValue: addr.sun_path)
+    guard bytes.count < cap else { Darwin.close(fd); throw MonioHostClientError.io("socket path too long") }
+    withUnsafeMutableBytes(of: &addr.sun_path) { p in
+      for (i, b) in bytes.enumerated() { p[i] = b }
+      p[bytes.count] = 0
+    }
+    let r = withUnsafePointer(to: &addr) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+    }
+    guard r == 0 else { let e = String(cString: strerror(errno)); Darwin.close(fd); fd = -1; throw MonioHostClientError.io("connect: \(e)") }
+  }
+  func close() { if fd >= 0 { shutdown(fd, SHUT_RDWR); Darwin.close(fd); fd = -1 } }
+  deinit { if fd >= 0 { Darwin.close(fd) } }
+
+  func writeAll(_ d: Data) throws {
+    var off = 0
+    try d.withUnsafeBytes { (p: UnsafeRawBufferPointer) in
+      while off < d.count {
+        let n = write(fd, p.baseAddress! + off, d.count - off)
+        if n <= 0 { if n < 0 && errno == EINTR { continue }; throw MonioHostClientError.io("write failed") }
+        off += n
+      }
+    }
+  }
+  func readExact(_ n: Int) throws -> Data {
+    var out = Data(count: n)
+    var off = 0
+    try out.withUnsafeMutableBytes { (p: UnsafeMutableRawBufferPointer) in
+      while off < n {
+        let r = read(fd, p.baseAddress! + off, n - off)
+        if r == 0 { throw MonioHostClientError.io("connection closed") }
+        if r < 0 { if errno == EINTR { continue }; throw MonioHostClientError.io("read failed") }
+        off += r
+      }
+    }
+    return out
+  }
+  func sendRequest(id: String, method: String, params: [String: Any]) throws {
+    let body = try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": id, "method": method, "params": params])
+    guard body.count <= maxControlFrame else { throw MonioHostClientError.protocolViolation("request too large") }
+    var len = UInt32(body.count).bigEndian
+    try writeAll(Data(bytes: &len, count: 4) + body)
+  }
+  func readReply(id: String) throws -> Any {
+    let h = try readExact(4)
+    let n = Int(h.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) })
+    guard n > 0, n <= maxControlFrame else { throw MonioHostClientError.protocolViolation("illegal frame length") }
+    let obj = try JSONSerialization.jsonObject(with: try readExact(n), options: [.fragmentsAllowed])
+    guard let msg = obj as? [String: Any] else { throw MonioHostClientError.protocolViolation("malformed frame") }
+    guard "\(msg["id"] ?? "")" == id else { throw MonioHostClientError.protocolViolation("id mismatch") }
+    if let err = msg["error"] as? [String: Any] {
+      guard let e = err["data"] as? [String: Any], let code = e["code"] as? String else {
+        throw MonioHostClientError.protocolViolation("malformed error")
+      }
+      throw MonioHostError(code: code, stage: e["stage"] as? String ?? "", message: e["message"] as? String ?? "",
+                           retryable: e["retryable"] as? Bool ?? false)
+    }
+    return msg["result"] ?? NSNull()
+  }
+}
+
+public final class MonioHostClient: @unchecked Sendable {
+  private let sock: FramedSocket
+  private let sockPath: String
+  private let lock = NSLock()
+  private var next = 1
+  public private(set) var hostEpoch = ""
+  public private(set) var features: [String] = []
+
+  private init(sock: FramedSocket, path: String) { self.sock = sock; self.sockPath = path }
+
+  /// Connect with the token file in `runtimeDir` (same-user filesystem access).
+  public static func connect(runtimeDir: String, name: String = "swift") throws -> MonioHostClient {
+    try assertPrivateEndpoint(runtimeDir)
+    let token = try String(contentsOfFile: runtimeDir + "/host.token", encoding: .utf8)
+    let path = runtimeDir + "/host.sock"
+    let c = MonioHostClient(sock: try FramedSocket(path: path), path: path)
+    do {
+      guard let ch = try c.call("host.challenge") as? [String: Any], let serverNonce = ch["serverNonce"] as? String else {
+        throw MonioHostClientError.protocolViolation("no serverNonce")
+      }
+      var nonce = [UInt8](repeating: 0, count: 32)
+      guard SecRandomCopyBytes(kSecRandomDefault, 32, &nonce) == errSecSuccess else { throw MonioHostClientError.io("random failed") }
+      let clientNonce = nonce.map { String(format: "%02x", $0) }.joined()
+      let hello = try c.call("host.hello", [
+        "major": monioProtocolMajor, "minor": 1, "clientName": name, "clientNonce": clientNonce,
+        "proof": monioProof(token: token, label: "client", parts: [serverNonce, clientNonce, name]),
+      ])
+      guard let h = hello as? [String: Any], let epoch = h["hostEpoch"] as? String else {
+        throw MonioHostClientError.protocolViolation("bad hello")
+      }
+      let want = monioProof(token: token, label: "host", parts: [clientNonce, serverNonce, epoch])
+      guard constantTimeEqual(want, String(describing: h["hostProof"] ?? "")) else {
+        throw MonioHostClientError.authFailed("host failed to prove it holds the token")
+      }
+      c.hostEpoch = epoch
+      c.features = h["features"] as? [String] ?? []
+    } catch { c.close(); throw error }
+    return c
+  }
+
+  @discardableResult
+  public func call(_ method: String, _ params: [String: Any] = [:]) throws -> Any {
+    lock.lock(); defer { lock.unlock() }
+    let id = String(next); next += 1
+    try sock.sendRequest(id: id, method: method, params: params)
+    return try sock.readReply(id: id)
+  }
+
+  public func openSession(request: [String] = ["metadata.list", "target.select", "screen.read"]) throws -> String {
+    let r = try call("session.open", ["purpose": "preview", "request": request]) as? [String: Any]
+    guard let s = r?["session"] as? String else { throw MonioHostClientError.protocolViolation("no session") }
+    return s
+  }
+  public func targets() throws -> [HostTarget] {
+    guard let r = try call("targets.list") as? [String: Any], let arr = r["targets"] as? [[String: Any]] else {
+      throw MonioHostClientError.protocolViolation("bad targets")
+    }
+    return arr.map {
+      HostTarget(target: $0["target"] as? String ?? "", kind: $0["kind"] as? String ?? "", app: $0["app"] as? String ?? "",
+                 title: $0["title"] as? String, geometryRevision: ($0["geometryRevision"] as? NSNumber)?.intValue ?? 0)
+    }
+  }
+  public func pick(_ target: String) throws { try call("targets.pick", ["target": target]) }
+  public func subscribe(target: String, maxFps: Int = 30) throws -> String {
+    guard let r = try call("capture.subscribe", ["target": target, "maxFps": maxFps]) as? [String: Any],
+          let s = r["subscription"] as? String else { throw MonioHostClientError.protocolViolation("no subscription") }
+    return s
+  }
+  public func unsubscribe(_ subscription: String) { _ = try? call("capture.unsubscribe", ["subscription": subscription]) }
+  public func stopSession() { _ = try? call("session.stop") }
+  public func openDataChannel(subscription: String) throws -> HostDataChannel {
+    guard let t = try call("capture.dataChannel", ["subscription": subscription]) as? [String: Any],
+          let ticket = t["ticket"] as? String else { throw MonioHostClientError.protocolViolation("no ticket") }
+    let max = (t["maxFrameBytes"] as? NSNumber)?.intValue ?? 64 << 20
+    return try HostDataChannel.attach(path: sockPath, ticket: ticket, maxFrameBytes: max)
+  }
+  public func close() { sock.close() }
+}
+
+/// Data connection bound to one session and subscription by a single-use ticket (pull model, latest wins).
+public final class HostDataChannel: @unchecked Sendable {
+  private let sock: FramedSocket
+  private let max: Int
+  private let lock = NSLock()
+  private var next = 1
+  private init(sock: FramedSocket, max: Int) { self.sock = sock; self.max = max }
+
+  static func attach(path: String, ticket: String, maxFrameBytes: Int) throws -> HostDataChannel {
+    let d = HostDataChannel(sock: try FramedSocket(path: path), max: maxFrameBytes)
+    do { _ = try d.rpc("data.attach", ["ticket": ticket]) } catch { d.close(); throw error }
+    return d
+  }
+  private func rpc(_ method: String, _ params: [String: Any]) throws -> Any {
+    let id = String(next); next += 1
+    try sock.sendRequest(id: id, method: method, params: params)
+    return try sock.readReply(id: id)
+  }
+  /// Next frame. Throws MonioHostError(code "freshUnavailable") when nothing arrived within `timeoutMs`.
+  public func next(timeoutMs: Int = 1000, latest: Bool = false) throws -> HostFrame {
+    lock.lock(); defer { lock.unlock() }
+    guard let r = try rpc("data.read", ["timeoutMs": timeoutMs, "latest": latest]) as? [String: Any],
+          let m = r["meta"] as? [String: Any] else { throw MonioHostClientError.protocolViolation("bad data.read") }
+    let len = (r["len"] as? NSNumber)?.intValue ?? -1
+    guard len >= 0, len <= max else { sock.close(); throw MonioHostClientError.protocolViolation("frame larger than advertised cap") }
+    let payload = try sock.readExact(len)
+    let size = m["pixelSize"] as? [NSNumber] ?? []
+    let meta = HostFrameMeta(
+      seq: (m["seq"] as? NSNumber)?.uint64Value ?? 0,
+      captureMonotonicNs: UInt64("\(m["captureMonotonicNs"] ?? "0")") ?? 0,
+      format: m["format"] as? String ?? "", width: size.first?.intValue ?? 0, height: size.count > 1 ? size[1].intValue : 0,
+      status: m["status"] as? String ?? "")
+    return HostFrame(meta: meta, payload: payload)
+  }
+  public func close() { sock.close() }
+}
