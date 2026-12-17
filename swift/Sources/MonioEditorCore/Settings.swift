@@ -36,6 +36,7 @@ public struct RenderSettings: Codable, Equatable, Sendable {
   /// Output size in pixels; nil keeps the (cropped) source size plus padding.
   public var width: Int?
   public var height: Int?
+  /// Advisory in this version: the exporter keeps the source frame rate (AVAssetExportSession ignores a lower rate).
   public var fps: Int?
   public var background: RGBA
   /// Padding around the content, in output pixels.
