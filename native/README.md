@@ -242,7 +242,6 @@ core's `SyntheticRecorder` (placeholder bytes, valid manifest); the REAL helper 
   `cargo build -p monio-native-client --features record --bin monio` (the MCP test needs the record tools in the
   CLI). The MCP record tools still answer `notCompiledIn` until slice R6 wires them.
 
-<<<<<<< HEAD
 ## Agent trajectory group `trajectory` (slice R7, 2026-12-18) — pure Rust, SIMULATED tests
 
 Cargo feature `trajectory` (core + host, off by default; `cargo build -p monio-native-host --features trajectory`).
@@ -281,7 +280,6 @@ session calls `trajectory.start`; while no trajectory is active the hooks are on
 - Tests: `cargo build -p monio-native-client --features trajectory --bin monio` then
   `cargo test -p monio-native-host --features trajectory` (the MCP test needs the trajectory tools in the CLI). The
   MCP trajectory tools are listed only when named but still answer `notCompiledIn` until slice R8 wires them.
-=======
 ## Real record helper (slice R4, 2026-12-18) — REAL process, SYNTHETIC sources
 
 `monio-host --record-helper ABS_PATH --recordings-dir ABS_DIR ...` (feature `record`; refused with exit 2 when the group is not
@@ -304,4 +302,3 @@ not captured (ScreenCaptureKit is slice R5).
   `MonioRecordHelper` and `AVAssetWriter`, and that the cut host lacks `HelperRecorder`.
 - Known R3 writer flake (fragmented mp4 sometimes fails once a recording passes 1 s): see
   `swift/Sources/MonioRecordHelper/README.md`.
->>>>>>> feat/rec-r4
