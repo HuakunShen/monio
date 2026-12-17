@@ -137,3 +137,5 @@ Agent cursor (2026-12-17, user request "show a cursor like cua does"): `swift/So
 ## Building without system audio
 
 The `audio` Cargo feature (default on, in `monio-native-core` and `monio-native-host`) compiles in the system-audio hub, the `audio.subscribe/unsubscribe/dataChannel` methods, `data.readAudio` and the `audio.system` feature advertisement. A consumer that only needs capture and UI automation builds with `cargo build -p monio-native-host --no-default-features`: no audio code is compiled, `audio.*` answers as an unknown method, and `audio.system` is not advertised. The capability names `audio.mic`, `audio.playback` and `audio.system` stay in the protocol vocabulary (`core/src/permissions.rs`) in both builds.
+
+MCP (native, 2026-12-17): `monio --runtime-dir DIR mcp [--http [PORT]]` is a read-only MCP server inside the `monio` binary (stdio by default; loopback HTTP with a bearer token). Tools: `monio_list_targets`, `monio_read_frame`. No Node needed; see `native/DESIGN-obs-bridge.md` ("MCP is native"). SIMULATED-provider tests in `host/tests/mcp.rs`; not yet run against a real window.

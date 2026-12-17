@@ -1,6 +1,7 @@
 //! Rust client for the Monio sidecar host. One `Client` = one authenticated
 //! control connection = one session; dropping it releases everything it owns.
 #![allow(clippy::result_large_err)]
+pub mod mcp;
 use monio_native_core::error::RpcError;
 use monio_native_core::protocol::*;
 use monio_native_core::wire;
