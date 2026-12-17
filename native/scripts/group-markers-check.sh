@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# usage: group-markers-check.sh
+# usage: [MONIO_BUILD_DIR=DIR] [CARGO_TARGET_DIR=dev-target] group-markers-check.sh
 # Desktop-control trimming check (design 19 §4.4 item 2): a host built WITHOUT the groups `window` and `ui-tree` and
 # the capture helper must not contain their OS symbols or provider code; the group's own artifacts must (positive
 # control, so the check can fail). Builds the cut host in its own target dir (never shares features with dev builds).
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"; SB=/Volumes/Portable2TB/build/monio-swift
-CUT=/Volumes/Portable2TB/build/monio-profile-nodesktop
-FULL=${CARGO_TARGET_DIR:-/Volumes/Portable2TB/build/monio-native-target}
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# Same build root as profile-build.sh: MONIO_BUILD_DIR > CARGO_TARGET_ROOT > in-repo default. Swift products in <root>/monio-swift.
+BUILD_ROOT="${MONIO_BUILD_DIR:-${CARGO_TARGET_ROOT:-$ROOT/native/.build-profiles}}"; SB="$BUILD_ROOT/monio-swift"
+CUT="$BUILD_ROOT/monio-profile-nodesktop"
+FULL=${CARGO_TARGET_DIR:-$BUILD_ROOT/monio-native-target}
 CARGO_TARGET_DIR="$CUT" cargo build -q --release --manifest-path "$ROOT/native/Cargo.toml" -p monio-native-host --no-default-features --bin monio-host
 cargo build -q --manifest-path "$ROOT/native/Cargo.toml" -p monio-native-host --bin monio-host
 fail=0

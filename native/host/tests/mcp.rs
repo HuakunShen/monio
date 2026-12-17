@@ -41,11 +41,16 @@ fn start_host() -> (Child, std::path::PathBuf, std::path::PathBuf) {
     std::mem::forget(r);
     (host, cli, rt)
 }
-fn rand_suffix() -> u128 {
-    std::time::SystemTime::now()
+/// Unique per call. SystemTime on macOS has microsecond resolution, so a clock-only suffix let parallel tests
+/// share (and wipe) one runtime dir.
+fn rand_suffix() -> String {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_nanos()
+        .as_micros();
+    format!("{t}-{n}")
 }
 
 const T: std::time::Duration = std::time::Duration::from_secs(30);
