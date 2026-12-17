@@ -1,0 +1,24 @@
+# MonioRecorder
+
+AVFoundation recording writer plus a session state machine. Depends on `MonioRecordManifest` (pure Codable manifest v1, Foundation only).
+Takes buffers from the caller; opens no capture API and no permission prompt.
+
+```swift
+var clock = RecordingClock()                       // pure; offer(hostNs:) -> media ns, nil while paused
+let s = RecordSession(directory: dir, recordingId: "9f2c...", options: RecordOptions(systemAudioSampleRate: 48_000, micSampleRate: 48_000))
+try s.start()                                      // idle -> starting; creates <id>.partial/ (0700)
+s.appendVideo(pixelBuffer)                         // BGRA; first frame creates the writer (real size) and moves to .recording
+s.appendSystemAudio(AudioChunk(...))               // second AAC track in video.mp4; skipped while paused
+s.appendMic(AudioChunk(...))                       // mic.m4a
+s.pause(); s.resume()                              // gapless: paused chunks are skipped, not written as silence
+let r = s.stop(reason: "requested")                // idempotent. manifest.json is written last, then ONE rename <id>.partial -> <id>.rec
+// r.state (.done/.failed), r.recURL, r.manifest;  s.events (seq, state, reason); s.droppedVideo / s.droppedAudio
+```
+- `MovieWriter` / `AudioFileWriter` can be used alone. Backpressure never blocks the producer: a buffer is dropped and counted when the input is not ready.
+- No frames: `.failed`, no `.partial` and no `.rec` left behind. An existing `.rec` is never overwritten (state `.failed`, footage kept in `.partial`).
+- A killed process leaves `<id>.partial` with fragmented files; see `FRAGMENT-RESULTS.md` (fragmented mp4/m4a survive SIGKILL, default ones do not). `PartialInspector.inspect(url)` reads what survived.
+- Manifest: `ManifestCodec.decode/encode` (tolerant decode; unknown enum values become `.other`; higher major refused). Shared JSON vectors: `Tests/MonioRecordManifestTests/Fixtures/`.
+- Design references (behaviour only, code written fresh, decision D1): Xross `MovieRecorder.swift`, `AudioTrackWriter.swift`, `RecordingClock.swift`.
+
+REAL: AVAssetWriter H.264/AAC encoding of synthetic frames, atomic finalize, SIGKILL recovery matrix (this Mac, arm64).
+NOT VERIFIED: real ScreenCaptureKit input, sleep/wake, Intel, long soak, clock drift correction.

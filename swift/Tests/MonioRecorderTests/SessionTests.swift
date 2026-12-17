@@ -1,0 +1,169 @@
+import XCTest
+@testable import MonioRecorder
+import MonioRecordManifest
+
+final class SessionTests: XCTestCase {
+  var dir: URL!
+  override func setUpWithError() throws { dir = try makeTempDir() }
+  override func tearDownWithError() throws { try? FileManager.default.removeItem(at: dir) }
+
+  private func make(id: String = "rec1", options: RecordOptions = RecordOptions(systemAudioSampleRate: 48_000)) -> (RecordSession, FakeNow) {
+    let now = FakeNow()
+    return (RecordSession(directory: dir, recordingId: id, options: options, now: { now.value }), now)
+  }
+
+  func testPauseGivesRecordedTimeNotWallTime() throws {
+    let (s, now) = make()
+    try s.start()
+    drive(s, now: now, seconds: 1.0, system: 48_000)
+    s.pause()
+    now.advance(sec: 0.5)
+    s.resume()
+    drive(s, now: now, seconds: 1.0, system: 48_000, startIndex: 30)
+    let r = s.stop()
+    XCTAssertEqual(r.state, .done)
+    let rec = try XCTUnwrap(r.recURL)
+    let info = assetInfo(rec.appendingPathComponent("video.mp4"))
+    XCTAssertEqual(info.duration, 2.0, accuracy: 0.15, "recorded time, not the 2.5 s of wall time")
+    XCTAssertEqual(info.video, 1); XCTAssertEqual(info.audio, 1)
+    let m = try XCTUnwrap(r.manifest)
+    XCTAssertEqual(m.pausedSec, 0.5, accuracy: 0.01)
+    XCTAssertEqual(m.pauses.count, 1)
+    XCTAssertEqual(m.segments.count, 2)
+  }
+
+  func testAudioIsSkippedWhilePaused() throws {
+    let (s, now) = make()
+    try s.start()
+    drive(s, now: now, seconds: 0.5, system: 48_000)
+    s.pause()
+    XCTAssertFalse(s.appendVideo(try XCTUnwrap(SyntheticFrames.gradient(width: 320, height: 180, index: 99))))
+    XCTAssertFalse(s.appendSystemAudio(AudioChunk.tone(sampleRate: 48_000, channels: 2, frames: 1600, startFrame: 0)))
+    XCTAssertEqual(s.state, .paused)
+    s.resume()
+    _ = s.stop()
+  }
+
+  func testAtomicFinalizeLeavesNoRecUntilFinish() throws {
+    let (s, now) = make()
+    try s.start()
+    drive(s, now: now, seconds: 0.5)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: s.partialURL.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: s.recURL.path), "no .rec while recording")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: s.partialURL.appendingPathComponent("manifest.json").path), "manifest is written last")
+    let r = s.stop()
+    XCTAssertEqual(r.recURL, s.recURL)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: s.recURL.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: s.partialURL.path), "partial dir is gone after finalize")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: s.recURL.appendingPathComponent("manifest.json").path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: s.recURL.appendingPathComponent("manifest.json.tmp").path))
+  }
+
+  func testManifestInRecMatchesAndIsComplete() throws {
+    let (s, now) = make(options: RecordOptions(systemAudioSampleRate: 48_000, micSampleRate: 48_000))
+    try s.start()
+    drive(s, now: now, seconds: 1.0, system: 48_000, mic: 48_000)
+    let r = s.stop()
+    let data = try Data(contentsOf: try XCTUnwrap(r.recURL).appendingPathComponent("manifest.json"))
+    let m = try ManifestCodec.decode(data)
+    XCTAssertEqual(m, r.manifest)
+    XCTAssertTrue(m.isComplete)
+    XCTAssertEqual(m.tracks.map(\.id), ["video", "system-audio", "mic"])
+    XCTAssertEqual(m.tracks[1].trackIndex, 1)
+    XCTAssertEqual(m.tracks[2].file, "mic.m4a")
+    XCTAssertEqual(m.durationSec, 1.0, accuracy: 0.1)
+    XCTAssertEqual(assetInfo(r.recURL!.appendingPathComponent("mic.m4a")).audio, 1)
+  }
+
+  func testStopTwiceIsNoOp() throws {
+    let (s, now) = make()
+    try s.start()
+    drive(s, now: now, seconds: 0.5)
+    let a = s.stop()
+    let seq = s.eventSeq
+    let b = s.stop()
+    XCTAssertEqual(a.state, .done)
+    XCTAssertEqual(b.recURL, a.recURL)
+    XCTAssertEqual(s.eventSeq, seq, "a repeated stop adds no event")
+    XCTAssertEqual(s.state, .done)
+  }
+
+  func testStateMachineEventsAreOrderedAndMonotonic() throws {
+    let (s, now) = make()
+    try s.start()
+    drive(s, now: now, seconds: 0.3)
+    s.pause(); s.resume()
+    _ = s.stop(reason: "maxDuration")
+    XCTAssertEqual(s.events.map(\.state), [.starting, .recording, .paused, .recording, .finalizing, .done])
+    XCTAssertEqual(s.events.map(\.seq), [1, 2, 3, 4, 5, 6])
+    XCTAssertEqual(s.events[4].reason, "maxDuration")
+  }
+
+  func testEmptyRecordingFailsCleanlyWithNoFileLeft() throws {
+    let (s, _) = make()
+    try s.start()
+    XCTAssertEqual(s.state, .starting)
+    let r = s.stop()
+    XCTAssertEqual(r.state, .failed)
+    XCTAssertNil(r.recURL)
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), [], "no .partial and no .rec left behind")
+    XCTAssertEqual(s.state, .failed)
+  }
+
+  func testWrongStateTransitionsAreRejected() throws {
+    let (s, _) = make()
+    s.pause(); s.resume()
+    XCTAssertEqual(s.state, .idle)
+    XCTAssertEqual(s.stop().state, .idle)
+    try s.start()
+    XCTAssertThrowsError(try s.start()) { XCTAssertEqual($0 as? RecordSessionError, .wrongState(.starting)) }
+    _ = s.stop()
+  }
+
+  func testFirstFrameMovesStartingToRecording() throws {
+    let (s, now) = make()
+    try s.start()
+    XCTAssertEqual(s.state, .starting)
+    drive(s, now: now, seconds: 0.1)
+    XCTAssertEqual(s.state, .recording)
+    _ = s.stop()
+  }
+
+  func testAudioOnlySessionWritesM4aFiles() throws {
+    let (s, now) = make(options: RecordOptions(video: false, systemAudioSampleRate: 48_000, micSampleRate: 48_000))
+    try s.start()
+    drive(s, now: now, seconds: 1.0, system: 48_000, mic: 48_000, video: false)
+    let r = s.stop()
+    XCTAssertEqual(r.state, .done)
+    let rec = try XCTUnwrap(r.recURL)
+    XCTAssertEqual(assetInfo(rec.appendingPathComponent("system-audio.m4a")).duration, 1.0, accuracy: 0.15)
+    XCTAssertEqual(assetInfo(rec.appendingPathComponent("mic.m4a")).duration, 1.0, accuracy: 0.15)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: rec.appendingPathComponent("video.mp4").path))
+  }
+
+  func testExistingRecIsNeverOverwritten() throws {
+    let (s, now) = make()
+    try FileManager.default.createDirectory(at: s.recURL, withIntermediateDirectories: true)
+    try s.start()
+    drive(s, now: now, seconds: 0.3)
+    let r = s.stop()
+    XCTAssertEqual(r.state, .failed)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: s.partialURL.path), "the footage is kept in .partial")
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: s.recURL.path), [])
+  }
+
+  func testDropCountsReachTheManifest() throws {
+    let (s, now) = make()
+    try s.start()
+    drive(s, now: now, seconds: 0.3)
+    let ready = ManagedFlag(false)
+    s.movieWriter?.videoReadyOverride = { ready.value }
+    drive(s, now: now, seconds: 0.2, startIndex: 100)
+    ready.value = true
+    let r = s.stop()
+    let m = try XCTUnwrap(r.manifest)
+    XCTAssertEqual(m.droppedFrames, 6)
+    XCTAssertEqual(m.tracks[0].framesDropped, 6)
+    XCTAssertEqual(s.droppedVideo, 6)
+  }
+}
