@@ -171,6 +171,45 @@ fn secure_dir(p: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))
 }
 
+/// Bind the socket privately and publish it under its public name (design 31, review 32).
+///
+/// The socket is bound and listening at `staging` (`host.tmp`), set to 0600, and only then renamed
+/// to `public` (`host.sock`). The public name therefore never exists before `listen`, and never with
+/// a mode other than 0600. The caller holds the runtime-dir lock, and both paths lie in that 0700
+/// directory. A leftover `staging` is removed, and a link there is removed as a link, so its target
+/// is untouched. Anything at `public` (a file, a directory, a symlink, live or dangling) refuses the
+/// start and is left as it is. `before_publish` is a test seam, run just before the rename.
+fn bind_private(
+    staging: &Path,
+    public: &Path,
+    before_publish: impl FnOnce(&Path),
+) -> std::io::Result<UnixListener> {
+    // Left by a host that died between bind and rename. We hold the lock, so it is dead.
+    match std::fs::remove_file(staging) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let listener = UnixListener::bind(staging)?;
+    let published = (|| {
+        std::fs::set_permissions(staging, std::fs::Permissions::from_mode(0o600))?;
+        before_publish(staging);
+        // rename would replace whatever is at `public`, so refuse anything there. This includes a
+        // dangling symlink: on Linux bind refused one too, and on macOS the old bind may have followed
+        // it. Refusing on both is the stricter rule. Only NotFound means the name is free.
+        match std::fs::symlink_metadata(public) {
+            Ok(_) => return Err(std::io::ErrorKind::AddrInUse.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        std::fs::rename(staging, public)
+    })();
+    if let Err(e) = published {
+        let _ = std::fs::remove_file(staging);
+        return Err(e);
+    }
+    Ok(listener)
+}
+
 pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<RunningHost> {
     secure_dir(&cfg.runtime_dir)?;
     let socket = cfg.runtime_dir.join("host.sock");
@@ -209,8 +248,7 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
     let token = cfg.token.clone().unwrap_or_else(|| random_hex(32));
     let write_token_file = cfg.token.is_none();
     let token_path = cfg.runtime_dir.join("host.token");
-    let listener = UnixListener::bind(&socket)?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let listener = bind_private(&cfg.runtime_dir.join("host.tmp"), &socket, |_| {})?;
     if write_token_file {
         // Publish the token only after a successful bind, atomically.
         use std::io::Write;
@@ -1321,5 +1359,98 @@ mod tests {
         let v: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(v["error"]["data"]["code"], "resourceLimit");
         assert_eq!(v["id"], "1");
+    }
+}
+
+#[cfg(test)]
+mod bind_private_tests {
+    use super::*;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    /// A 0700 directory under the test temp dir (TMPDIR), removed by the caller.
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bp-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        secure_dir(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn socket_is_private_and_listening_before_it_gets_its_public_name() {
+        let d = dir("order");
+        let (staging, public) = (d.join("host.tmp"), d.join("host.sock"));
+        let mut inode = 0;
+        let l = bind_private(&staging, &public, |p| {
+            assert!(
+                std::fs::symlink_metadata(&public).is_err(),
+                "published early"
+            );
+            let m = std::fs::symlink_metadata(p).unwrap();
+            assert!(m.file_type().is_socket());
+            assert_eq!(m.mode() & 0o777, 0o600);
+            UnixStream::connect(p).expect("already listening");
+            inode = m.ino();
+        })
+        .unwrap();
+        let m = std::fs::symlink_metadata(&public).unwrap();
+        assert_eq!((m.ino(), m.mode() & 0o777), (inode, 0o600));
+        assert!(!staging.exists());
+        UnixStream::connect(&public).expect("reachable after rename");
+        drop(l);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_stale_staging_socket_is_reclaimed() {
+        let d = dir("stale");
+        let (staging, public) = (d.join("host.tmp"), d.join("host.sock"));
+        drop(UnixListener::bind(&staging).unwrap()); // left by a host that died after bind
+        let l = bind_private(&staging, &public, |_| {}).unwrap();
+        assert!(!staging.exists());
+        drop(l);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_occupied_public_name_is_refused_and_left_alone_with_staging_removed() {
+        let d = dir("occupied");
+        let (staging, public) = (d.join("host.tmp"), d.join("host.sock"));
+        // A dangling symlink: bind refused it before the change, so it must still be refused.
+        std::os::unix::fs::symlink(d.join("nowhere"), &public).unwrap();
+        let e = bind_private(&staging, &public, |_| {}).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(!staging.exists(), "staging removed after a refusal");
+        assert!(public.is_symlink(), "occupied name untouched");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_link_at_the_staging_name_is_removed_without_touching_its_target() {
+        let d = dir("link");
+        let (staging, public) = (d.join("host.tmp"), d.join("host.sock"));
+        let target = d.join("victim");
+        std::fs::write(&target, b"keep").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, &staging).unwrap();
+        let l = bind_private(&staging, &public, |_| {}).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert_eq!(std::fs::metadata(&target).unwrap().mode() & 0o777, 0o644);
+        assert_eq!(
+            std::fs::symlink_metadata(&public).unwrap().mode() & 0o777,
+            0o600
+        );
+        drop(l);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_directory_at_the_staging_name_refuses_the_start_and_is_kept() {
+        let d = dir("dirstage");
+        let (staging, public) = (d.join("host.tmp"), d.join("host.sock"));
+        std::fs::create_dir(&staging).unwrap();
+        assert!(bind_private(&staging, &public, |_| {}).is_err());
+        assert!(staging.is_dir(), "the directory is not removed");
+        assert!(!public.exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
