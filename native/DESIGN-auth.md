@@ -1,5 +1,7 @@
 # Auth and authorization: what is built, what is designed (DEF-auth-1b, DEF-authz-2b)
 
+Update: Design 2 steps 1-3 (challenge, mutual proof) and Design 3 (lease, approval callback) are built; step 4 (peer code-signing identity) and pid binding are not.
+
 Built (tested): 0700 runtime dir, 0600 socket, peer-uid check on both sides (Rust client only; the TS client checks owner/mode with `lstat`), token (file via rename, or embedder `--token-fd`, min 32 bytes; the CLI fd path itself is untested, DEF-fd-1),
 pre-auth deadline, per-session capability grant bounded by the host ceiling (`--grant`), stop is terminal for a connection.
 
@@ -12,7 +14,7 @@ the already-authenticated first connection). No file token, no listening socket 
 Status: token-fd PASS (HostConfig.token test); `--conn-fd` not built.
 
 ## Design 2: challenge handshake for Attach mode (DEF-auth-1b)
-1. Both sides send a fresh 32-byte nonce (server in the `host.hello` reply, client in the request); the token is never a bearer string.
+1. Both sides send a fresh 32-byte nonce (server via the pre-auth `host.challenge` call, client in the `host.hello` request); the token is never a bearer string.
 2. Client proves possession with `HMAC-SHA256(token, "client" || serverNonce || clientNonce || clientName)`; the token never crosses the socket, so a rogue host cannot harvest it.
 3. Client also verifies the host: host returns `HMAC(token, "host" || clientNonce || serverNonce || hostEpoch)` (labelled inputs, so one proof cannot be replayed as the other); mutual proof.
 4. Peer identity: host reads the peer's code-signing identity (macOS audit token via `LOCAL_PEERTOKEN`, never a bare pid because of reuse; Linux `/proc/<pid>/exe` proves a path, not an identity, so treat as weak) and, if the policy lists allowed team/bundle ids, rejects others. Needs a signed embedder, so it is BLOCKED until M02 grants exist.

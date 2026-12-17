@@ -1,5 +1,5 @@
 //! monio-host: sidecar. Usage:
-//!   monio-host --runtime-dir DIR [--synthetic] [--approve none|all|App1,App2] [--grant cap,cap]
+//!   monio-host --runtime-dir DIR [--synthetic] [--approve none|all|App1,App2] [--grant cap,cap] [--require-challenge]
 //! Only the synthetic (SIMULATED) provider exists in this slice; a real provider
 //! request exits with `unsupported`.
 use monio_native_core::capture::SyntheticProvider;
@@ -8,6 +8,7 @@ use std::time::Duration;
 
 fn main() {
     let (mut dir, mut synthetic, mut approve, mut grant) = (None, false, Approve::None, vec![]);
+    let mut require_challenge = false;
     let mut token: Option<String> = None;
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
@@ -40,6 +41,7 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+            "--require-challenge" => require_challenge = true,
             "--grant" => {
                 grant = a
                     .next()
@@ -81,7 +83,7 @@ fn main() {
             preauth_ms: 0,
             lease_ms: 0,
             session_policy: None,
-            require_challenge: false,
+            require_challenge,
         },
         provider,
     ) {

@@ -221,7 +221,7 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
         lease: Duration::from_millis(if cfg.lease_ms == 0 {
             15 * 60_000
         } else {
-            cfg.lease_ms
+            cfg.lease_ms.min(3_600_000) // clamp: avoids Instant overflow, 1 h max lease
         }),
         preauth: Duration::from_millis(if cfg.preauth_ms == 0 {
             10_000
@@ -605,7 +605,7 @@ fn dispatch(
                 requested.into_iter().partition(|c| allowed(c));
             if let Some(pol) = &sh.policy {
                 let label = p.get("client").and_then(Value::as_str).unwrap_or("unknown");
-                let label: String = label.chars().take(64).collect();
+                let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
                 let asked = granted.clone();
                 let ok =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pol(&label, &asked)))
