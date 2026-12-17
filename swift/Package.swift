@@ -21,6 +21,10 @@ let package = Package(
     // Native-host SDK pieces (see ../native): read-only permission checks, and
     // single-window ScreenCaptureKit capture that never falls back to a display crop.
     .library(name: "MonioConsent", targets: ["MonioConsent"]),
+    // Media (optional; a screenshot-only consumer never links these): core types + hub, and the OBS browser-source bridge.
+    .library(name: "MonioMediaCore", targets: ["MonioMediaCore"]),
+    .library(name: "MonioOBSBridge", targets: ["MonioOBSBridge"]),
+    .executable(name: "monio-obs-demo", targets: ["MonioOBSDemo"]),
     // Agent cursor overlay (a visible, click-through cursor for what an agent is doing) and its command tool.
     .library(name: "MonioAgentCursor", targets: ["MonioAgentCursor"]),
     .executable(name: "monio-cursor", targets: ["MonioCursorTool"]),
@@ -39,6 +43,9 @@ let package = Package(
     .executableTarget(name: "MonioCaptureDemo", dependencies: ["MonioInput"]),
     .executableTarget(name: "MonioSelfTest", dependencies: ["MonioInput"]),
     .target(name: "MonioConsent"),
+    .target(name: "MonioMediaCore"),
+    .target(name: "MonioOBSBridge", dependencies: ["MonioMediaCore"]),
+    .executableTarget(name: "MonioOBSDemo", dependencies: ["MonioMediaCore", "MonioOBSBridge"]),
     .target(name: "MonioAgentCursor"),
     .executableTarget(name: "MonioCursorTool", dependencies: ["MonioAgentCursor"]),
     .target(name: "MonioCapture", dependencies: ["MonioConsent"]),
@@ -50,6 +57,7 @@ let package = Package(
     .executableTarget(name: "MonioCaptureHelper", dependencies: ["MonioConsent", "MonioCapture"]),
     .testTarget(name: "MonioInputTests", dependencies: ["MonioInput"]),
     .testTarget(name: "MonioConsentTests", dependencies: ["MonioConsent"]),
+    .testTarget(name: "MonioMediaCoreTests", dependencies: ["MonioMediaCore"]),
     .testTarget(name: "MonioAgentCursorTests", dependencies: ["MonioAgentCursor"]),
   ]
 )
