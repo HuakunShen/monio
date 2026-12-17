@@ -1,3 +1,4 @@
+use crate::transport::{self, Listener, Stream};
 use monio_native_core::capture::{Hub, Provider};
 use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_core::permissions::{PermissionProbe, SyntheticProbe};
@@ -5,9 +6,7 @@ use monio_native_core::protocol::*;
 use monio_native_core::wire::{self, MAX_FRAME};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,7 +20,6 @@ const MAX_DATA_PER_SESSION: usize = 4;
 /// Hard cap for one raw data-channel frame; a larger one is dropped (the reader gets an error header).
 const MAX_DATA_FRAME: usize = 64 * 1024 * 1024;
 const STALE_AFTER_MS: u64 = 2000;
-const MAX_SOCKET_PATH: usize = 100; // sun_path is ~104 bytes
 
 /// Stand-in for the host's local consent UI. Default is deny-all (no pixels).
 #[derive(Clone, Debug)]
@@ -63,7 +61,7 @@ pub struct RunningHost {
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
-    _lock: std::fs::File, // exclusive flock held for the host's lifetime
+    _lock: transport::Lock, // exclusive lock held for the host's lifetime
 }
 impl RunningHost {
     /// Host-side hard stop of one session; does not wait for the client or any blocked read.
@@ -89,7 +87,7 @@ impl RunningHost {
     }
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.socket); // unblock accept
+        transport::wake_listener(&self.socket); // unblock accept
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -123,11 +121,11 @@ struct Session {
     lease_until: Mutex<std::time::Instant>,
     hard_until: std::time::Instant, // a lease can be renewed, never past this
     /// Attached data connections; closed when the session stops.
-    data_streams: Mutex<Vec<(u64, UnixStream)>>,
+    data_streams: Mutex<Vec<(u64, Stream)>>,
 }
 
 struct Shared {
-    streams: Mutex<HashMap<u64, UnixStream>>,
+    streams: Mutex<HashMap<u64, Stream>>,
     next_conn: AtomicU64,
     hub: Arc<Hub>,
     token: String,
@@ -135,7 +133,7 @@ struct Shared {
     host_caps: Vec<String>,
     preauth: Duration,
     /// Pre-auth deadlines watched by ONE thread: (deadline, stream, authed flag).
-    deadlines: Mutex<Vec<(std::time::Instant, UnixStream, Arc<AtomicBool>)>>,
+    deadlines: Mutex<Vec<(std::time::Instant, Stream, Arc<AtomicBool>)>>,
     lease: Duration,
     policy: Option<SessionPolicy>,
     require_challenge: bool,
@@ -148,58 +146,8 @@ struct Shared {
     counters: Mutex<HashMap<(String, String), u64>>, // simulated fixture state
 }
 
-fn secure_dir(p: &Path) -> std::io::Result<()> {
-    if !p.exists() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(p)?;
-    }
-    let md = std::fs::symlink_metadata(p)?;
-    if md.file_type().is_symlink() || !md.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "runtime dir is not a plain directory",
-        ));
-    }
-    if unsafe { libc::geteuid() } != std::os::unix::fs::MetadataExt::uid(&md) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "runtime dir owned by another user",
-        ));
-    }
-    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))
-}
-
 pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<RunningHost> {
-    secure_dir(&cfg.runtime_dir)?;
-    let socket = cfg.runtime_dir.join("host.sock");
-    if socket.as_os_str().len() > MAX_SOCKET_PATH {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "socket path too long",
-        ));
-    }
-    // Exclusive lifetime lock: only the holder may reclaim, bind, or unlink.
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(cfg.runtime_dir.join("host.lock"))?;
-    {
-        use std::os::fd::AsRawFd;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AddrInUse,
-                "a host is already running here",
-            ));
-        }
-    }
-    if socket.exists() {
-        // We hold the lock, so any leftover socket is dead by construction.
-        std::fs::remove_file(&socket)?;
-    }
+    let (socket, lock) = transport::prepare_endpoint(&cfg.runtime_dir)?;
     if cfg.token.as_ref().is_some_and(|t| t.len() < 32) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -209,20 +157,10 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
     let token = cfg.token.clone().unwrap_or_else(|| random_hex(32));
     let write_token_file = cfg.token.is_none();
     let token_path = cfg.runtime_dir.join("host.token");
-    let listener = UnixListener::bind(&socket)?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let listener: Listener = transport::bind_listener(&socket)?;
     if write_token_file {
         // Publish the token only after a successful bind, atomically.
-        use std::io::Write;
-        let tmp = cfg.runtime_dir.join("host.token.tmp");
-        let _ = std::fs::remove_file(&tmp);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(token.as_bytes())?;
-        std::fs::rename(&tmp, &token_path)?;
+        transport::write_token_file(&cfg.runtime_dir, &token_path, &token)?;
     }
     let hub = Hub::new(provider);
     let shared = Arc::new(Shared {
@@ -338,34 +276,7 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
     })
 }
 
-fn peer_uid(s: &UnixStream) -> Option<u32> {
-    use std::os::fd::AsRawFd;
-    #[cfg(target_os = "macos")]
-    unsafe {
-        let (mut u, mut g) = (0, 0);
-        (libc::getpeereid(s.as_raw_fd(), &mut u, &mut g) == 0).then_some(u)
-    }
-    #[cfg(target_os = "linux")]
-    unsafe {
-        let mut c: libc::ucred = std::mem::zeroed();
-        let mut l = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        (libc::getsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut c as *mut _ as *mut _,
-            &mut l,
-        ) == 0)
-            .then_some(c.uid)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = s;
-        None
-    }
-}
-
-fn reply(c: &mut UnixStream, id: &Value, r: Result<Value, RpcError>) -> bool {
+fn reply(c: &mut Stream, id: &Value, r: Result<Value, RpcError>) -> bool {
     let body = match r {
         Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
         Err(e) => json!({"jsonrpc":"2.0","id":id,"error":e.to_json()}),
@@ -400,8 +311,8 @@ struct Req {
     params: Value,
 }
 
-fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
-    if peer_uid(&c) != Some(unsafe { libc::geteuid() }) {
+fn handle(sh: &Arc<Shared>, mut c: Stream) {
+    if !transport::admit(&mut c) {
         return;
     }
     if !crate::peer::peer_allowed(&c, sh.peer_requirement.as_deref()) {
@@ -515,8 +426,8 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
 
 /// Data connection: a JSON header frame, then exactly `len` raw bytes, per request. Pull model, so a slow
 /// reader never queues frames (the hub already keeps only the latest) and never touches the control channel.
-fn serve_data(sh: &Arc<Shared>, c: &mut UnixStream, id: &Value, p: &Value, authed: &AtomicBool) {
-    let fail = |c: &mut UnixStream, e: RpcError| {
+fn serve_data(sh: &Arc<Shared>, c: &mut Stream, id: &Value, p: &Value, authed: &AtomicBool) {
+    let fail = |c: &mut Stream, e: RpcError| {
         let _ = wire::write_frame(
             c,
             &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"error":e.to_json()})).unwrap(),
@@ -1138,7 +1049,7 @@ mod tests {
     use super::*;
     #[test]
     fn oversize_reply_becomes_resource_limit_not_a_dropped_connection() {
-        let (mut a, mut b) = UnixStream::pair().unwrap();
+        let (mut a, mut b) = transport::test_pair().unwrap();
         let big = json!({"x": "y".repeat(MAX_FRAME)});
         assert!(reply(&mut a, &json!("1"), Ok(big)));
         let raw = wire::read_frame(&mut b).unwrap().unwrap();

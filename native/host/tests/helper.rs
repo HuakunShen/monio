@@ -1,5 +1,6 @@
 //! HelperProvider against a fake helper (python3) speaking the same stdio protocol, so the
 //! provider logic is covered without ScreenCaptureKit. Results: SIMULATED helper, REAL Rust code.
+#![cfg(unix)]
 use monio_native_core::capture::{Provider, RawFrame, Sink};
 use monio_native_host::helper::HelperProvider;
 use std::sync::{Arc, Mutex};

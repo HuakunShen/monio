@@ -1,4 +1,5 @@
 //! The real `monio-host` binary: `--token-fd` (DEF-fd-1). Results: SIMULATED provider, real CLI path.
+#![cfg(unix)]
 use monio_native_client::Client;
 use std::io::Write;
 use std::os::fd::FromRawFd;

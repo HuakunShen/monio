@@ -14,6 +14,7 @@ fn main() {
     let mut allow_weak_peer = false;
     let mut helper: Option<String> = None;
     let mut helper_full = false; // full-resolution frames: readable only over the data channel
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut token: Option<String> = None;
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
@@ -28,33 +29,49 @@ fn main() {
                 }
             }
             "--token-fd" => {
-                // Token arrives over an inherited fd: never argv, env, or a file.
-                use std::io::Read;
-                use std::os::fd::FromRawFd;
-                let fd: i32 = a.next().and_then(|v| v.parse().ok()).unwrap_or(-1);
-                if fd < 3 {
-                    eprintln!("--token-fd needs an inherited fd >= 3");
-                    std::process::exit(2);
+                #[cfg(unix)]
+                {
+                    // Token arrives over an inherited fd: never argv, env, or a file.
+                    use std::io::Read;
+                    use std::os::fd::FromRawFd;
+                    let fd: i32 = a.next().and_then(|v| v.parse().ok()).unwrap_or(-1);
+                    if fd < 3 {
+                        eprintln!("--token-fd needs an inherited fd >= 3");
+                        std::process::exit(2);
+                    }
+                    // Bounded read: a parent that keeps the write end open without writing must not hang us.
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let mut t = String::new();
+                        unsafe { std::fs::File::from_raw_fd(fd) }
+                            .read_to_string(&mut t)
+                            .ok();
+                        let _ = tx.send(t);
+                    });
+                    let t = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+                    token = Some(t.trim().to_string()).filter(|t| t.len() >= 32);
+                    if token.is_none() {
+                        eprintln!("token from fd is missing or shorter than 32 bytes");
+                        std::process::exit(2);
+                    }
                 }
-                // Bounded read: a parent that keeps the write end open without writing must not hang us.
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let mut t = String::new();
-                    unsafe { std::fs::File::from_raw_fd(fd) }
-                        .read_to_string(&mut t)
-                        .ok();
-                    let _ = tx.send(t);
-                });
-                let t = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
-                token = Some(t.trim().to_string()).filter(|t| t.len() >= 32);
-                if token.is_none() {
-                    eprintln!("token from fd is missing or shorter than 32 bytes");
+                #[cfg(not(unix))]
+                {
+                    let _ = a.next();
+                    eprintln!("--token-fd is Unix only");
                     std::process::exit(2);
                 }
             }
             "--require-challenge" => require_challenge = true,
             "--approval-cmd" => {
-                approval_cmd = a.next().filter(|c| c.starts_with('/'));
+                #[cfg(unix)]
+                {
+                    approval_cmd = a.next().filter(|c| c.starts_with('/'));
+                }
+                #[cfg(not(unix))]
+                {
+                    approval_cmd = a.next().filter(|c| std::path::Path::new(c).is_absolute());
+                }
                 if approval_cmd.is_none() {
                     eprintln!("--approval-cmd needs the ABSOLUTE path of an approver program");
                     std::process::exit(2);

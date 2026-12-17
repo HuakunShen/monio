@@ -1,12 +1,13 @@
 //! Rust client for the Monio sidecar host. One `Client` = one authenticated
 //! control connection = one session; dropping it releases everything it owns.
 #![allow(clippy::result_large_err)]
+mod transport;
 use monio_native_core::error::RpcError;
 use monio_native_core::protocol::*;
 use monio_native_core::wire;
 use serde_json::{Value, json};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
+use transport::Stream;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -20,7 +21,7 @@ pub enum ClientError {
 
 pub struct Client {
     sock: std::path::PathBuf,
-    stream: UnixStream,
+    stream: Stream,
     next: u64,
     pub hello: HelloResult,
 }
@@ -37,9 +38,7 @@ impl Client {
         name: &str,
         major: u32,
     ) -> Result<Self, ClientError> {
-        verify_private_path(sock)?;
-        let stream = UnixStream::connect(sock)?;
-        verify_peer(&stream)?;
+        let stream = transport::connect(sock)?;
         let mut c = Client {
             sock: sock.to_path_buf(),
             stream,
@@ -179,72 +178,16 @@ impl Client {
     }
 }
 
-/// Refuse to send credentials to an impostor: the runtime dir must be a plain 0700
-/// directory owned by us, and the socket must be ours and not group/world accessible.
-fn verify_private_path(sock: &Path) -> Result<(), ClientError> {
-    use std::os::unix::fs::MetadataExt;
-    let bad = |m: &str| ClientError::Protocol(format!("untrusted host endpoint: {m}"));
-    let me = unsafe { libc::geteuid() };
-    if let Some(dir) = sock.parent() {
-        let d = std::fs::symlink_metadata(dir)?;
-        if d.file_type().is_symlink() || !d.is_dir() || d.uid() != me || d.mode() & 0o077 != 0 {
-            return Err(bad(
-                "runtime dir must be a private directory owned by the current user",
-            ));
-        }
-    }
-    let s = std::fs::symlink_metadata(sock)?;
-    if s.file_type().is_symlink() || s.uid() != me || s.mode() & 0o077 != 0 {
-        return Err(bad("socket must be owned by the current user and private"));
-    }
-    Ok(())
-}
-
-fn verify_peer(s: &UnixStream) -> Result<(), ClientError> {
-    use std::os::fd::AsRawFd;
-    #[cfg(target_os = "macos")]
-    let uid = unsafe {
-        let (mut u, mut g) = (0, 0);
-        (libc::getpeereid(s.as_raw_fd(), &mut u, &mut g) == 0).then_some(u)
-    };
-    #[cfg(target_os = "linux")]
-    let uid = unsafe {
-        let mut c: libc::ucred = std::mem::zeroed();
-        let mut l = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        (libc::getsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut c as *mut _ as *mut _,
-            &mut l,
-        ) == 0)
-            .then_some(c.uid)
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let uid: Option<u32> = {
-        let _ = s;
-        None
-    };
-    if uid != Some(unsafe { libc::geteuid() }) {
-        return Err(ClientError::Protocol(
-            "untrusted host endpoint: peer is a different user".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// A data connection bound to one session and one subscription by a single-use ticket.
 pub struct DataChannel {
-    stream: UnixStream,
+    stream: Stream,
     next: u64,
     max: usize,
 }
 impl DataChannel {
     /// Attach with a ticket (public so tests can present a wrong or replayed one).
     pub fn attach(sock: &Path, ticket: &str, max: usize) -> Result<Self, ClientError> {
-        verify_private_path(sock)?;
-        let stream = UnixStream::connect(sock)?;
-        verify_peer(&stream)?;
+        let stream = transport::connect(sock)?;
         let mut d = DataChannel {
             stream,
             next: 1,
