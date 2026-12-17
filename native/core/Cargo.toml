@@ -14,6 +14,9 @@ window = []
 ui-tree = []
 # Needs element tokens from ui-tree.
 input-control = ["ui-tree"]
+# Recording groups (R0: registry only; nothing implemented, so no code is compiled behind these yet).
+record = []
+trajectory = []
 
 [dependencies]
 serde.workspace = true

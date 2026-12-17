@@ -66,12 +66,23 @@ rpc_methods = ["window.list"]
 mcp_tools = ["monio_list_windows"]
 risk = "act"
 
-[group.trajectory]
-capabilities = ["artifact.export"]
-risk = "export"
-
+# record: owns `screen.record` (the capability was registered here before R0; it stays here, not in `screen`). Cargo
+# feature `record` is off by default; nothing is implemented yet (R2 wires the host), so the host says notCompiledIn.
+# Only an explicit `record.start` RPC may start a recording, and the MCP tools are off unless named in `--tools`.
 [group.record]
 capabilities = ["screen.record"]
+cargo_feature = "record"
+rpc_methods = ["record.start", "record.pause", "record.resume", "record.stop", "record.state", "record.list", "record.release", "record.discard"]
+mcp_tools = ["monio_record_start", "monio_record_stop", "monio_record_state"]
+risk = "export"
+
+# trajectory: an audit folder of what an agent did through this host (`trajectory.record` writes it, `artifact.export`
+# hands the folder over). Cargo feature `trajectory` off by default; nothing implemented yet.
+[group.trajectory]
+capabilities = ["trajectory.record", "artifact.export"]
+cargo_feature = "trajectory"
+rpc_methods = ["trajectory.start", "trajectory.stop", "trajectory.state", "trajectory.export", "trajectory.discard"]
+mcp_tools = ["monio_trajectory_start", "monio_trajectory_stop", "monio_trajectory_state"]
 risk = "export"
 
 [group.obs]

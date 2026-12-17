@@ -57,8 +57,40 @@ pub const GROUPS: &[Group] = &[
     )
     .methods(&["window.list"])
     .tools(&["monio_list_windows"]),
-    g("trajectory", &["artifact.export"], None, "export"),
-    g("record", &["screen.record"], None, "export"),
+    g(
+        "trajectory",
+        &["trajectory.record", "artifact.export"],
+        Some("trajectory"),
+        "export",
+    )
+    .methods(&[
+        "trajectory.start",
+        "trajectory.stop",
+        "trajectory.state",
+        "trajectory.export",
+        "trajectory.discard",
+    ])
+    .tools(&[
+        "monio_trajectory_start",
+        "monio_trajectory_stop",
+        "monio_trajectory_state",
+    ]),
+    g("record", &["screen.record"], Some("record"), "export")
+        .methods(&[
+            "record.start",
+            "record.pause",
+            "record.resume",
+            "record.stop",
+            "record.state",
+            "record.list",
+            "record.release",
+            "record.discard",
+        ])
+        .tools(&[
+            "monio_record_start",
+            "monio_record_stop",
+            "monio_record_state",
+        ]),
     g("obs", &[], None, "export"),
     g("cursor", &[], None, "none"),
     g("mcp", &[], None, "none"),
@@ -157,5 +189,67 @@ mod tests {
             assert_eq!(list("rpc_methods"), g.rpc_methods, "{} rpc_methods", g.id);
             assert_eq!(list("mcp_tools"), g.mcp_tools, "{} mcp_tools", g.id);
         }
+    }
+
+    /// R0: `record` and `trajectory` are registered (cargo features, RPC names, MCP names) but nothing is implemented,
+    /// so both stay `notCompiledIn` in every build. `screen.record` stays in group `record` (not `screen`): it was
+    /// already there, and `record` is the group a build trims for recording.
+    #[test]
+    fn record_and_trajectory_are_registered_but_not_implemented() {
+        let rec = GROUPS.iter().find(|g| g.id == "record").unwrap();
+        assert_eq!(rec.capabilities.to_vec(), vec!["screen.record"]);
+        assert_eq!(rec.cargo_feature, Some("record"));
+        assert_eq!(rec.risk, "export");
+        assert_eq!(
+            rec.rpc_methods.to_vec(),
+            vec![
+                "record.start",
+                "record.pause",
+                "record.resume",
+                "record.stop",
+                "record.state",
+                "record.list",
+                "record.release",
+                "record.discard",
+            ]
+        );
+        assert_eq!(
+            rec.mcp_tools.to_vec(),
+            vec![
+                "monio_record_start",
+                "monio_record_stop",
+                "monio_record_state"
+            ]
+        );
+
+        let tr = GROUPS.iter().find(|g| g.id == "trajectory").unwrap();
+        assert_eq!(
+            tr.capabilities.to_vec(),
+            vec!["trajectory.record", "artifact.export"]
+        );
+        assert_eq!(tr.cargo_feature, Some("trajectory"));
+        assert_eq!(tr.risk, "export");
+        assert_eq!(
+            tr.rpc_methods.to_vec(),
+            vec![
+                "trajectory.start",
+                "trajectory.stop",
+                "trajectory.state",
+                "trajectory.export",
+                "trajectory.discard",
+            ]
+        );
+        assert_eq!(
+            tr.mcp_tools.to_vec(),
+            vec![
+                "monio_trajectory_start",
+                "monio_trajectory_stop",
+                "monio_trajectory_state"
+            ]
+        );
+
+        assert_eq!(group_of("screen.record").unwrap().id, "record");
+        assert_eq!(group_of("trajectory.record").unwrap().id, "trajectory");
+        assert_eq!(group_of("artifact.export").unwrap().id, "trajectory");
     }
 }

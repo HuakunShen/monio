@@ -14,6 +14,10 @@ mcp = ["dep:rmcp", "dep:tokio", "dep:axum", "dep:http-body-util", "dep:schemars"
 window = []
 ui-tree = []
 input-control = []
+# MCP tools of groups `record` and `trajectory`: compiled but off by default; their handlers answer a typed
+# notCompiledIn refusal until the host serves the group (slice R2).
+record = []
+trajectory = []
 
 [dependencies]
 rmcp = { version = "3", optional = true, default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }

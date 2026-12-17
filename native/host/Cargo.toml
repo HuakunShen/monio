@@ -24,6 +24,10 @@ ui-tree = ["monio-native-core/ui-tree"]
 # swift `monio-input-helper`). Compiled by default for development; never granted without --grant, and its MCP
 # tools are off unless named in `monio mcp --tools`.
 input-control = ["ui-tree", "monio-native-core/input-control"]
+# Groups `record` and `trajectory` (R0: registry and flags only; not default, nothing implemented, `host.describe`
+# reports notCompiledIn). They must not enlarge the default build.
+record = ["monio-native-core/record"]
+trajectory = ["monio-native-core/trajectory"]
 
 [dependencies]
 monio-native-core.workspace = true
