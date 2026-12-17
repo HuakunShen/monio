@@ -2,14 +2,14 @@
 // PCM over WebSocket -> AudioWorklet ring buffer. Both are played with the same fixed delay so picture and sound stay
 // aligned: each packet carries the capture time, and the page maps it to a local play time = first-arrival offset + DELAY.
 enum BridgePage {
-  static func html(video: Bool, audio: Bool) -> String {
+  static func html() -> String {
     return """
 <!doctype html><meta charset="utf-8"><title>Monio</title>
 <style>html,body{margin:0;height:100%;background:transparent;overflow:hidden}canvas{width:100%;height:100%;object-fit:contain;display:block}
 #st{position:fixed;left:8px;bottom:8px;font:12px -apple-system,sans-serif;color:#fff;background:#000a;padding:3px 8px;border-radius:10px;display:none}</style>
 <canvas id="c"></canvas><div id="st"></div>
 <script>
-const WANT_VIDEO=\(video),WANT_AUDIO=\(audio),DELAY=120; // ms of play-out delay shared by video and audio
+const DELAY=120; let WANT_AUDIO=false; // ms of play-out delay shared by video and audio
 const cv=document.getElementById('c'),g=cv.getContext('2d'),st=document.getElementById('st');
 let base=null; // performance.now() - captureTimeMs, set on first packet
 function note(t){st.textContent=t;st.style.display=t?'block':'none'}
@@ -35,11 +35,12 @@ function draw(){const now=performance.now();
   requestAnimationFrame(draw)}
 requestAnimationFrame(draw);
 function connect(){
-  const ws=new WebSocket('ws://'+location.host+location.pathname+'ws');ws.binaryType='arraybuffer';
+  const tok=location.hash.slice(1);if(!tok){note('Monio: missing token');return}
+  const ws=new WebSocket('ws://'+location.host+'/ws',['monio.'+tok]);ws.binaryType='arraybuffer';
   ws.onopen=()=>note('');
   ws.onclose=()=>{note('Monio: reconnecting');setTimeout(connect,1000)};
   ws.onmessage=async ev=>{
-    if(typeof ev.data==='string')return;
+    if(typeof ev.data==='string'){try{const h=JSON.parse(ev.data);WANT_AUDIO=!!h.audio}catch(e){}return}
     const dv=new DataView(ev.data),kind=dv.getUint8(0);
     const pts=Number(dv.getBigUint64(1))/1e6; // ms
     if(base===null)base=performance.now()-pts;
