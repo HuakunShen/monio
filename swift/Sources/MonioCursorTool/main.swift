@@ -9,7 +9,7 @@ import MonioAgentCursor
 @MainActor func run() {
   let args = Array(CommandLine.arguments.dropFirst())
   guard let cmd = args.first else {
-    print("usage: monio-cursor demo | move X Y [--style arc|spring|straight] [--ms N] | click X Y"); exit(2)
+    print("usage: monio-cursor demo | states | show [--color RRGGBB --label T --glyph G --anim A --click] | move X Y [--style arc|spring|straight] [--ms N] | click X Y"); exit(2)
   }
   let app = NSApplication.shared
   app.setActivationPolicy(.accessory)  // no Dock icon, never steals focus
@@ -30,6 +30,17 @@ import MonioAgentCursor
       cursor.click(at: stops[i]) { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { step(i + 1) } }
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { step(0) }
+  case "show":
+    // monio-cursor show [--x X --y Y] [--color RRGGBB] [--label TEXT] [--glyph none|pause|exclamation|check|cross|question|dot]
+    //                   [--anim none|pulse|shake|rings] [--hold SECONDS] [--click]
+    let x = flag("--x").flatMap(Double.init) ?? 1200, y = flag("--y").flatMap(Double.init) ?? 700
+    let col = flag("--color").flatMap { UInt32($0, radix: 16) } ?? 0xFF7246
+    let ap = CursorAppearance(color: CursorAppearance.hex(col), label: flag("--label"),
+      glyph: flag("--glyph").flatMap(CursorGlyph.init(rawValue:)) ?? .none,
+      animation: flag("--anim").flatMap(CursorAnimation.init(rawValue:)) ?? .none)
+    cursor.show(at: Pt(x, y)); cursor.apply(ap)
+    if args.contains("--click") { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { cursor.pulse() } }
+    DispatchQueue.main.asyncAfter(deadline: .now() + (flag("--hold").flatMap(Double.init) ?? 3)) { done() }
   case "states":
     cursor.show(at: Pt(Double(flag("--x").flatMap(Double.init) ?? Double(scr.width) / 2), Double(flag("--y").flatMap(Double.init) ?? Double(scr.height) / 2)))
     let all = CursorState.allCases

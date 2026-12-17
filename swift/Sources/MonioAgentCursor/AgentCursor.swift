@@ -12,21 +12,49 @@ import QuartzCore
 
 /// What the agent is doing. Each state has its own colour so a viewer can read the cursor at a glance.
 /// (A visual aid only; colours are not an authorization signal.)
-public enum CursorState: String, CaseIterable, Sendable {
-  case idle, moving, clicking, typing, scrolling, dragging, listening, thinking, paused, error, done
-  static func hex(_ v: UInt32) -> NSColor {
+/// A small mark drawn inside the cursor body.
+public enum CursorGlyph: String, CaseIterable, Sendable { case none, pause, exclamation, check, cross, question, dot }
+/// A looping effect on the cursor.
+public enum CursorAnimation: String, CaseIterable, Sendable {
+  case none
+  case pulse    // breathing opacity (thinking, waiting)
+  case shake    // one shake (error)
+  case rings    // expanding rings from the body (listening)
+}
+
+/// Everything that can vary about how the cursor looks right now. Build one yourself, or start from a
+/// `CursorState` preset. Colour, status text, glyph and animation are independent parameters.
+public struct CursorAppearance: Sendable {
+  public var color: NSColor
+  /// Status text shown in a small pill under the cursor; nil hides the pill.
+  public var label: String?
+  public var glyph: CursorGlyph
+  public var animation: CursorAnimation
+  public init(color: NSColor, label: String? = nil, glyph: CursorGlyph = .none, animation: CursorAnimation = .none) {
+    self.color = color; self.label = label; self.glyph = glyph; self.animation = animation
+  }
+  public static func hex(_ v: UInt32) -> NSColor {
     NSColor(calibratedRed: CGFloat((v >> 16) & 255) / 255, green: CGFloat((v >> 8) & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
   }
-  public var color: NSColor {
+}
+
+/// Convenience presets. Nothing in the cursor depends on these: they are just named `CursorAppearance`s.
+public enum CursorState: String, CaseIterable, Sendable {
+  case idle, moving, clicking, typing, scrolling, dragging, listening, thinking, paused, error, done
+  public var appearance: CursorAppearance {
+    let h = CursorAppearance.hex
     switch self {
-    case .idle, .moving, .thinking: return Self.hex(0xFF7246)      // orange
-    case .listening: return Self.hex(0xFF7246)
-    case .clicking, .dragging: return Self.hex(0x7EAFFF)           // sky blue
-    case .typing: return Self.hex(0xB58AFF)                        // violet
-    case .scrolling: return Self.hex(0x35C7C7)                     // teal
-    case .paused: return Self.hex(0xFFBB2E)                        // amber
-    case .error: return Self.hex(0xFF5577)                         // rose
-    case .done: return Self.hex(0x38C98B)                          // green
+    case .idle: return .init(color: h(0xFF7246))
+    case .moving: return .init(color: h(0xFF7246), label: "Working")
+    case .clicking: return .init(color: h(0x7EAFFF), label: "Clicking")
+    case .typing: return .init(color: h(0xB58AFF), label: "Typing")
+    case .scrolling: return .init(color: h(0x35C7C7), label: "Scrolling")
+    case .dragging: return .init(color: h(0x7EAFFF), label: "Dragging")
+    case .listening: return .init(color: h(0xFF7246), label: "Listening", animation: .rings)
+    case .thinking: return .init(color: h(0xFF7246), label: "Thinking", animation: .pulse)
+    case .paused: return .init(color: h(0xFFBB2E), label: "Paused", glyph: .pause)
+    case .error: return .init(color: h(0xFF5577), label: "Can't find it", glyph: .exclamation, animation: .shake)
+    case .done: return .init(color: h(0x38C98B), label: "Done", glyph: .check)
     }
   }
 }
@@ -67,9 +95,8 @@ public final class AgentCursor {
 
   public init(style: CursorStyle = CursorStyle()) {
     self.style = style
-    let side = style.size + 2 * 70
     panel = NSPanel(
-      contentRect: NSRect(x: 0, y: 0, width: side, height: side),
+      contentRect: NSRect(x: 0, y: 0, width: 360, height: style.size + 2 * 70),
       styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     panel.isOpaque = false
     panel.backgroundColor = .clear
@@ -86,6 +113,10 @@ public final class AgentCursor {
     root.addSublayer(arrow)
     root.addSublayer(gloss)
     root.addSublayer(glyph)
+    root.addSublayer(pill)
+    pill.addSublayer(pillDot)
+    pill.addSublayer(pillText)
+    pill.isHidden = true
     panel.contentView = v
     rebuildSprite()
   }
@@ -112,16 +143,25 @@ public final class AgentCursor {
     p.closeSubpath()
     return p
   }
-  private func glyphPath(for st: CursorState, at c: CGPoint, s: CGFloat) -> CGPath? {
+  private func glyphPath(for st: CursorGlyph, at c: CGPoint, s: CGFloat) -> CGPath? {
     let p = CGMutablePath()
     switch st {
-    case .paused:
+    case .pause:
       for dx in [-s * 0.07, s * 0.07] { p.move(to: CGPoint(x: c.x + dx, y: c.y - s * 0.09)); p.addLine(to: CGPoint(x: c.x + dx, y: c.y + s * 0.09)) }
-    case .error:
+    case .exclamation:
       p.move(to: CGPoint(x: c.x, y: c.y + s * 0.10)); p.addLine(to: CGPoint(x: c.x, y: c.y - s * 0.02))
       p.move(to: CGPoint(x: c.x, y: c.y - s * 0.10)); p.addLine(to: CGPoint(x: c.x, y: c.y - s * 0.105))
-    case .done:
+    case .check:
       p.move(to: CGPoint(x: c.x - s * 0.10, y: c.y)); p.addLine(to: CGPoint(x: c.x - s * 0.02, y: c.y - s * 0.08)); p.addLine(to: CGPoint(x: c.x + s * 0.11, y: c.y + s * 0.09))
+    case .cross:
+      p.move(to: CGPoint(x: c.x - s * 0.08, y: c.y - s * 0.08)); p.addLine(to: CGPoint(x: c.x + s * 0.08, y: c.y + s * 0.08))
+      p.move(to: CGPoint(x: c.x - s * 0.08, y: c.y + s * 0.08)); p.addLine(to: CGPoint(x: c.x + s * 0.08, y: c.y - s * 0.08))
+    case .question:
+      p.addArc(center: CGPoint(x: c.x, y: c.y + s * 0.04), radius: s * 0.07, startAngle: .pi, endAngle: -.pi / 2, clockwise: true)
+      p.addLine(to: CGPoint(x: c.x, y: c.y - s * 0.04))
+      p.move(to: CGPoint(x: c.x, y: c.y - s * 0.12)); p.addLine(to: CGPoint(x: c.x, y: c.y - s * 0.125))
+    case .dot:
+      p.addEllipse(in: CGRect(x: c.x - s * 0.03, y: c.y - s * 0.03, width: s * 0.06, height: s * 0.06))
     default: return nil
     }
     // The sprite leans by `restTilt`; pre-rotate the glyph the other way about the body centre so it reads upright.
@@ -164,7 +204,7 @@ public final class AgentCursor {
     glyph.lineWidth = s * 0.075
     glyph.lineCap = .round
     glyph.lineJoin = .round
-    glyph.path = glyphPath(for: state, at: bodyC, s: s)
+    glyph.path = glyphPath(for: appearance.glyph, at: bodyC, s: s)
     halo.type = .radial
     let r = s * 1.05
     let cyUnit = (center.y - s * 0.45) / panel.frame.height
@@ -177,42 +217,77 @@ public final class AgentCursor {
 
   // MARK: public API
   public private(set) var state: CursorState = .idle
-  /// Change the cursor's state (and colour). `.error` shakes; `.thinking` pulses until the next state.
-  public func set(state new: CursorState) {
-    state = new
-    style.color = new.color
+  public private(set) var appearance = CursorState.idle.appearance
+  private let pill = CALayer()
+  private let pillText = CATextLayer()
+  private let pillDot = CALayer()
+
+  /// Apply a preset.
+  public func set(state new: CursorState) { state = new; apply(new.appearance) }
+
+  /// Apply any appearance: colour, status text, glyph and animation are independent.
+  public func apply(_ a: CursorAppearance) {
+    appearance = a
+    style.color = a.color            // rebuilds the sprite
     lastActivity = CACurrentMediaTime()
     arrow.removeAnimation(forKey: "state")
     root.sublayers?.filter { $0.name == "listen" }.forEach { $0.removeFromSuperlayer() }
     let sz = style.size
-    glyph.path = glyphPath(for: new, at: CGPoint(x: panel.frame.width / 2, y: panel.frame.height / 2 - sz * 0.66), s: sz)
-    if new == .listening {
-      // rings that expand and fade from the body, repeating until the next state
+    let bc = CGPoint(x: panel.frame.width / 2, y: panel.frame.height / 2 - sz * 0.66)
+    glyph.path = glyphPath(for: a.glyph, at: bc, s: sz)
+    switch a.animation {
+    case .none: break
+    case .shake:
+      let k = CAKeyframeAnimation(keyPath: "transform.translation.x")
+      k.values = [0, -7, 7, -5, 5, 0]; k.duration = 0.4
+      arrow.add(k, forKey: "state")
+    case .pulse:
+      let k = CABasicAnimation(keyPath: "opacity")
+      k.fromValue = 1; k.toValue = 0.45; k.duration = 0.7; k.autoreverses = true; k.repeatCount = .infinity
+      arrow.add(k, forKey: "state")
+    case .rings:
       for i in 0..<2 {
         let ring = CAShapeLayer(); ring.name = "listen"
-        let bc = CGPoint(x: panel.frame.width / 2, y: panel.frame.height / 2 - sz * 0.66)
         let small = CGPath(ellipseIn: CGRect(x: bc.x - sz * 0.4, y: bc.y - sz * 0.4, width: sz * 0.8, height: sz * 0.8), transform: nil)
         let big = CGPath(ellipseIn: CGRect(x: bc.x - sz * 0.95, y: bc.y - sz * 0.95, width: sz * 1.9, height: sz * 1.9), transform: nil)
-        ring.path = small; ring.fillColor = nil; ring.strokeColor = new.color.cgColor; ring.lineWidth = 2
+        ring.path = small; ring.fillColor = nil; ring.strokeColor = a.color.cgColor; ring.lineWidth = 2
         root.insertSublayer(ring, below: arrow)
         let g = CABasicAnimation(keyPath: "path"); g.fromValue = small; g.toValue = big
         let f = CABasicAnimation(keyPath: "opacity"); f.fromValue = 0.8; f.toValue = 0
         let grp = CAAnimationGroup(); grp.animations = [g, f]; grp.duration = 1.4; grp.repeatCount = .infinity
-        grp.beginTime = CACurrentMediaTime() + Double(i) * 0.7
-        grp.fillMode = .backwards
+        grp.beginTime = CACurrentMediaTime() + Double(i) * 0.7; grp.fillMode = .backwards
         ring.add(grp, forKey: "listen")
       }
     }
-    if new == .error {
-      let a = CAKeyframeAnimation(keyPath: "transform.translation.x")
-      a.values = [0, -7, 7, -5, 5, 0]; a.duration = 0.4
-      arrow.add(a, forKey: "state")
-    } else if new == .thinking {
-      let a = CABasicAnimation(keyPath: "opacity")
-      a.fromValue = 1; a.toValue = 0.45; a.duration = 0.7; a.autoreverses = true; a.repeatCount = .infinity
-      arrow.add(a, forKey: "state")
-    }
+    updatePill()
   }
+
+  private func updatePill() {
+    CATransaction.begin(); CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
+    guard let text = appearance.label, !text.isEmpty else { pill.isHidden = true; return }
+    let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+    let w = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+    let padX: CGFloat = 10, dotW: CGFloat = 14, h: CGFloat = 24
+    let total = w + padX * 2 + dotW
+    pill.bounds = CGRect(x: 0, y: 0, width: total, height: h)
+    pill.cornerRadius = h / 2
+    pill.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.88).cgColor
+    pill.borderColor = NSColor(calibratedWhite: 1, alpha: 0.14).cgColor
+    pill.borderWidth = 1
+    // fixed position under the cursor, never rotating (y-up panel space)
+    pill.position = CGPoint(x: panel.frame.width / 2 + total / 2 - 14, y: panel.frame.height / 2 - style.size * 1.12 - h)
+    pillDot.bounds = CGRect(x: 0, y: 0, width: 8, height: 8); pillDot.cornerRadius = 4
+    pillDot.backgroundColor = appearance.color.cgColor
+    pillDot.position = CGPoint(x: padX + 4, y: h / 2)
+    pillText.string = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.white])
+    pillText.contentsScale = 2
+    pillText.bounds = CGRect(x: 0, y: 0, width: w + 2, height: 16)
+    pillText.anchorPoint = CGPoint(x: 0, y: 0.5)
+    pillText.position = CGPoint(x: padX + dotW - 2, y: h / 2)
+    pill.isHidden = false
+  }
+
   /// Show the cursor at `p` (global y-down points) without animating.
   public func show(at p: Pt) {
     tip = p
@@ -257,8 +332,6 @@ public final class AgentCursor {
 
   /// The click effect alone: press (squish) and ripple at the current tip.
   public func pulse() {
-    let keep = state
-    if state != .clicking { set(state: .clicking); DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in if self?.state == .clicking { self?.set(state: keep == .clicking ? .idle : keep) } } }
     lastActivity = CACurrentMediaTime()
     floatGain = 0
     if style.squish {
