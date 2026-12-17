@@ -199,3 +199,12 @@ Still NOT generated from this config: the Swift composition targets, the Info.pl
 
 ### Rust host built from the profile (2026-12-17)
 `native/scripts/profile-build.sh <id>` reads `cargo_features` from `profiles/<id>.toml` and builds `monio-host` with `--no-default-features --features <list>` in its own target dir (`/Volumes/Portable2TB/build/monio-profile-<id>`), printing the size and audio-symbol count. cua: 1,386,144 bytes, 0 audio symbols; studio: 1,453,552 bytes, 77 audio symbols. Swift composition targets and the package manifest are still hand-written.
+
+## Doc 18 read in full; DEMO/SLIM status against it (2026-12-17)
+Checked against doc 18 section 4:
+- DEMO0 (synthetic bars+pulse recorded back from OBS): PASS (recording, then offset +2 ms median, see above).
+- DEMO1 (real picture + real sound, 30 s playback, repeat connect does not duplicate the source): PASS for real camera+mic (30.15 s) and for host-shared window; duplicate-name refusal observed. "Denied audio still allows silent preview" not exercised.
+- DEMO2 (optional OBS auto-add): wrong password -> `authFailed` observed; duplicate name -> refused (observed); App abnormal exit: `kill -9` of the publisher leaves 0 listeners on its port (lsof 2 -> 0, checked now). NOT tested: browser source missing, scene reload, permission revoke while publishing.
+- DEMO3 (remote devices through Xross): not applicable in this repo round (first round forbids Xross production changes).
+- SLIM: markers 0 in cua products, plist strings per profile, binary sizes, cold start/RSS for the Rust host recorded; still unreported: signed install size and process counts for the Swift products.
+Doc 18 also asks for the baselines `cargo test --workspace` (done), `swift test` (done), and `(cd bindings/ts && node --test ...)` (re-run: 6 tests pass).
