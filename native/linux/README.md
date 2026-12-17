@@ -1,6 +1,6 @@
 # monio-native-linux
 
-Linux-only crate. `probe` (LS-C) is pure code; `x11` and `fixtures` are still placeholders.
+Linux-only crate. `probe` (LS-C) and `fixtures` (LS-D) are in place; `x11` is still a placeholder.
 
 ## Rules (LS-0 exit, review 09 R-06)
 
@@ -81,3 +81,41 @@ rows changed as review 28 asked:
 Open point: with the vendor string "XWayland" and no other marker, the new code gives `X11`. Real
 XWayland never reports this vendor, so this input is an invented conflict. Whether a conflict should
 also fail safe is for the reviewer.
+
+## Fixtures (LS-D, review 09 LS-D, R-04, R-06)
+
+Binaries behind feature `x11-fixtures` (off by default). Each one has a non-Linux `main` that prints
+`unsupported on this platform` and exits 2.
+
+| Binary | What it does |
+|---|---|
+| `monio-fixture-x11` | window A (`--role a`, default: red frame, white centre) or B (`--role b`: blue frame, black centre); `--big` draws 1400x1056 noise with a solid centre |
+| `monio-fixture-x11-other` | executable C: solid green, distinct from A and B in frame and centre |
+| `monio-fixture-xid-reuse` | creates, destroys, creates a window; prints both XIDs and `reused=true|false` |
+| `monio-fixture-wm` | minimal reparenting WM (`--ewmh` adds `_NET_SUPPORTING_WM_CHECK` and `_NET_WM_NAME`) |
+
+Pixel rules (`src/fixtures.rs`, pure): `--big` is xorshift noise with a solid centre block (the middle
+half of each side), because a solid 1400x1056 frame compresses to about 8 KiB and would not reach the
+256 KiB limit (R-04). `frame_geometry` adds the border on every side and refuses overflow.
+
+Pixel sending (`src/fixtures/xwin.rs`): BGRX `ZPixmap` in row strips under 200 KiB, so no
+BIG-REQUESTS extension is needed. x11rb 0.13.2 is pure Rust, MIT OR Apache-2.0, pinned with no
+default features.
+
+### What is verified, and what is not
+
+| Item | Status |
+|---|---|
+| Code compiles (Linux, `--all-features`, Windows GNU `--all-targets --all-features`) | verified on this machine |
+| Pure rules: noise incompressible, centre solid, A/B/C colours, centre rect, frame geometry | 9 unit tests pass |
+| `--help` exits 0 and a bad argument exits 2, with no `DISPLAY` | 2 tests pass, no connection made |
+| Non-Linux `main` exits 2 | tested on non-Linux only; checked by Windows GNU compile, not run |
+| Window A/B/C drawn, `--big` on screen, XID reuse, WM map/unmap/resize/destroy | **NOT RUN, BLOCKED**: needs the LS-B harness (R-03, review 09 LS-D: run only after LS-B passes) |
+| Real-session or VM result | **NOT RUN, BLOCKED** |
+
+Mutants on the pure rules (a copy of the crate, never the worktree) each fail a test: centre not
+solid, noise replaced by solid, B centre equal to A, C frame equal to A, centre rect off by one,
+overflow wrapping, border added instead of subtracted.
+
+The WM claims SubstructureRedirect on the root. Run it only on a private display; it exits 1 when
+another WM already holds the root. It does not restore the client on exit.
