@@ -6,6 +6,12 @@ license.workspace = true
 publish.workspace = true
 description = "Monio sidecar host: private local IPC server for sessions and capture"
 
+[features]
+default = []
+# Test-only opt-in Windows named-pipe transport wiring for W-S1b verification.
+# Default builds and shipped `monio-host` keep Windows transport fail-closed (`Unsupported`).
+win-test-transport = ["monio-native-client/win-test-transport"]
+
 [lib]
 name = "monio_native_host"
 
@@ -24,6 +30,7 @@ getrandom.workspace = true
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+sha2.workspace = true
 windows = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",

@@ -60,6 +60,8 @@ struct Inner {
     client_token: Mutex<Option<OwnedHandle>>,
     #[cfg(test)]
     fault_fail_restricted_query: AtomicBool,
+    #[cfg(test)]
+    test_write_chunk_bytes: std::sync::atomic::AtomicUsize,
 }
 
 /// Overlapped named pipe stream with `closed_event` + `CancelIoEx` cancellation and
@@ -84,6 +86,8 @@ impl PipeStream {
                 client_token: Mutex::new(None),
                 #[cfg(test)]
                 fault_fail_restricted_query: AtomicBool::new(false),
+                #[cfg(test)]
+                test_write_chunk_bytes: std::sync::atomic::AtomicUsize::new(MAX_WRITE_CHUNK),
             }),
         })
     }
@@ -109,8 +113,17 @@ impl PipeStream {
                 client_token: Mutex::new(None),
                 #[cfg(test)]
                 fault_fail_restricted_query: AtomicBool::new(false),
+                #[cfg(test)]
+                test_write_chunk_bytes: std::sync::atomic::AtomicUsize::new(MAX_WRITE_CHUNK),
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_write_chunk_bytes(&self, bytes: usize) {
+        self.inner
+            .test_write_chunk_bytes
+            .store(bytes.max(1), Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -268,7 +281,11 @@ impl PipeStream {
             ..Default::default()
         };
         let mut n = 0u32;
-        let to_write = buf.len().min(MAX_WRITE_CHUNK) as u32;
+        #[cfg(test)]
+        let max_chunk = self.inner.test_write_chunk_bytes.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let max_chunk = MAX_WRITE_CHUNK;
+        let to_write = buf.len().min(max_chunk) as u32;
         let r = unsafe {
             WriteFile(
                 self.inner.handle.raw(),

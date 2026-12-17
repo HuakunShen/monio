@@ -1257,6 +1257,116 @@ fn ws1a_pipe_stream_16kib_per_chunk_timeout_and_stall_close() {
 }
 
 #[test]
+fn ws1a_t_close_4c_64kib_chunk_fails_slow_reader_where_16kib_passes() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let total_bytes = 256 * 1024usize;
+    let payload: Vec<u8> = (0..total_bytes).map(|i| (i % 251) as u8).collect();
+
+    // Positive control (16 KiB chunking): 100 KiB/s reader finishes 256 KiB within 300 ms/chunk timeout.
+    {
+        let (_n, mut srv, cli) = spawn_pipe_pair("tclose4-16k", &sddl, 0);
+        srv.set_write_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let expected = payload.clone();
+        let cli_raw = cli.raw().0 as usize;
+        let reader = std::thread::spawn(move || {
+            let h = HANDLE(cli_raw as *mut _);
+            let mut out = vec![0u8; total_bytes];
+            let mut off = 0usize;
+            while off < out.len() {
+                std::thread::sleep(Duration::from_millis(20));
+                let step = (out.len() - off).min(2 * 1024);
+                let got = read_all_sync_handle(h, &mut out[off..off + step]);
+                assert_eq!(got, step);
+                off += got;
+            }
+            out
+        });
+        srv.write_all(&payload).unwrap();
+        assert_eq!(reader.join().unwrap(), expected);
+        drop(cli);
+    }
+
+    // Negative control (T-CLOSE-4c, 64 KiB chunking): same 100 KiB/s reader exceeds 300 ms per chunk -> TimedOut + closed.
+    {
+        let (_n, mut srv, cli) = spawn_pipe_pair("tclose4c-64k", &sddl, 0);
+        srv.set_write_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        srv.set_test_write_chunk_bytes(64 * 1024);
+        let cli_raw = cli.raw().0 as usize;
+        let stop_reader = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sr = stop_reader.clone();
+        let reader = std::thread::spawn(move || {
+            let h = HANDLE(cli_raw as *mut _);
+            let mut buf = [0u8; 2 * 1024];
+            while !sr.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+                let mut n = 0u32;
+                let ok = unsafe {
+                    windows::Win32::Storage::FileSystem::ReadFile(
+                        h,
+                        Some(&mut buf),
+                        Some(&mut n),
+                        None,
+                    )
+                };
+                if ok.is_err() || n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let err = srv.write_all(&payload).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        let follow = srv.write(b"after").unwrap_err();
+        assert_eq!(follow.kind(), ErrorKind::BrokenPipe);
+        stop_reader.store(true, Ordering::SeqCst);
+        drop(srv);
+        drop(cli);
+        reader.join().unwrap();
+    }
+}
+
+#[test]
+fn ws1a_t_close_5_stalled_reader_after_100kib_disconnects() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let (_n, mut srv, cli) = spawn_pipe_pair("tclose5", &sddl, 0);
+    srv.set_write_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+
+    let cli_raw = cli.raw().0 as usize;
+    let (stalled_tx, stalled_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let h = HANDLE(cli_raw as *mut _);
+        let mut drained = vec![0u8; 100 * 1024];
+        let got = read_all_sync_handle(h, &mut drained);
+        assert_eq!(got, 100 * 1024);
+        // Now stall completely while keeping handle open until server times out.
+        let _ = stalled_rx.recv();
+    });
+
+    let big = vec![0x3Cu8; 512 * 1024];
+    let t0 = Instant::now();
+    let err = srv.write_all(&big).unwrap_err();
+    let elapsed = t0.elapsed();
+    assert_eq!(err.kind(), ErrorKind::TimedOut);
+    assert!(
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(2),
+        "unexpected stall disconnect elapsed {elapsed:?}"
+    );
+    assert_eq!(
+        srv.write(b"after-stall").unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
+
+    let _ = stalled_tx.send(());
+    reader.join().unwrap();
+    drop(cli);
+}
+
+#[test]
 fn ws1a_smb_loopback_remote_client_rejected_differential() {
     let facts = host_facts_from_current_process().unwrap();
     let perm_sddl = format!("O:{}D:(A;;GRGW;;;{})", facts.user_sid, facts.user_sid);
