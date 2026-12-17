@@ -3,4 +3,4 @@
 //! capture hub. No TCP, no network, no models.
 #![allow(clippy::result_large_err)]
 pub mod server;
-pub use server::{Approve, HostConfig, RunningHost, start};
+pub use server::{Approve, HostConfig, RunningHost, SessionPolicy, start};
