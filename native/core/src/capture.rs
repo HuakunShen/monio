@@ -138,8 +138,12 @@ fn key(id: &str, inc: u64) -> String {
 
 impl Hub {
     pub fn new(provider: Arc<dyn Provider>) -> Arc<Self> {
+        // The host id: random per process, the prefix of every host-scoped id (see `protocol::host_scope`).
+        let host_epoch = random_hex(8);
         Arc::new(Self {
-            host_epoch: random_hex(8),
+            #[cfg(feature = "audio")]
+            audio: crate::audio::AudioHub::with_prefix(&host_epoch),
+            host_epoch,
             provider,
             st: Mutex::new(HubState {
                 refs: HashMap::new(),
@@ -150,8 +154,6 @@ impl Hub {
             start_cv: std::sync::Condvar::new(),
             next_entry: AtomicU64::new(1),
             physical_captures_started: AtomicU64::new(0),
-            #[cfg(feature = "audio")]
-            audio: Default::default(),
         })
     }
     pub fn provider_permission(&self, capability: &str) -> Option<crate::permissions::Status> {
@@ -293,7 +295,7 @@ impl Hub {
             ));
         }
         let sub = Arc::new(SubInner {
-            id: format!("u{}", random_hex(5)),
+            id: format!("{}.u{}", self.host_epoch, random_hex(5)),
             stream_epoch: d.incarnation,
             target: r.clone(),
             session: session.into(),

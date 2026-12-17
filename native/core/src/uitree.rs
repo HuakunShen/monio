@@ -302,6 +302,18 @@ struct St {
 #[derive(Default)]
 pub struct SnapshotStore {
     st: Mutex<St>,
+    /// `<hostId>.` prefix of snapshot ids, so element tokens are host-scoped (empty only in unit tests).
+    id_prefix: String,
+}
+
+impl SnapshotStore {
+    /// A store whose snapshot ids (and so element tokens `<hostId>.<snap>:<i>`) are scoped to one host process.
+    pub fn with_prefix(host_id: &str) -> Self {
+        Self {
+            st: Default::default(),
+            id_prefix: format!("{host_id}."),
+        }
+    }
 }
 
 fn stale() -> RpcError {
@@ -346,7 +358,7 @@ impl SnapshotStore {
         max_depth: u32,
         elements: Vec<UiElement>,
     ) -> (String, Vec<String>) {
-        let id = crate::protocol::random_hex(8);
+        let id = format!("{}{}", self.id_prefix, crate::protocol::random_hex(8));
         let mut st = self.st.lock().unwrap();
         let mut replaced = Vec::new();
         if let Some(old) = st
