@@ -3,7 +3,7 @@
 //!   monio --runtime-dir DIR status
 //!   monio --runtime-dir DIR permissions [capability]   (default screen.read)
 //!   monio --runtime-dir DIR targets
-//!   monio --runtime-dir DIR mcp [--http [PORT]]      (native MCP server, read-only; see src/mcp.rs)
+//!   monio --runtime-dir DIR mcp [--http [PORT]] [--tools a,b]      (native MCP server, read-only; see src/mcp.rs)
 //!   monio --runtime-dir DIR read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]
 //!
 //! It is only a client: it can read what the host and its approval policy allow, nothing more. Frames go to
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: monio --runtime-dir DIR <mcp [--http [PORT]]|status|permissions [capability]|targets|read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]>"
+        "usage: monio --runtime-dir DIR <mcp [--http [PORT]] [--tools a,b]|status|permissions [capability]|targets|read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]>"
     );
     std::process::exit(2)
 }
@@ -45,7 +45,19 @@ fn main() {
     #[cfg(feature = "mcp")]
     if cmd == "mcp" {
         // Native MCP server (stdio by default; `--http [PORT]` for loopback HTTP). Connects lazily on the first tool call.
-        let s = monio_native_client::mcp::Server::new(&dir);
+        let mut s = monio_native_client::mcp::Server::new(&dir);
+        if let Some(i) = rest.iter().position(|x| x == "--tools") {
+            let names: Vec<String> = rest
+                .get(i + 1)
+                .map(|v| {
+                    v.split(',')
+                        .filter(|x| !x.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            s = s.select_tools(&names).unwrap_or_else(|e| fail("tools", e));
+        }
         match rest.iter().position(|x| x == "--http") {
             Some(i) => {
                 let port = rest.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(0);

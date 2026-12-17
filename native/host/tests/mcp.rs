@@ -85,7 +85,7 @@ async fn mcp_stdio_lists_reads_and_refuses() {
         .collect();
     assert_eq!(
         names,
-        ["monio_list_targets", "monio_read_frame"],
+        ["monio_describe", "monio_list_targets", "monio_read_frame"],
         "no write/camera/mic/OBS tools exist"
     );
     let t = c
@@ -240,7 +240,10 @@ async fn mcp_http_needs_token_and_refuses_browsers() {
         .iter()
         .map(|t| t.name.to_string())
         .collect();
-    assert_eq!(names, ["monio_list_targets", "monio_read_frame"]);
+    assert_eq!(
+        names,
+        ["monio_describe", "monio_list_targets", "monio_read_frame"]
+    );
     let t = c
         .call_tool(params("monio_list_targets", json!({})))
         .await
@@ -251,6 +254,66 @@ async fn mcp_http_needs_token_and_refuses_browsers() {
     let _ = c.cancel().await;
     let _ = mcp.kill();
     let _ = mcp.wait();
+    let _ = host.kill();
+    let _ = host.wait();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mcp_tool_selection_narrows_and_rejects_typos() {
+    let (mut host, cli, rt) = start_host();
+    // A typo must fail at startup, not silently expose or hide a tool.
+    let bad = Command::new(&cli)
+        .args([
+            "--runtime-dir",
+            rt.to_str().unwrap(),
+            "mcp",
+            "--tools",
+            "monio_list_target",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown tool"));
+    let mut mcp = tokio::process::Command::new(&cli)
+        .args([
+            "--runtime-dir",
+            rt.to_str().unwrap(),
+            "mcp",
+            "--tools",
+            "monio_list_targets",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (i, o) = (mcp.stdin.take().unwrap(), mcp.stdout.take().unwrap());
+    let c = tokio::time::timeout(T, ().serve((o, i)))
+        .await
+        .unwrap()
+        .unwrap();
+    let names: Vec<String> = c
+        .list_tools(Default::default())
+        .await
+        .unwrap()
+        .tools
+        .iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert_eq!(
+        names,
+        ["monio_list_targets"],
+        "only the selected tool is listed"
+    );
+    assert!(
+        c.call_tool(params("monio_read_frame", json!({"target": "x"})))
+            .await
+            .is_err(),
+        "an unselected tool is refused by name"
+    );
+    let _ = c.cancel().await;
+    let _ = mcp.kill().await;
     let _ = host.kill();
     let _ = host.wait();
 }

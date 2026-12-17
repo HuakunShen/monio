@@ -79,6 +79,22 @@ impl Server {
         }
     }
 
+    #[tool(
+        description = "Describe this monio host build: capability groups available or not compiled in, capabilities and served methods."
+    )]
+    async fn monio_describe(&self) -> Result<CallToolResult, ErrorData> {
+        let inner = self.inner.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            inner.with_client(|c| c.describe().map_err(|e| e.to_string()))
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(match r {
+            Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
+            Err(e) => err_result(e),
+        })
+    }
+
     #[tool(description = "List the windows this monio host has approved for reading.")]
     async fn monio_list_targets(&self) -> Result<CallToolResult, ErrorData> {
         let inner = self.inner.clone();
@@ -150,7 +166,34 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
+/// Every tool this build can serve, with the capability group that owns it (design doc 19, section 5.2).
+pub const TOOLS: &[(&str, &str)] = &[
+    ("monio_describe", "core"),
+    ("monio_list_targets", "screen"),
+    ("monio_read_frame", "screen"),
+];
+
 impl Server {
+    /// Narrow the served tools to `names` (a launch-time selection; a selection can only remove tools, never add).
+    /// An unknown name is an error so a typo cannot silently expose or hide something.
+    pub fn select_tools(mut self, names: &[String]) -> Result<Self, String> {
+        for n in names {
+            if !TOOLS.iter().any(|(t, _)| t == n) {
+                let known: Vec<&str> = TOOLS.iter().map(|(t, _)| *t).collect();
+                return Err(format!(
+                    "unknown tool {n}; this build has: {}",
+                    known.join(", ")
+                ));
+            }
+        }
+        for (t, _) in TOOLS {
+            if !names.iter().any(|n| n == t) {
+                self.tool_router.remove_route(t);
+            }
+        }
+        Ok(self)
+    }
+
     /// JSON-RPC over stdio until the client closes stdin.
     pub fn serve_stdio(&self) -> Result<(), String> {
         let rt = runtime()?;
