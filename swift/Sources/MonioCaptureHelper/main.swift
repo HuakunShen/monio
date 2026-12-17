@@ -41,10 +41,16 @@ func png(_ buf: CVPixelBuffer) -> (Data, Int, Int)? {
 }
 
 final class Streams: @unchecked Sendable {
-  private var m: [String: MonioWindowStream] = [:]
+  private var m: [String: (gen: Int, s: MonioWindowStream)] = [:]
   private let l = NSLock()
-  func set(_ id: String, _ s: MonioWindowStream) -> MonioWindowStream? { l.lock(); defer { l.unlock() }; let old = m[id]; m[id] = s; return old }
-  func take(_ id: String) -> MonioWindowStream? { l.lock(); defer { l.unlock() }; return m.removeValue(forKey: id) }
+  func set(_ id: String, _ gen: Int, _ s: MonioWindowStream) -> MonioWindowStream? { l.lock(); defer { l.unlock() }; let old = m[id]?.s; m[id] = (gen, s); return old }
+  /// Remove and return the stream for `id`; when `gen` is given, only if it is that start's stream.
+  func take(_ id: String, gen: Int? = nil) -> MonioWindowStream? {
+    l.lock(); defer { l.unlock() }
+    guard let e = m[id], gen == nil || e.gen == gen else { return nil }
+    m[id] = nil
+    return e.s
+  }
 }
 let streams = Streams()
 
@@ -70,10 +76,11 @@ func handle(_ line: String) async {
         guard let (d, w, h) = png(f.buffer) else { return emit(["t": "error", "id": id, "msg": "frame too large to encode"]) }
         emit(["t": "frame", "id": id, "gen": gen, "seq": f.seq, "w": w, "h": h], payload: d)
       }
-      if let old = streams.set(id, s) { await old.stop() }
-    } catch { emit(["t": "stopped", "id": id, "msg": "\(error)"]) }
+      if let old = streams.set(id, gen, s) { await old.stop() }
+    } catch { emit(["t": "stopped", "id": id, "gen": gen, "msg": "\(error)"]) }
   case "stop":
-    if let id = cmd["id"] as? String, let s = streams.take(id) { await s.stop() }
+    // A stop for an older start (generation mismatch) must not stop a newer stream of the same window.
+    if let id = cmd["id"] as? String, let s = streams.take(id, gen: cmd["gen"] as? Int) { await s.stop() }
   default:
     emit(["t": "error", "id": "", "msg": "unknown command"])
   }

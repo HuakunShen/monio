@@ -142,9 +142,16 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                 }
             }
             Some("stopped") | Some("error") => {
-                // The queue's age/status then turns `stale`; a stopped window is also reaped via list().
-                if let Some(id) = h.get("id").and_then(Value::as_str) {
-                    i.sinks.lock().unwrap().remove(id);
+                // Only a `stopped` for the CURRENT generation ends delivery; an `error` (e.g. one
+                // oversize frame) leaves the stream and its sink alone. The guard still stops it.
+                if h.get("t").and_then(Value::as_str) == Some("stopped")
+                    && let Some(id) = h.get("id").and_then(Value::as_str)
+                {
+                    let g = h.get("gen").and_then(Value::as_u64).unwrap_or(0);
+                    let mut sinks = i.sinks.lock().unwrap();
+                    if sinks.get(id).is_some_and(|(cur, _)| *cur == g) {
+                        sinks.remove(id);
+                    }
                 }
                 eprintln!("monio-host: helper: {h}");
             }
