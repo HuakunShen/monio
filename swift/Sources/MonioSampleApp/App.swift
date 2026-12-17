@@ -81,13 +81,14 @@ final class Model: ObservableObject {
       if let a = audio { aSub = try hub.subscribe(a, audio: { c in box.update(c.levels().peak) }) }
     } catch { status = "\(error)"; refreshPermissions() }
     if let p = publication { server.unpublish(p); publication = nil }
+    if server.isListening { server.stop() }
   }
 
   func togglePublish() {
-    if let p = publication { server.unpublish(p); publication = nil; return }
+    if let p = publication { server.unpublish(p); publication = nil; server.stop(); return }
     guard video != nil || audio != nil else { status = "Pick a source first"; return }
     do {
-      if server.port == 0 { try server.start() }
+      if !server.isListening { try server.start() }
       publication = server.publish(PublicationSpec(video: video, audio: audio))
     } catch { status = "\(error)" }
   }
