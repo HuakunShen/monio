@@ -107,3 +107,10 @@ After the owner granted Camera and Microphone to `one.monio.sample`: in the Samp
 a loopback viewer received 180 JPEG frames in 6 s (30 fps, max 280 KB/frame) and mic audio (peak 0.047 with a played sound); the URL in the OBS Browser Source
 showed the live camera; a 30.15 s OBS recording has h264 1920x1080 + AAC, no black frames, mic max -5.4 dB / mean -42.4 dB (room mostly quiet; played test sounds captured).
 Recording kept outside the repo (it shows the owner's face). Not yet: A/V offset for real devices, Add to OBS against a live OBS (server not enabled).
+
+## Sample consumes the shared host through its own UI (2026-12-17, cua-driver, REAL capture)
+Sample started with `MONIO_HOST_DIR` pointing at a `monio-host --helper-jpeg` (Screen Recording is held by the host, NOT by the Sample: "Screen / system audio: not granted" in the Sample).
+Video picker listed "Host: <app>" windows; picked "Host: OBS Studio" (live preview showed OBS), audio "Host system audio", Publish; a loopback viewer got 35 video frames + 300 audio chunks, peak 0.359 with a played sound. PASS.
+Bug found and fixed here: the Sample listed targets in a short-lived session and gave each source that session's target ref, which the source's own session rejects (`staleTarget at targets.resolve`).
+Target refs are per-session by design; `HostWindowSource` now takes `match: (app, title)` and resolves it inside its own session.
+Gotcha: rebuilding the ad-hoc-signed Sample changes its cdhash and macOS forgets the Camera/Microphone grants ("not asked" again). Do not rebuild before a real-device test; a stable signing identity fixes this (owner item).

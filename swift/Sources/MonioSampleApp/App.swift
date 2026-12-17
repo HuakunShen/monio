@@ -75,7 +75,7 @@ final class Model: ObservableObject {
        let c = try? MonioHostClient.connect(runtimeDir: dir, name: "sample-list") {
       _ = try? c.openSession()
       for t in (try? c.targets()) ?? [] {
-        hub.register(HostWindowSource(id: "host:\(t.target)", label: "Host: \(t.app)", runtimeDir: dir, targetID: t.target))
+        hub.register(HostWindowSource(id: "host:\(t.app)|\(t.title ?? "")", label: "Host: \(t.app)", runtimeDir: dir, match: (t.app, t.title)))
       }
       hub.register(HostAudioSource(runtimeDir: dir))  // appears in the audio picker as "Host system audio"
       c.close()
