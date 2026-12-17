@@ -34,3 +34,22 @@ test("mcp stdio: initialize, list tools, list targets, read a frame, refuse unkn
     assert.equal((await rpc("tools/call", { name: "type_text", arguments: {} })).result.isError, true);
   } finally { mcp.kill(); host.kill(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("mcp http: loopback, bearer token required, Origin and bad Host refused, tools work", async () => {
+  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "mh-"));
+  const host = spawn(BIN, ["--runtime-dir", dir, "--synthetic", "--approve", "all", "--grant", "screen.read"], { stdio: ["ignore", "ignore", "pipe"] });
+  await new Promise<void>((res) => host.stderr!.on("data", (d) => String(d).includes("ready") && res()));
+  const mcp = spawn("node", [path.join(import.meta.dirname, "../src/mcp.ts"), "--runtime-dir", dir, "--http"], { stdio: ["ignore", "ignore", "pipe"] });
+  const ready: string = await new Promise((res) => mcp.stderr!.on("data", (d) => /ready/.test(String(d)) && res(String(d))));
+  const url = /url=(\S+)/.exec(ready)![1], token = /token=(\S+)/.exec(ready)![1];
+  const post = (headers: Record<string, string>, body: object) => fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+  try {
+    const call = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "monio_list_targets", arguments: {} } };
+    assert.equal((await post({}, call)).status, 401, "no token");
+    assert.equal((await post({ authorization: "Bearer wrong" }, call)).status, 401, "wrong token");
+    assert.equal((await post({ authorization: `Bearer ${token}`, origin: "https://evil.example" }, call)).status, 403, "browser origin");
+    const ok = await (await post({ authorization: `Bearer ${token}` }, call)).json() as any;
+    assert.equal(JSON.parse(ok.result.content[0].text).length, 3);
+    assert.equal((await post({ authorization: `Bearer ${token}` }, { jsonrpc: "2.0", method: "notifications/initialized" })).status, 202);
+  } finally { mcp.kill(); host.kill(); fs.rmSync(dir, { recursive: true, force: true }); }
+});

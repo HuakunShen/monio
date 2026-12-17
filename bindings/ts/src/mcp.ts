@@ -1,8 +1,12 @@
 // Minimal MCP server over stdio (newline-delimited JSON-RPC 2.0) in front of a running monio-host.
 // Read-only: it can list the windows the host has approved and read one frame of one. No input injection, no
 // camera, no microphone, no recording. Authority is the host's own session grants; this process never widens them.
-// usage: node src/mcp.ts --runtime-dir DIR        (or env MONIO_HOST_DIR)
+// usage: node src/mcp.ts --runtime-dir DIR [--http [PORT]]   (or env MONIO_HOST_DIR)
+// stdio by default. --http serves POST /mcp (Streamable-HTTP style, JSON replies) on 127.0.0.1 only, behind a random bearer
+// token printed once on stderr; wrong Host or any Origin header is refused (DNS-rebinding / browser-page defence).
 import readline from "node:readline";
+import http from "node:http";
+import crypto from "node:crypto";
 import { MonioClient } from "./index.ts";
 
 const dir = (() => { const i = process.argv.indexOf("--runtime-dir"); return i > 0 ? process.argv[i + 1] : process.env.MONIO_HOST_DIR; })();
@@ -37,16 +41,48 @@ async function callTool(name: string, args: any): Promise<{ content: Content[]; 
   }
 }
 
-const send = (m: object) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
-readline.createInterface({ input: process.stdin }).on("line", async (line) => {
-  let m: any; try { m = JSON.parse(line); } catch { return send({ id: null, error: { code: -32700, message: "parse error" } }); }
-  if (m.id === undefined) return; // notification
+async function handle(m: any): Promise<object | undefined> {
+  if (m?.id === undefined) return undefined; // notification
+  const ok = (result: object) => ({ jsonrpc: "2.0", id: m.id, result });
+  const err = (code: number, message: string) => ({ jsonrpc: "2.0", id: m.id, error: { code, message } });
   switch (m.method) {
-    case "initialize": return send({ id: m.id, result: { protocolVersion: m.params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "monio-mcp", version: "0.0.1" } } });
-    case "ping": return send({ id: m.id, result: {} });
-    case "tools/list": return send({ id: m.id, result: { tools: TOOLS } });
-    case "tools/call": return send({ id: m.id, result: await callTool(m.params?.name, m.params?.arguments) });
-    default: return send({ id: m.id, error: { code: -32601, message: `method not found: ${m.method}` } });
+    case "initialize": return ok({ protocolVersion: m.params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "monio-mcp", version: "0.0.1" } });
+    case "ping": return ok({});
+    case "tools/list": return ok({ tools: TOOLS });
+    case "tools/call": return ok(await callTool(m.params?.name, m.params?.arguments));
+    default: return err(-32601, `method not found: ${m.method}`);
   }
-});
-process.stdin.on("end", () => { client?.dispose(); process.exit(0); });
+}
+
+const hi = process.argv.indexOf("--http");
+if (hi > 0) {
+  const port = Number(process.argv[hi + 1]) || 0;
+  const token = crypto.randomBytes(32).toString("hex");
+  const server = http.createServer(async (req, res) => {
+    const deny = (code: number, msg: string) => { res.writeHead(code, { "content-type": "text/plain" }); res.end(msg); };
+    const addr = server.address() as { port: number };
+    if (req.headers.origin !== undefined) return deny(403, "origin not allowed");
+    if (req.headers.host !== `127.0.0.1:${addr.port}` && req.headers.host !== `localhost:${addr.port}`) return deny(403, "bad host");
+    const given = Buffer.from(String(req.headers.authorization ?? ""));
+    const want = Buffer.from(`Bearer ${token}`);
+    if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) return deny(401, "unauthorized");
+    if (req.method !== "POST" || req.url !== "/mcp") return deny(404, "POST /mcp only");
+    const chunks: Buffer[] = []; let n = 0;
+    for await (const c of req) { n += c.length; if (n > 1 << 20) return deny(413, "too large"); chunks.push(c as Buffer); }
+    let m: any; try { m = JSON.parse(Buffer.concat(chunks).toString()); } catch { return deny(400, "parse error"); }
+    const out = await handle(m);
+    if (!out) { res.writeHead(202); return res.end(); }
+    res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(out));
+  });
+  server.listen(port, "127.0.0.1", () => {
+    const p = (server.address() as { port: number }).port;
+    process.stderr.write(`monio-mcp http ready url=http://127.0.0.1:${p}/mcp token=${token}\n`);
+  });
+} else {
+  const send = (m: object) => process.stdout.write(JSON.stringify(m) + "\n");
+  readline.createInterface({ input: process.stdin }).on("line", async (line) => {
+    let m: any; try { m = JSON.parse(line); } catch { return send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } }); }
+    const out = await handle(m); if (out) send(out);
+  });
+  process.stdin.on("end", () => { client?.dispose(); process.exit(0); });
+}
