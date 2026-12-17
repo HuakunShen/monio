@@ -114,3 +114,9 @@ Video picker listed "Host: <app>" windows; picked "Host: OBS Studio" (live previ
 Bug found and fixed here: the Sample listed targets in a short-lived session and gave each source that session's target ref, which the source's own session rejects (`staleTarget at targets.resolve`).
 Target refs are per-session by design; `HostWindowSource` now takes `match: (app, title)` and resolves it inside its own session.
 Gotcha: rebuilding the ad-hoc-signed Sample changes its cdhash and macOS forgets the Camera/Microphone grants ("not asked" again). Do not rebuild before a real-device test; a stable signing identity fixes this (owner item).
+
+## Real camera + mic: stream timing (2026-12-17, after the owner re-granted)
+Sample (no host) with MacBook Pro Camera + MacBook Pro Microphone, 8 s viewer: 240 video frames, 80 audio chunks.
+Both streams carry the shared host-monotonic clock; arrival lag relative to capture pts: video 22.8 ms, audio 16.2 ms (6.6 ms apart), so the page's 120 ms play-out delay absorbs it.
+NOT measured: physical device latency (camera glass-to-pts, mic buffer) needs an external stimulus (flash + click) and is not claimed.
+Rebuilding did not drop the grants this time (they were re-granted by the owner before the run).
