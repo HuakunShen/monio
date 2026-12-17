@@ -195,8 +195,11 @@ fn describe(sh: &Shared) -> Value {
     }
     json!({
         "protocol": {"major": PROTOCOL_MAJOR, "minor": PROTOCOL_MINOR},
+        "protocolVersion": version_string((PROTOCOL_MAJOR, PROTOCOL_MINOR)),
+        "minClientVersion": version_string(MIN_CLIENT_VERSION),
         "build": {"version": env!("CARGO_PKG_VERSION"), "registry": 1},
         "hostEpoch": sh.hub.host_epoch,
+        "hostId": sh.hub.host_epoch,
         "groups": groups,
         "capabilities": caps,
         "methods": methods,
@@ -357,6 +360,10 @@ struct Shared {
     record: crate::record::RecordHost,
     #[cfg(feature = "trajectory")]
     traj: crate::trajectory::TrajHost,
+    /// Recording ids `record.start` returned in THIS host process. A `recordingId` that is not one of them but
+    /// names a recording on disk was minted by an earlier host process: `stopped` + `hostRestarted`.
+    #[cfg(feature = "record")]
+    minted_recordings: Mutex<HashSet<String>>,
 }
 
 fn secure_dir(p: &Path) -> std::io::Result<()> {
@@ -479,11 +486,13 @@ pub fn start_with(
         counters: Mutex::new(HashMap::new()),
         desktop,
         #[cfg(feature = "ui-tree")]
-        snapshots: Default::default(),
+        snapshots: monio_native_core::uitree::SnapshotStore::with_prefix(&hub.host_epoch),
         #[cfg(feature = "record")]
         record,
         #[cfg(feature = "trajectory")]
         traj,
+        #[cfg(feature = "record")]
+        minted_recordings: Mutex::new(HashSet::new()),
     });
     let shared_for_host = shared.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -713,6 +722,7 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
     });
     let mut authed = false;
     let mut challenge: Option<String> = None; // outstanding server nonce, single use
+    let mut client_ver: Option<(u32, u32)> = None; // protocol version the client declared at hello
     let mut session: Option<Arc<Session>> = None;
     while let Ok(req) = rx.recv() {
         if let Some(s) = &session {
@@ -732,6 +742,9 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
                 "auth",
                 "hello required first",
             ))
+        } else if let Some(e) = stale_host_ref(sh, &req.method, &req.params) {
+            // An id (or pinned hostId) of an earlier host process: refused, never silently re-bound.
+            Err(e)
         } else {
             #[cfg(feature = "trajectory")]
             let r = traj_dispatch(
@@ -742,6 +755,7 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
                 &mut authed,
                 &mut session,
                 &mut challenge,
+                &mut client_ver,
             );
             #[cfg(not(feature = "trajectory"))]
             let r = dispatch(
@@ -752,6 +766,7 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
                 &mut authed,
                 &mut session,
                 &mut challenge,
+                &mut client_ver,
             );
             r
         };
@@ -787,6 +802,10 @@ fn serve_data(sh: &Arc<Shared>, c: &mut UnixStream, id: &Value, p: &Value, authe
     let Some(ticket) = p.get("ticket").and_then(Value::as_str) else {
         return fail(c, bad());
     };
+    // A ticket an earlier host process minted: say so (typed), never a generic "bad ticket".
+    if let Some(e) = stale_host_ref(sh, "data.attach", p) {
+        return fail(c, e);
+    }
     // Single use: removed whether or not it turns out valid.
     let entry = sh.tickets.lock().unwrap().remove(ticket);
     let Some((sid, sub_id, exp)) = entry.filter(|e| e.2 > std::time::Instant::now()) else {
@@ -1082,6 +1101,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |x, (p, q)| x | (p ^ q)) == 0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     sh: &Arc<Shared>,
     peer_info: &crate::peer::PeerInfo,
@@ -1090,6 +1110,7 @@ fn dispatch(
     authed: &mut bool,
     session: &mut Option<Arc<Session>>,
     challenge: &mut Option<String>,
+    client_ver: &mut Option<(u32, u32)>,
 ) -> Result<Value, RpcError> {
     match method {
         "host.challenge" => {
@@ -1136,9 +1157,11 @@ fn dispatch(
                     "hello",
                     format!("host speaks major {PROTOCOL_MAJOR}"),
                 )
+                .reason("versionMismatch")
                 .next("upgrade"));
             }
             *authed = true;
+            *client_ver = Some((h.major, h.minor));
             let (name, sim) = sh.hub.provider_name();
             Ok(serde_json::to_value(HelloResult {
                 major: PROTOCOL_MAJOR,
@@ -1165,10 +1188,15 @@ fn dispatch(
                     max_subscriptions_per_session: MAX_SUBS,
                     max_in_flight_reads: 1,
                 },
+                host_id: Some(sh.hub.host_epoch.clone()),
+                protocol_version: Some(version_string((PROTOCOL_MAJOR, PROTOCOL_MINOR))),
+                min_client_version: Some(version_string(MIN_CLIENT_VERSION)),
             })
             .unwrap())
         }
-        "host.health" => Ok(json!({"ok": true, "hostEpoch": sh.hub.host_epoch})),
+        "host.health" => {
+            Ok(json!({"ok": true, "hostEpoch": sh.hub.host_epoch, "hostId": sh.hub.host_epoch}))
+        }
         "host.describe" => Ok(describe(sh)),
         "session.open" => {
             if session.is_some() {
@@ -1179,6 +1207,9 @@ fn dispatch(
                 ));
             }
             use monio_native_core::permissions::CAPABILITIES;
+            // Version negotiation BEFORE any capability is looked at: a refused client is granted nothing.
+            let ver = negotiate_version(&p, *client_ver)?;
+            let newer_client = ver.1 > PROTOCOL_MINOR;
             // Always-available (no OS permission): enumerating and choosing targets.
             let allowed = |c: &str| {
                 matches!(c, "metadata.list" | "target.select")
@@ -1194,10 +1225,16 @@ fn dispatch(
                     )
                 })?,
             };
-            if requested.len() > 32
-                || requested
+            // A client of a NEWER minor may ask for capabilities this host does not know: they are denied (reason
+            // `unknownCapability`), never granted. For any other client an unknown name refuses the whole open.
+            let (requested, unknown): (Vec<String>, Vec<String>) = requested
+                .into_iter()
+                .partition(|c| CAPABILITIES.contains(&c.as_str()));
+            if requested.len() + unknown.len() > 32
+                || (!unknown.is_empty() && !newer_client)
+                || unknown
                     .iter()
-                    .any(|c| !CAPABILITIES.contains(&c.as_str()))
+                    .any(|c| c.len() > 64 || c.chars().any(|ch| ch.is_control()))
             {
                 return Err(RpcError::new(
                     ErrorCode::BadRequest,
@@ -1207,6 +1244,9 @@ fn dispatch(
             }
             // Additive: why each denied capability was denied (notCompiledIn, backendUnavailable, notGranted, policy).
             let mut reasons = serde_json::Map::new();
+            for c in &unknown {
+                reasons.insert(c.clone(), json!("unknownCapability"));
+            }
             let (mut granted, mut denied): (Vec<String>, Vec<String>) =
                 requested.into_iter().partition(|c| {
                     let why = missing_reason(sh, c).or((!allowed(c)).then_some("notGranted"));
@@ -1232,9 +1272,11 @@ fn dispatch(
                 }
                 denied.extend(drop);
             }
+            denied.extend(unknown);
             let s = Arc::new(Session {
                 data_streams: Mutex::new(Vec::new()),
-                id: random_hex(8),
+                // Host-scoped: a later host process recognises (and refuses) it as `hostRestarted`.
+                id: format!("{}.{}", sh.hub.host_epoch, random_hex(8)),
                 generation: AtomicU64::new(1),
                 writable: AtomicBool::new(true),
                 approved: Mutex::new(HashSet::new()),
@@ -1245,7 +1287,10 @@ fn dispatch(
                 hard_until: std::time::Instant::now() + sh.lease * 32,
             });
             let out = json!({"session": s.id, "generation": 1, "granted": granted, "denied": denied,
-                "deniedReasons": reasons});
+                "deniedReasons": reasons, "hostId": sh.hub.host_epoch,
+                "protocolVersion": version_string((PROTOCOL_MAJOR, ver.1.min(PROTOCOL_MINOR))),
+                "hostProtocolVersion": version_string((PROTOCOL_MAJOR, PROTOCOL_MINOR)),
+                "minClientVersion": version_string(MIN_CLIENT_VERSION)});
             sh.sessions.lock().unwrap().insert(s.id.clone(), s.clone());
             *session = Some(s);
             Ok(out)
@@ -1412,7 +1457,7 @@ fn dispatch(
                     "too many outstanding tickets",
                 ));
             }
-            let ticket = random_hex(24);
+            let ticket = format!("{}.{}", sh.hub.host_epoch, random_hex(24));
             t.insert(
                 ticket.clone(),
                 (s.id.clone(), sid.to_string(), now + Duration::from_secs(10)),
@@ -1481,7 +1526,7 @@ fn dispatch(
                     "too many outstanding tickets",
                 ));
             }
-            let ticket = random_hex(24);
+            let ticket = format!("{}.{}", sh.hub.host_epoch, random_hex(24));
             t.insert(
                 ticket.clone(),
                 (s.id.clone(), sid.to_string(), now + Duration::from_secs(10)),
@@ -1751,13 +1796,23 @@ fn dispatch(
                 }
                 Ok(sh.hub.resolve(&s.id, &r)?.id)
             };
-            sh.record.start_recording(&record_caller(&s), &p, &resolve)
+            let r = sh.record.start_recording(&record_caller(&s), &p, &resolve);
+            if let Some(id) = r.as_ref().ok().and_then(|v| v["recordingId"].as_str()) {
+                sh.minted_recordings.lock().unwrap().insert(id.to_string());
+            }
+            r
         }
         #[cfg(feature = "record")]
         "record.pause" | "record.resume" | "record.stop" | "record.state" | "record.list"
         | "record.release" | "record.discard" => {
             let s = need_session(session)?;
-            sh.record.call(method, &record_caller(&s), &p)
+            let r = sh.record.call(method, &record_caller(&s), &p);
+            match r {
+                Err(e) if e.code == ErrorCode::NotFound && earlier_host_recording(sh, &p) => {
+                    Err(host_restarted(method))
+                }
+                r => r,
+            }
         }
         // The ONLY path that starts a trajectory (test trajectory_one_call_site.rs).
         #[cfg(feature = "trajectory")]
@@ -1791,6 +1846,105 @@ fn dispatch(
     }
 }
 
+/// `stopped` + reason `hostRestarted`: the id or session belongs to an earlier host process. Not retryable; the
+/// client reconnects and opens a NEW session (with a fresh approval), nothing is re-bound.
+fn host_restarted(stage: &str) -> RpcError {
+    RpcError::new(
+        ErrorCode::Stopped,
+        stage,
+        "the host restarted; ids from the earlier host process are void",
+    )
+    .reason("hostRestarted")
+    .next("session.open")
+}
+
+/// Request params naming a host-scoped id (`<hostId>.<rest>`), plus an explicit `hostId` pin.
+const HOST_SCOPED_KEYS: &[&str] = &[
+    "session",
+    "sessionId",
+    "target",
+    "subscription",
+    "ticket",
+    "elementToken",
+];
+
+/// Refusal for a request that pins another `hostId` or carries a host-scoped id minted by another host process.
+/// Ids of THIS host, ids of no host-scoped form and absent fields pass (their own checks apply).
+fn stale_host_ref(sh: &Shared, method: &str, p: &Value) -> Option<RpcError> {
+    let me = sh.hub.host_epoch.as_str();
+    if let Some(pin) = p.get("hostId")
+        && pin.as_str() != Some(me)
+    {
+        return Some(host_restarted(method));
+    }
+    HOST_SCOPED_KEYS
+        .iter()
+        .filter_map(|k| p.get(*k).and_then(Value::as_str))
+        .any(|id| host_scope(id).is_some_and(|h| h != me))
+        .then(|| host_restarted(method))
+}
+
+/// A `recordingId` this host process never returned that names a recording in the recordings directory: it was
+/// minted by an earlier host process on the same directory.
+#[cfg(feature = "record")]
+fn earlier_host_recording(sh: &Shared, p: &Value) -> bool {
+    let Some(id) = p.get("recordingId").and_then(Value::as_str) else {
+        return false;
+    };
+    let safe = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !safe || sh.minted_recordings.lock().unwrap().contains(id) {
+        return false;
+    }
+    let Some(dir) = sh.desktop.record.as_ref().and_then(|c| c.dir.as_ref()) else {
+        return false;
+    };
+    ["partial", "rec"]
+        .iter()
+        .any(|ext| dir.join(format!("{id}.{ext}")).exists())
+}
+
+/// Client protocol version at `session.open`: `protocolVersion` if given (it must be well formed and agree with
+/// the hello major), else the version the client declared at hello. Major mismatch or older than
+/// `MIN_CLIENT_VERSION` is `unsupported` + `versionMismatch`. A newer minor is accepted (features it alone knows
+/// are ignored).
+fn negotiate_version(p: &Value, hello: Option<(u32, u32)>) -> Result<(u32, u32), RpcError> {
+    let mismatch = |why: String| {
+        RpcError::new(ErrorCode::Unsupported, "session.open", why)
+            .reason("versionMismatch")
+            .next("upgrade")
+    };
+    let declared = match p.get("protocolVersion") {
+        None => hello,
+        Some(v) => Some(v.as_str().and_then(parse_version).ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::BadRequest,
+                "session.open",
+                "protocolVersion must be \"major.minor\"",
+            )
+            .reason("badParams")
+        })?),
+    };
+    // Fail closed: no version at all (no hello) is never served.
+    let v = declared.ok_or_else(|| mismatch("client protocol version unknown".into()))?;
+    if hello.is_some_and(|h| h.0 != v.0) || v.0 != PROTOCOL_MAJOR {
+        return Err(mismatch(format!(
+            "host speaks protocol {}",
+            version_string((PROTOCOL_MAJOR, PROTOCOL_MINOR))
+        )));
+    }
+    if v < MIN_CLIENT_VERSION {
+        return Err(mismatch(format!(
+            "host needs client protocol {} or newer",
+            version_string(MIN_CLIENT_VERSION)
+        )));
+    }
+    Ok(v)
+}
+
 #[cfg(feature = "record")]
 fn record_caller(s: &Session) -> crate::record::Caller<'_> {
     crate::record::Caller {
@@ -1812,6 +1966,7 @@ fn traj_caller(s: &Session) -> crate::trajectory::Caller<'_> {
 /// `dispatch` with the trajectory hooks around it. While no trajectory is active on the host (the default) this is
 /// one atomic load and a plain `dispatch`: nothing is cloned, recorded or written.
 #[cfg(feature = "trajectory")]
+#[allow(clippy::too_many_arguments)]
 fn traj_dispatch(
     sh: &Arc<Shared>,
     peer_info: &crate::peer::PeerInfo,
@@ -1820,16 +1975,21 @@ fn traj_dispatch(
     authed: &mut bool,
     session: &mut Option<Arc<Session>>,
     challenge: &mut Option<String>,
+    client_ver: &mut Option<(u32, u32)>,
 ) -> Result<Value, RpcError> {
     let watched = session
         .clone()
         .filter(|_| sh.traj.watching() && crate::trajectory::observed(method));
     let Some(s) = watched else {
-        return dispatch(sh, peer_info, method, p, authed, session, challenge);
+        return dispatch(
+            sh, peer_info, method, p, authed, session, challenge, client_ver,
+        );
     };
     sh.traj.gate(&s.id, method)?;
     let params = p.clone();
-    let res = dispatch(sh, peer_info, method, p, authed, session, challenge);
+    let res = dispatch(
+        sh, peer_info, method, p, authed, session, challenge, client_ver,
+    );
     sh.traj.after(
         &s.id,
         method,
