@@ -1,0 +1,163 @@
+// Monio native host client: length-prefixed JSON-RPC 2.0 over a Unix socket.
+// Erasable TypeScript only (runs under node >=22.18 and bun without a build step).
+import net from "node:net";
+import fs from "node:fs";
+import path from "node:path";
+
+export const PROTOCOL_MAJOR = 0;
+const MAX_FRAME = 256 * 1024;
+
+export type ErrorCode =
+  | "unsupported" | "consentNeeded" | "denied" | "restartSuggested" | "staleTarget" | "staleFrame"
+  | "notAuthorized" | "busy" | "resourceLimit" | "freshUnavailable" | "protectedContent"
+  | "clientTooSlow" | "hostRestarted" | "versionMismatch" | "outcomeUnknown" | "badRequest"
+  | "notFound" | "stopped";
+
+export class MonioError extends Error {
+  readonly code: ErrorCode;
+  readonly stage: string;
+  readonly retryable: boolean;
+  readonly nextAction: string | null;
+  readonly correlationId: string;
+  readonly effect: string;
+  constructor(code: ErrorCode, stage: string, message: string, retryable: boolean,
+              nextAction: string | null, correlationId: string, effect: string) {
+    super(`${code} at ${stage}: ${message}`);
+    this.name = "MonioError";
+    this.code = code; this.stage = stage; this.retryable = retryable;
+    this.nextAction = nextAction; this.correlationId = correlationId; this.effect = effect;
+  }
+}
+
+export interface TargetInfo { target: string; kind: string; app: string; geometryRevision: number; title: string | null }
+export interface FrameMeta {
+  hostEpoch: string; target: string; streamEpoch: number; seq: number; captureMonotonicNs: string;
+  droppedBefore: number; geometryRevision: number; pixelSize: [number, number]; format: string; status: string;
+}
+export interface Frame extends FrameMeta { payload: Uint8Array }
+
+type Pending = { resolve(v: any): void; reject(e: unknown): void };
+
+export class MonioClient implements AsyncDisposable {
+  #sock: net.Socket;
+  #buf = Buffer.alloc(0);
+  #next = 1;
+  #pending = new Map<string, Pending>();
+  #closed = false;
+  hello!: { major: number; minor: number; hostEpoch: string; features: string[] };
+
+  private constructor(sock: net.Socket) {
+    this.#sock = sock;
+    sock.on("data", (d) => this.#onData(d));
+    const fail = () => this.#failAll(new Error("host connection closed"));
+    sock.on("close", fail);
+    sock.on("error", fail);
+  }
+
+  /** Connect with the token file in runtimeDir (same-user filesystem access; see DEF-auth-1). */
+  static async connect(opts: { runtimeDir: string; name?: string; signal?: AbortSignal }): Promise<MonioClient> {
+    const token = fs.readFileSync(path.join(opts.runtimeDir, "host.token"), "utf8");
+    const sock = net.createConnection(path.join(opts.runtimeDir, "host.sock"));
+    await new Promise<void>((res, rej) => {
+      const onAbort = () => { sock.destroy(); rej(opts.signal!.reason ?? new Error("aborted")); };
+      opts.signal?.addEventListener("abort", onAbort, { once: true });
+      sock.once("connect", () => { opts.signal?.removeEventListener("abort", onAbort); res(); });
+      sock.once("error", rej);
+    });
+    const c = new MonioClient(sock);
+    try {
+      c.hello = await c.call("host.hello", { token, major: PROTOCOL_MAJOR, minor: 1, clientName: opts.name ?? "ts" });
+    } catch (e) { c.dispose(); throw e; }
+    return c;
+  }
+
+  #onData(d: Buffer) {
+    this.#buf = Buffer.concat([this.#buf, d]);
+    for (;;) {
+      if (this.#buf.length < 4) return;
+      const n = this.#buf.readUInt32BE(0);
+      if (n === 0 || n > MAX_FRAME) { this.#failAll(new Error("illegal frame length")); this.#sock.destroy(); return; }
+      if (this.#buf.length < 4 + n) return;
+      const msg = JSON.parse(this.#buf.subarray(4, 4 + n).toString("utf8"));
+      this.#buf = this.#buf.subarray(4 + n);
+      const p = this.#pending.get(String(msg.id));
+      if (!p) continue; // late reply to an aborted call
+      this.#pending.delete(String(msg.id));
+      if (msg.error) {
+        const e = msg.error.data;
+        p.reject(new MonioError(e.code, e.stage, e.message, e.retryable, e.nextAction ?? null, e.correlationId, e.effect));
+      } else p.resolve(msg.result);
+    }
+  }
+  #failAll(err: Error) {
+    this.#closed = true;
+    for (const p of this.#pending.values()) p.reject(err);
+    this.#pending.clear();
+  }
+
+  /** Raw call. An aborted call rejects at once; its late reply is discarded. */
+  call<T = any>(method: string, params: object = {}, signal?: AbortSignal): Promise<T> {
+    if (this.#closed) return Promise.reject(new Error("client closed"));
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    const id = String(this.#next++);
+    const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    if (body.length > MAX_FRAME) return Promise.reject(new Error("request too large"));
+    const head = Buffer.alloc(4);
+    head.writeUInt32BE(body.length);
+    return new Promise<T>((resolve, reject) => {
+      this.#pending.set(id, { resolve, reject });
+      signal?.addEventListener("abort", () => {
+        if (this.#pending.delete(id)) reject(signal.reason);
+      }, { once: true });
+      this.#sock.write(Buffer.concat([head, body]));
+    });
+  }
+
+  async openSession(): Promise<string> { return (await this.call("session.open", { purpose: "preview" })).session; }
+  async targets(): Promise<TargetInfo[]> { return (await this.call("targets.list")).targets; }
+  /** Ask the host to approve a target (host-side consent); returns it with its title. */
+  pick(target: string): Promise<TargetInfo> { return this.call("targets.pick", { target }); }
+  async subscribe(target: string, opts: { maxFps?: number } = {}): Promise<Subscription> {
+    const r = await this.call("capture.subscribe", { target, maxFps: opts.maxFps ?? 30 });
+    return new Subscription(this, r.subscription);
+  }
+  stop(): Promise<{ stopped: boolean; generation: number; releasedSubscriptions: number }> { return this.call("session.stop"); }
+  permission(capability: string) { return this.call("permissions.check", { capability }); }
+
+  dispose() { this.#closed = true; this.#sock.destroy(); }
+  async [Symbol.asyncDispose]() { this.dispose(); }
+}
+
+export class Subscription implements AsyncIterable<Frame>, AsyncDisposable {
+  #done = false;
+  readonly id: string;
+  readonly c: MonioClient;
+  constructor(c: MonioClient, id: string) { this.c = c; this.id = id; }
+
+  async next(opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<Frame> {
+    const r = await this.c.call("capture.next", { subscription: this.id, timeoutMs: opts.timeoutMs ?? 1000 }, opts.signal);
+    return { ...r.meta, payload: new Uint8Array(Buffer.from(r.payloadB64, "base64")) };
+  }
+  async latest(): Promise<Frame> {
+    const r = await this.c.call("capture.latest", { subscription: this.id });
+    return { ...r.meta, payload: new Uint8Array(Buffer.from(r.payloadB64, "base64")) };
+  }
+  /** Iterate newest-wins frames until aborted or disposed. Must be drained or disposed. */
+  async *frames(opts: { signal?: AbortSignal } = {}): AsyncGenerator<Frame> {
+    while (!this.#done && !opts.signal?.aborted) {
+      try { yield await this.next({ timeoutMs: 250, signal: opts.signal }); }
+      catch (e) {
+        if (e instanceof MonioError && e.code === "freshUnavailable") continue; // nothing new yet
+        if (opts.signal?.aborted || this.#done) return;
+        throw e;
+      }
+    }
+  }
+  [Symbol.asyncIterator]() { return this.frames(); }
+  async dispose() {
+    if (this.#done) return;
+    this.#done = true;
+    await this.c.call("capture.unsubscribe", { subscription: this.id }).catch(() => {});
+  }
+  async [Symbol.asyncDispose]() { await this.dispose(); }
+}

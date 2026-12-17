@@ -1,0 +1,11 @@
+{
+  "name": "@monio/native-client",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Pure TypeScript client for the monio sidecar host (local IPC, no native addon)",
+  "main": "src/index.ts",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": { "test": "node --test test/*.test.ts", "typecheck": "tsc --noEmit" },
+  "engines": { "node": ">=22.18" }
+}
