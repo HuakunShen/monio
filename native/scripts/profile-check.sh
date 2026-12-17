@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # usage: profile-check.sh cua|studio   — verify built artifacts against native/profiles/<id>.toml (no artifact may contradict its profile).
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"; SB=/Volumes/Portable2TB/build/monio-swift; P="$ROOT/native/profiles/$1.toml"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"; P="$ROOT/native/profiles/$1.toml"
+# Same build root as profile-build.sh: MONIO_BUILD_DIR > CARGO_TARGET_ROOT > in-repo default. Swift products live in <root>/monio-swift.
+BUILD_ROOT="${MONIO_BUILD_DIR:-${CARGO_TARGET_ROOT:-$ROOT/native/.build-profiles}}"; SB="$BUILD_ROOT/monio-swift"
+# App bundles: MONIO_APP_DIR overrides; default is the build root.
+APP_DIR="${MONIO_APP_DIR:-$BUILD_ROOT}"
 # Minimal TOML subset reader (key = "str" | ["a", "b"]; # comments) so this runs on the system Python 3.9 (no tomllib).
 cfg() { python3 - "$P" "$1" <<'PY'
 import re,sys,json
@@ -25,7 +29,7 @@ done
 for k in $(python3 -c "import json;print(' '.join(json.loads('$(cfg deny_plist_keys)')))"); do
   if grep -q "^usage_$k " "$P"; then echo "FAIL  $1: usage_$k is also denied"; fail=1; fi
 done
-APP="/Volumes/Portable2TB/build/$(python3 -c "import json;print(json.loads('$(cfg app_bundle)'))")"
+APP="$APP_DIR/$(python3 -c "import json;print(json.loads('$(cfg app_bundle)'))")"
 for k in $(python3 -c "import json;print(' '.join(json.loads('$(cfg deny_plist_keys)')))"); do
   if /usr/libexec/PlistBuddy -c "Print :$k" "$APP/Contents/Info.plist" >/dev/null 2>&1; then echo "FAIL  $1: $APP declares $k"; fail=1; else echo "PASS  $1: $k absent from $(basename "$APP")"; fi
 done

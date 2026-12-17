@@ -1,0 +1,599 @@
+async-trait feature "default"
+async-trait v0.1.92 (proc-macro)
+atomic-waker feature "default"
+atomic-waker v1.1.2
+axum feature "http1"
+axum feature "tokio"
+axum feature "tokio" (*)
+axum v0.8.9
+axum v0.8.9 (*)
+axum-core feature "default"
+axum-core v0.5.6
+base64 feature "alloc"
+base64 feature "default"
+base64 feature "default" (*)
+base64 feature "simd-unsafe"
+base64 feature "std"
+base64 v0.23.1
+bitflags feature "default"
+bitflags v2.13.2
+block-buffer feature "default"
+block-buffer v0.10.4
+bytes feature "default"
+bytes feature "default" (*)
+bytes feature "std"
+bytes v1.12.2
+cfg-if feature "default"
+cfg-if feature "default" (*)
+cfg-if v1.0.5
+chacha20 feature "rng"
+chacha20 v0.10.2
+cpufeatures feature "default"
+cpufeatures v0.2.17
+crypto-common feature "default"
+crypto-common feature "std"
+crypto-common v0.1.7
+crypto-common v0.1.7 (*)
+darling feature "default"
+darling feature "suggestions"
+darling v0.24.1
+darling v0.24.1 (*)
+darling_core feature "default"
+darling_core feature "default" (*)
+darling_core feature "strsim"
+darling_core feature "suggestions"
+darling_core v0.24.1
+darling_core v0.24.1 (*)
+darling_macro feature "default"
+darling_macro v0.24.1 (proc-macro)
+digest feature "alloc"
+digest feature "block-buffer"
+digest feature "core-api"
+digest feature "default"
+digest feature "default" (*)
+digest feature "mac"
+digest feature "std"
+digest feature "subtle"
+digest v0.10.7
+digest v0.10.7 (*)
+displaydoc v0.2.7 (proc-macro)
+displaydoc v0.2.7 (proc-macro) (*)
+dyn-clone feature "default"
+dyn-clone v1.0.20
+equivalent v1.0.3
+errno feature "default"
+errno feature "std"
+errno v0.3.15
+errno v0.3.15 (*)
+form_urlencoded feature "alloc"
+form_urlencoded feature "alloc" (*)
+form_urlencoded feature "std"
+form_urlencoded v1.2.3
+form_urlencoded v1.2.3 (*)
+futures feature "alloc"
+futures feature "async-await"
+futures feature "default"
+futures feature "executor"
+futures feature "futures-executor"
+futures feature "std"
+futures feature "std" (*)
+futures v0.3.34
+futures v0.3.34 (*)
+futures-channel feature "alloc"
+futures-channel feature "alloc" (*)
+futures-channel feature "default"
+futures-channel feature "futures-sink"
+futures-channel feature "sink"
+futures-channel feature "std"
+futures-channel feature "std" (*)
+futures-channel v0.3.34
+futures-channel v0.3.34 (*)
+futures-core feature "alloc"
+futures-core feature "alloc" (*)
+futures-core feature "default"
+futures-core feature "default" (*)
+futures-core feature "std"
+futures-core feature "std" (*)
+futures-core v0.3.34
+futures-executor feature "std"
+futures-executor v0.3.34
+futures-executor v0.3.34 (*)
+futures-io feature "std"
+futures-io feature "std" (*)
+futures-io v0.3.34
+futures-macro v0.3.34 (proc-macro)
+futures-sink feature "alloc"
+futures-sink feature "alloc" (*)
+futures-sink feature "default"
+futures-sink feature "std"
+futures-sink feature "std" (*)
+futures-sink v0.3.34
+futures-task feature "alloc"
+futures-task feature "alloc" (*)
+futures-task feature "std"
+futures-task feature "std" (*)
+futures-task v0.3.34
+futures-util feature "alloc"
+futures-util feature "alloc" (*)
+futures-util feature "async-await"
+futures-util feature "async-await" (*)
+futures-util feature "async-await-macro"
+futures-util feature "async-await-macro" (*)
+futures-util feature "channel"
+futures-util feature "default"
+futures-util feature "futures-channel"
+futures-util feature "futures-io"
+futures-util feature "futures-macro"
+futures-util feature "futures-sink"
+futures-util feature "io"
+futures-util feature "memchr"
+futures-util feature "sink"
+futures-util feature "slab"
+futures-util feature "slab" (*)
+futures-util feature "std"
+futures-util feature "std" (*)
+futures-util v0.3.34
+futures-util v0.3.34 (*)
+generic-array feature "default"
+generic-array feature "default" (*)
+generic-array feature "more_lengths"
+generic-array v0.14.7
+generic-array v0.14.7 (*)
+getrandom feature "default"
+getrandom feature "default" (*)
+getrandom feature "std"
+getrandom feature "sys_rng"
+getrandom v0.3.4
+getrandom v0.4.4
+getrandom v0.4.4 (*)
+hashbrown v0.17.2
+hmac feature "default"
+hmac v0.12.1
+http feature "default"
+http feature "default" (*)
+http feature "std"
+http v1.6.0
+http v1.6.0 (*)
+http-body feature "default"
+http-body feature "default" (*)
+http-body v1.1.0
+http-body-util feature "default"
+http-body-util feature "default" (*)
+http-body-util v0.1.5
+httparse feature "default"
+httparse feature "default" (*)
+httparse feature "std"
+httparse v1.10.1
+httpdate feature "default"
+httpdate v1.0.4
+hyper feature "client"
+hyper feature "client" (*)
+hyper feature "default"
+hyper feature "default" (*)
+hyper feature "http1"
+hyper feature "http1" (*)
+hyper feature "server"
+hyper v1.13.1
+hyper v1.13.1 (*)
+hyper-util feature "client"
+hyper-util feature "client" (*)
+hyper-util feature "client-legacy"
+hyper-util feature "client-proxy"
+hyper-util feature "default"
+hyper-util feature "default" (*)
+hyper-util feature "http1"
+hyper-util feature "http1" (*)
+hyper-util feature "server"
+hyper-util feature "service"
+hyper-util feature "tokio"
+hyper-util feature "tokio" (*)
+hyper-util v0.1.22
+hyper-util v0.1.22 (*)
+icu_collections v2.4.0
+icu_collections v2.4.0 (*)
+icu_locale_core feature "zerovec"
+icu_locale_core v2.4.0
+icu_locale_core v2.4.0 (*)
+icu_normalizer feature "compiled_data"
+icu_normalizer v2.4.0
+icu_normalizer v2.4.0 (*)
+icu_normalizer_data v2.4.0
+icu_properties feature "compiled_data"
+icu_properties v2.4.0
+icu_properties v2.4.0 (*)
+icu_properties_data v2.4.0
+icu_provider feature "baked"
+icu_provider feature "baked" (*)
+icu_provider v2.4.0
+icu_provider v2.4.0 (*)
+ident_case feature "default"
+ident_case v1.0.1
+idna feature "alloc"
+idna feature "alloc" (*)
+idna feature "compiled_data"
+idna feature "std"
+idna v1.1.0
+idna v1.1.0 (*)
+idna_adapter feature "compiled_data"
+idna_adapter feature "default"
+idna_adapter v1.2.2
+idna_adapter v1.2.2 (*)
+indexmap feature "default"
+indexmap feature "serde"
+indexmap feature "std"
+indexmap v2.15.0
+indexmap v2.15.0 (*)
+ipnet feature "alloc"
+ipnet feature "default"
+ipnet feature "std"
+ipnet v2.12.3
+itoa feature "default"
+itoa feature "default" (*)
+itoa v1.0.19
+jiff feature "alloc"
+jiff feature "std"
+jiff v1.1.1
+jiff v1.1.1 (*)
+jiff-core feature "alloc"
+jiff-core feature "alloc" (*)
+jiff-core feature "std"
+jiff-core v1.1.1
+libc feature "default"
+libc feature "default" (*)
+libc feature "std"
+libc feature "std" (*)
+libc v0.2.191
+litemap v0.8.3
+log feature "default"
+log v0.4.35
+matchit feature "default"
+matchit v0.8.4
+memchr feature "alloc"
+memchr feature "default"
+memchr feature "default" (*)
+memchr feature "std"
+memchr feature "std" (*)
+memchr v2.8.4
+mime feature "default"
+mime feature "default" (*)
+mime v0.3.18
+mio feature "net"
+mio feature "net" (*)
+mio feature "os-ext"
+mio feature "os-ext" (*)
+mio feature "os-poll"
+mio feature "os-poll" (*)
+mio v1.2.6
+mio v1.2.6 (*)
+monio-native-client feature "default"
+monio-native-client feature "mcp"
+monio-native-client v0.0.1 (/Volumes/Portable2TB/ExtDev/monio-worktrees/s01/native/client)
+monio-native-client v0.0.1 (/Volumes/Portable2TB/ExtDev/monio-worktrees/s01/native/client) (*)
+monio-native-core v0.0.1 (/Volumes/Portable2TB/ExtDev/monio-worktrees/s01/native/core)
+monio-native-core v0.0.1 (/Volumes/Portable2TB/ExtDev/monio-worktrees/s01/native/core) (*)
+monio-native-host v0.0.1 (/Volumes/Portable2TB/ExtDev/monio-worktrees/s01/native/host)
+pastey feature "default"
+pastey v0.2.3 (proc-macro)
+percent-encoding feature "alloc"
+percent-encoding feature "alloc" (*)
+percent-encoding feature "default"
+percent-encoding feature "default" (*)
+percent-encoding feature "std"
+percent-encoding feature "std" (*)
+percent-encoding v2.3.2
+pin-project-lite feature "default"
+pin-project-lite feature "default" (*)
+pin-project-lite v0.2.19
+potential_utf feature "zerovec"
+potential_utf v0.1.6
+proc-macro2 feature "default"
+proc-macro2 feature "default" (*)
+proc-macro2 feature "proc-macro"
+proc-macro2 feature "proc-macro" (*)
+proc-macro2 v1.0.107
+proc-macro2 v1.0.107 (*)
+quote feature "default"
+quote feature "default" (*)
+quote feature "proc-macro"
+quote feature "proc-macro" (*)
+quote v1.0.47
+quote v1.0.47 (*)
+rand feature "alloc"
+rand feature "default"
+rand feature "getrandom"
+rand feature "std"
+rand feature "std" (*)
+rand feature "std_rng"
+rand feature "std_rng" (*)
+rand feature "sys_rng"
+rand feature "sys_rng" (*)
+rand feature "thread_rng"
+rand v0.10.5
+rand v0.10.5 (*)
+rand_core feature "default"
+rand_core v0.10.1
+ref-cast feature "default"
+ref-cast v1.0.27
+ref-cast-impl feature "default"
+ref-cast-impl v1.0.27 (proc-macro)
+reqwest feature "json"
+reqwest feature "stream"
+reqwest v0.13.5
+reqwest v0.13.5 (*)
+rmcp feature "__reqwest"
+rmcp feature "base64"
+rmcp feature "base64" (*)
+rmcp feature "client"
+rmcp feature "client" (*)
+rmcp feature "client-side-sse"
+rmcp feature "macros"
+rmcp feature "schemars"
+rmcp feature "server"
+rmcp feature "server" (*)
+rmcp feature "server-side-http"
+rmcp feature "tower"
+rmcp feature "transport-async-rw"
+rmcp feature "transport-async-rw" (*)
+rmcp feature "transport-io"
+rmcp feature "transport-streamable-http-client"
+rmcp feature "transport-streamable-http-client-reqwest"
+rmcp feature "transport-streamable-http-server"
+rmcp feature "transport-streamable-http-server-session"
+rmcp feature "transport-worker"
+rmcp feature "transport-worker" (*)
+rmcp feature "uuid"
+rmcp feature "uuid" (*)
+rmcp v3.15.0
+rmcp v3.15.0 (*)
+rmcp-macros feature "default"
+rmcp-macros v3.15.0 (proc-macro)
+schemars feature "default"
+schemars feature "default" (*)
+schemars feature "derive"
+schemars feature "schemars_derive"
+schemars feature "std"
+schemars v1.2.3
+schemars v1.2.3 (*)
+schemars_derive feature "default"
+schemars_derive v1.2.3 (proc-macro)
+serde feature "alloc"
+serde feature "default"
+serde feature "default" (*)
+serde feature "derive"
+serde feature "derive" (*)
+serde feature "rc"
+serde feature "serde_derive"
+serde feature "std"
+serde v1.0.230
+serde v1.0.230 (*)
+serde_core feature "alloc"
+serde_core feature "alloc" (*)
+serde_core feature "default"
+serde_core feature "rc"
+serde_core feature "result"
+serde_core feature "result" (*)
+serde_core feature "std"
+serde_core feature "std" (*)
+serde_core v1.0.230
+serde_derive feature "default"
+serde_derive v1.0.230 (proc-macro)
+serde_derive_internals feature "default"
+serde_derive_internals v0.30.0
+serde_json feature "alloc"
+serde_json feature "default"
+serde_json feature "default" (*)
+serde_json feature "std"
+serde_json v1.0.157
+serde_json v1.0.157 (*)
+serde_path_to_error feature "default"
+serde_path_to_error v0.1.20
+sha2 feature "default"
+sha2 feature "std"
+sha2 v0.10.9
+sha2 v0.10.9 (*)
+signal-hook-registry feature "default"
+signal-hook-registry v1.4.9
+slab feature "std"
+slab v0.4.12
+smallvec feature "const_generics"
+smallvec feature "const_generics" (*)
+smallvec feature "const_new"
+smallvec feature "default"
+smallvec feature "default" (*)
+smallvec v1.16.6
+socket2 feature "all"
+socket2 feature "all" (*)
+socket2 feature "default"
+socket2 feature "default" (*)
+socket2 v0.6.7
+socket2 v0.6.7 (*)
+sse-stream feature "default"
+sse-stream v0.2.6
+stable_deref_trait v1.2.1
+strsim feature "default"
+strsim v0.11.1
+subtle v2.6.1
+syn feature "clone-impls"
+syn feature "clone-impls" (*)
+syn feature "default"
+syn feature "default" (*)
+syn feature "derive"
+syn feature "derive" (*)
+syn feature "extra-traits"
+syn feature "extra-traits" (*)
+syn feature "fold"
+syn feature "fold" (*)
+syn feature "full"
+syn feature "full" (*)
+syn feature "parsing"
+syn feature "parsing" (*)
+syn feature "printing"
+syn feature "printing" (*)
+syn feature "proc-macro"
+syn feature "proc-macro" (*)
+syn feature "visit"
+syn feature "visit" (*)
+syn feature "visit-mut"
+syn feature "visit-mut" (*)
+syn v3.0.10
+syn v3.0.10 (*)
+sync_wrapper feature "default"
+sync_wrapper feature "default" (*)
+sync_wrapper feature "futures"
+sync_wrapper feature "futures-core"
+sync_wrapper v1.0.3
+sync_wrapper v1.0.3 (*)
+synstructure feature "default"
+synstructure feature "default" (*)
+synstructure feature "proc-macro"
+synstructure v0.14.0
+synstructure v0.14.0 (*)
+thiserror feature "default"
+thiserror feature "default" (*)
+thiserror feature "std"
+thiserror v2.0.21
+thiserror v2.0.21 (*)
+thiserror-impl feature "default"
+thiserror-impl v2.0.21 (proc-macro)
+tinystr feature "zerovec"
+tinystr v0.8.5
+tinystr v0.8.5 (*)
+tinyvec feature "alloc"
+tinyvec feature "default"
+tinyvec v1.13.3
+tokio feature "bytes"
+tokio feature "bytes" (*)
+tokio feature "default"
+tokio feature "default" (*)
+tokio feature "fs"
+tokio feature "io-std"
+tokio feature "io-std" (*)
+tokio feature "io-util"
+tokio feature "libc"
+tokio feature "libc" (*)
+tokio feature "macros"
+tokio feature "macros" (*)
+tokio feature "mio"
+tokio feature "mio" (*)
+tokio feature "net"
+tokio feature "net" (*)
+tokio feature "process"
+tokio feature "rt"
+tokio feature "rt" (*)
+tokio feature "signal"
+tokio feature "signal-hook-registry"
+tokio feature "signal-hook-registry" (*)
+tokio feature "socket2"
+tokio feature "sync"
+tokio feature "sync" (*)
+tokio feature "time"
+tokio feature "time" (*)
+tokio feature "tokio-macros"
+tokio v1.54.2
+tokio v1.54.2 (*)
+tokio-macros feature "default"
+tokio-macros v2.7.2 (proc-macro)
+tokio-stream feature "default"
+tokio-stream feature "time"
+tokio-stream v0.1.19
+tokio-stream v0.1.19 (*)
+tokio-util feature "codec"
+tokio-util feature "default"
+tokio-util feature "io"
+tokio-util feature "libc"
+tokio-util v0.7.20
+tokio-util v0.7.20 (*)
+tower feature "default"
+tower feature "futures-core"
+tower feature "futures-util"
+tower feature "make"
+tower feature "pin-project-lite"
+tower feature "pin-project-lite" (*)
+tower feature "retry"
+tower feature "sync_wrapper"
+tower feature "timeout"
+tower feature "tokio"
+tower feature "tokio" (*)
+tower feature "util"
+tower feature "util" (*)
+tower v0.5.3
+tower v0.5.3 (*)
+tower-http feature "follow-redirect"
+tower-http feature "futures-util"
+tower-http feature "tower"
+tower-http v0.6.11
+tower-http v0.6.11 (*)
+tower-layer feature "default"
+tower-layer feature "default" (*)
+tower-layer v0.3.3
+tower-service feature "default"
+tower-service feature "default" (*)
+tower-service v0.3.3
+tracing feature "attributes"
+tracing feature "default"
+tracing feature "std"
+tracing feature "std" (*)
+tracing feature "tracing-attributes"
+tracing v0.1.45
+tracing v0.1.45 (*)
+tracing-attributes feature "default"
+tracing-attributes v0.1.32 (proc-macro)
+tracing-core feature "std"
+tracing-core v0.1.37
+try-lock feature "default"
+try-lock v0.2.5
+typenum feature "default"
+typenum feature "default" (*)
+typenum v1.20.1
+unicode-general-category feature "default"
+unicode-general-category v1.1.0
+unicode-ident feature "default"
+unicode-ident feature "default" (*)
+unicode-ident v1.0.27
+unicode-normalization v0.1.26
+url feature "default"
+url feature "default" (*)
+url feature "std"
+url v2.5.9
+url v2.5.9 (*)
+utf8_iter feature "default"
+utf8_iter v1.1.0
+utf8_iter v1.1.0 (*)
+utf_types feature "default"
+utf_types v1.0.0
+uuid feature "default"
+uuid feature "rng"
+uuid feature "std"
+uuid feature "v4"
+uuid v1.29.3
+uuid v1.29.3 (*)
+version_check feature "default"
+version_check v0.9.5
+want feature "default"
+want v0.3.2
+writeable v0.6.4
+yoke feature "derive"
+yoke feature "derive" (*)
+yoke feature "zerofrom"
+yoke v0.8.4
+yoke v0.8.4 (*)
+yoke-derive v0.8.4 (proc-macro)
+zerofrom feature "derive"
+zerofrom feature "derive" (*)
+zerofrom v0.1.8
+zerofrom v0.1.8 (*)
+zerofrom-derive v0.1.8 (proc-macro)
+zerotrie feature "yoke"
+zerotrie feature "zerofrom"
+zerotrie v0.2.5
+zerotrie v0.2.5 (*)
+zerovec feature "derive"
+zerovec feature "derive" (*)
+zerovec feature "yoke"
+zerovec feature "yoke" (*)
+zerovec v0.11.9
+zerovec v0.11.9 (*)
+zerovec-derive v0.11.7 (proc-macro)
+zmij feature "default"
+zmij feature "default" (*)
+zmij v1.0.23
