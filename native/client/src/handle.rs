@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -53,9 +54,21 @@ struct State {
     stopped: bool,
 }
 
+/// Lifecycle event of a handle. `Restarted` fires once per successful `restart()`, after the new child is ready.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostEvent {
+    Restarted { generation: u64 },
+}
+
+type Listener = Arc<dyn Fn(&HostEvent) + Send + Sync>;
+
 struct Inner {
     opts: HostOptions,
     state: Mutex<State>,
+    /// Bumped BEFORE a restart kills the old child. Clients from `connect` hold the value they saw, so their next
+    /// call fails `stopped` + `hostRestarted` instead of a generic I/O error, and they never reach the new child.
+    restarts: Arc<AtomicU64>,
+    listeners: Mutex<Vec<Listener>>,
 }
 
 /// Cloneable handle to one host child. All clones share the child; the last drop kills it.
@@ -173,6 +186,8 @@ impl HostHandle {
                 generation: 1,
                 stopped: false,
             }),
+            restarts: Arc::new(AtomicU64::new(0)),
+            listeners: Mutex::new(Vec::new()),
         });
         reg.retain(|_, w| w.strong_count() > 0);
         reg.insert(opts.runtime_dir, Arc::downgrade(&inner));
@@ -199,8 +214,15 @@ impl HostHandle {
         if !self.is_running() {
             return Err(HostError::NotRunning);
         }
-        Client::connect(&self.inner.opts.runtime_dir, label)
-            .map_err(|e| HostError::Io(e.to_string()))
+        let mut c = Client::connect(&self.inner.opts.runtime_dir, label)
+            .map_err(|e| HostError::Io(e.to_string()))?;
+        c.bind_generation(self.inner.restarts.clone());
+        Ok(c)
+    }
+
+    /// Registers a listener for `HostEvent`s (called on the thread that caused the event, outside every lock).
+    pub fn on_event(&self, f: impl Fn(&HostEvent) + Send + Sync + 'static) {
+        lock(&self.inner.listeners).push(Arc::new(f));
     }
 
     /// Kill the old child, start a new one, and bump the generation. Clients connected before
@@ -216,18 +238,29 @@ impl HostHandle {
                 "another live handle owns this runtime dir".into(),
             ));
         }
-        let mut st = lock(&self.inner.state);
-        if let Some(mut old) = st.child.take() {
-            let _ = old.kill();
-            let _ = old.wait();
+        let generation = {
+            let mut st = lock(&self.inner.state);
+            // Invalidate first (fail closed): from here on, old clients get `hostRestarted`, even if the launch fails.
+            self.inner.restarts.fetch_add(1, Ordering::SeqCst);
+            if let Some(mut old) = st.child.take() {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+            let (child, pid) = launch(&self.inner.opts)?;
+            st.child = Some(child);
+            st.pid = pid;
+            st.generation += 1;
+            st.stopped = false;
+            reg.insert(dir, Arc::downgrade(&self.inner));
+            st.generation
+        };
+        drop(reg);
+        let listeners: Vec<Listener> = lock(&self.inner.listeners).clone();
+        let ev = HostEvent::Restarted { generation };
+        for l in listeners {
+            l(&ev);
         }
-        let (child, pid) = launch(&self.inner.opts)?;
-        st.child = Some(child);
-        st.pid = pid;
-        st.generation += 1;
-        st.stopped = false;
-        reg.insert(dir, Arc::downgrade(&self.inner));
-        Ok(st.generation)
+        Ok(generation)
     }
 
     /// Kill and reap the child. Idempotent: a second call is a no-op returning Ok.

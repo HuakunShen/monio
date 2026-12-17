@@ -15,9 +15,7 @@
 //! the selected tools; whatever the host refuses stays refused. The HTTP transport binds 127.0.0.1, requires a random
 //! bearer token (printed once on stderr), rejects any request that carries an `Origin` header (the SDK's origin
 //! validation with an empty allow-list) or a non-loopback `Host`, and caps the body at 1 MiB.
-use crate::Client;
-#[cfg(any(feature = "record", feature = "trajectory"))]
-use crate::ClientError;
+use crate::{Client, ClientError, host_restarted_error};
 use monio_native_core::protocol::{TargetRef, b64};
 use monio_native_core::registry::GROUPS;
 use rmcp::{
@@ -33,6 +31,7 @@ use rmcp::{
     },
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAX_BODY: usize = 1 << 20;
@@ -42,6 +41,11 @@ struct Inner {
     client: Mutex<Option<Client>>,
     /// Capabilities the MCP session asks for: those of the selected tools only.
     caps: Vec<&'static str>,
+    /// The host process (`hostId`) this MCP server first opened a session on. It never re-binds to another one.
+    bound_host: Mutex<Option<String>>,
+    /// Latched once a different host answered: every tool call then fails `stopped` + `hostRestarted` until this
+    /// MCP process is restarted (the only way to get a session on the new host, with a fresh approval).
+    restarted: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -60,20 +64,70 @@ fn err_result(e: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(e)])
 }
 
+/// Tool-error text of the `hostRestarted` refusal (code and reason only, like `typed_err`).
+fn restarted_text() -> String {
+    serde_json::json!({"code": "stopped", "reason": "hostRestarted"}).to_string()
+}
+
 impl Inner {
+    /// Connects and opens the session, but only on the host process this server is bound to (the first one it
+    /// met). Another host id latches `restarted` and the new connection is closed before any session exists.
+    fn connect_bound(&self) -> Result<Client, ClientError> {
+        if self.restarted.load(Ordering::SeqCst) {
+            return Err(host_restarted_error("mcp"));
+        }
+        let mut c = Client::connect(&self.dir, "monio-mcp")?;
+        let mut b = self
+            .bound_host
+            .lock()
+            .map_err(|_| ClientError::Protocol("client state poisoned".into()))?;
+        if b.as_deref().is_some_and(|h| h != c.host_id()) {
+            self.restarted.store(true, Ordering::SeqCst);
+            return Err(host_restarted_error("mcp"));
+        }
+        c.open_session_with(&self.caps)?;
+        *b = Some(c.host_id().to_string());
+        Ok(c)
+    }
+
+    /// After a failed call: is a DIFFERENT host process now serving the runtime dir? Connects (hello only, no
+    /// session) to find out; latches `restarted` when so. No host at all is not a restart (yet).
+    fn probe_restarted(&self) -> bool {
+        if self.restarted.load(Ordering::SeqCst) {
+            return true;
+        }
+        let bound = self.bound_host.lock().ok().and_then(|b| b.clone());
+        let Some(bound) = bound else { return false };
+        match Client::connect(&self.dir, "monio-mcp-probe") {
+            Ok(c) if c.host_id() != bound => {
+                self.restarted.store(true, Ordering::SeqCst);
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn with_client<T>(
         &self,
         f: impl FnOnce(&mut Client) -> Result<T, String>,
     ) -> Result<T, String> {
         let mut g = self.client.lock().map_err(|_| "poisoned".to_string())?;
         if g.is_none() {
-            let mut c = Client::connect(&self.dir, "monio-mcp").map_err(|e| e.to_string())?;
-            c.open_session_with(&self.caps).map_err(|e| e.to_string())?;
+            let c = self.connect_bound().map_err(|e| {
+                if e.is_host_restarted() {
+                    restarted_text()
+                } else {
+                    e.to_string()
+                }
+            })?;
             *g = Some(c);
         }
         let r = f(g.as_mut().unwrap());
         if r.is_err() {
             *g = None; // reconnect (and re-check grants) next time
+            if self.probe_restarted() {
+                return Err(restarted_text());
+            }
         }
         r
     }
@@ -90,13 +144,14 @@ impl Inner {
             .lock()
             .map_err(|_| ClientError::Protocol("client state poisoned".into()))?;
         if g.is_none() {
-            let mut c = Client::connect(&self.dir, "monio-mcp")?;
-            c.open_session_with(&self.caps)?;
-            *g = Some(c);
+            *g = Some(self.connect_bound()?);
         }
         let r = f(g.as_mut().unwrap());
         if matches!(r, Err(ClientError::Io(_) | ClientError::Protocol(_))) {
-            *g = None; // the connection is gone: reconnect next time
+            *g = None; // the connection is gone: reconnect next time (same host process only)
+            if self.probe_restarted() {
+                return Err(host_restarted_error("mcp"));
+            }
         }
         r
     }
@@ -117,6 +172,8 @@ impl Server {
                 dir: dir.to_path_buf(),
                 client: Mutex::new(None),
                 caps: caps_for(&on),
+                bound_host: Mutex::new(None),
+                restarted: AtomicBool::new(false),
             }),
             tool_router: router,
         }
@@ -854,6 +911,8 @@ impl Server {
             dir: self.inner.dir.clone(),
             client: Mutex::new(None),
             caps: caps_for(&keep),
+            bound_host: Mutex::new(None),
+            restarted: AtomicBool::new(false),
         });
         Ok(self)
     }
