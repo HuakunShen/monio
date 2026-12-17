@@ -196,3 +196,6 @@ Still NOT generated from this config: the Swift composition targets, the Info.pl
 
 ### Info.plist usage strings now come from the profile (2026-12-17)
 `profiles/<id>.toml` lines `usage_<Key> = "text"` are the only source of the usage descriptions: `native/scripts/profile-usage-plist.py <id>` prints them and both `build-demo-app.sh` (profile cua) and `build-sample-app.sh` (profile studio) splice them into Info.plist. `profile-check.sh` also fails a profile that both allows (`usage_*`) and denies (`deny_plist_keys`) the same key. Rebuilt both apps: MonioDemo has only the screen string, MonioSample screen+camera+microphone; cua/studio checks PASS, control-fail still FAILS. Still hand-written: Swift composition targets, the cargo command and the package manifest.
+
+### Rust host built from the profile (2026-12-17)
+`native/scripts/profile-build.sh <id>` reads `cargo_features` from `profiles/<id>.toml` and builds `monio-host` with `--no-default-features --features <list>` in its own target dir (`/Volumes/Portable2TB/build/monio-profile-<id>`), printing the size and audio-symbol count. cua: 1,386,144 bytes, 0 audio symbols; studio: 1,453,552 bytes, 77 audio symbols. Swift composition targets and the package manifest are still hand-written.
