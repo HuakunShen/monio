@@ -6,60 +6,53 @@ import MonioPermissionGuide
 
 let args = CommandLine.arguments
 
-// Icon: dark navy rounded square, a glowing scalloped cloud (white rim, blue-violet core) with a mouse cursor in the middle.
-func cloudPath(center c: NSPoint, size s: CGFloat) -> NSBezierPath {
-  let p = NSBezierPath()
-  let lobes = 9
-  for i in 0..<lobes {
-    let a = CGFloat(i) / CGFloat(lobes) * 2 * .pi + .pi / 2
-    let cx = c.x + cos(a) * s * 0.27, cy = c.y + sin(a) * s * 0.27, r = s * 0.17
-    p.append(NSBezierPath(ovalIn: NSRect(x: cx - r, y: cy - r, width: 2 * r, height: 2 * r)))
-  }
-  let r = s * 0.29
-  p.append(NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r)))
-  p.windingRule = .nonZero
-  return p
-}
-
+// Icon: dark navy rounded square with one soft, glowing, tilted arrowhead (white rim, blue-violet core).
 func icon(_ size: CGFloat) -> NSImage {
   NSImage(size: NSSize(width: size, height: size), flipped: false) { r in
     let bg = NSBezierPath(roundedRect: r.insetBy(dx: size * 0.06, dy: size * 0.06), xRadius: size * 0.22, yRadius: size * 0.22)
     NSGradient(colors: [NSColor(srgbRed: 0.13, green: 0.22, blue: 0.42, alpha: 1), NSColor(srgbRed: 0.05, green: 0.09, blue: 0.22, alpha: 1)])!
       .draw(in: bg, angle: -90)
     let c = NSPoint(x: r.midX, y: r.midY)
-    let cs = size * 0.76  // cloud size: leaves a margin inside the tile
+    let t = size * 0.2
+    let ang = CGFloat(35) * .pi / 180  // counter-clockwise rotation of the arrowhead
+    func rot(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+      NSPoint(x: c.x + size * 0.02 + x * cos(ang) - y * sin(ang), y: c.y + x * sin(ang) + y * cos(ang))
+    }
+    func arrow() -> NSBezierPath {
+      let p = NSBezierPath()
+      p.move(to: rot(-t * 0.75, t * 1.0))
+      p.line(to: rot(t * 1.15, 0))
+      p.line(to: rot(-t * 0.75, -t * 1.0))
+      p.close()
+      p.lineJoinStyle = .round
+      return p
+    }
     NSGraphicsContext.saveGraphicsState()
-    bg.addClip()  // the glow must not bleed past the tile
-    // Outer glow plus white rim.
+    bg.addClip()
+    // Glow plus white rim: a fat white stroke with a blue shadow.
     let glow = NSShadow()
-    glow.shadowColor = NSColor(srgbRed: 0.35, green: 0.55, blue: 1, alpha: 0.9)
-    glow.shadowBlurRadius = size * 0.07
+    glow.shadowColor = NSColor(srgbRed: 0.35, green: 0.55, blue: 1, alpha: 0.95)
+    glow.shadowBlurRadius = size * 0.08
     glow.set()
+    let rim = arrow()
+    rim.lineWidth = size * 0.13
     NSColor.white.setFill()
-    cloudPath(center: c, size: cs).fill()
+    NSColor.white.setStroke()
+    rim.fill()
+    rim.stroke()
     NSGraphicsContext.restoreGraphicsState()
-    // Core: light blue at the rim fading to violet at the centre.
-    let inner = cloudPath(center: c, size: cs * 0.88)
+    // Core: blue at the edge, violet in the middle; slightly thinner so the white rim shows.
+    let core = arrow()
+    core.lineWidth = size * 0.075
+    NSGraphicsContext.saveGraphicsState()
+    core.addClip()
     NSGradient(colors: [
       NSColor(srgbRed: 0.42, green: 0.35, blue: 0.98, alpha: 1), NSColor(srgbRed: 0.45, green: 0.62, blue: 1.0, alpha: 1),
-      NSColor(srgbRed: 0.88, green: 0.94, blue: 1.0, alpha: 1),
-    ], atLocations: [0, 0.55, 1], colorSpace: .sRGB)!.draw(in: inner, relativeCenterPosition: .zero)
-    // Mouse cursor (classic pointer arrow), centred on the cloud.
-    let h = size * 0.30  // cursor height
-    let pts: [(CGFloat, CGFloat)] = [(0, 0), (0, 0.86), (0.2, 0.68), (0.34, 1.0), (0.48, 0.94), (0.34, 0.62), (0.62, 0.62)]
-    let ox = c.x - 0.31 * h, oy = c.y + 0.5 * h  // bbox is 0.62 wide, 1.0 tall (y grows downward in `pts`)
-    let cur = NSBezierPath()
-    for (i, q) in pts.enumerated() {
-      let pt = NSPoint(x: ox + q.0 * h, y: oy - q.1 * h)
-      if i == 0 { cur.move(to: pt) } else { cur.line(to: pt) }
-    }
-    cur.close()
-    cur.lineJoinStyle = .round
-    cur.lineWidth = size * 0.028
-    NSColor(srgbRed: 0.07, green: 0.10, blue: 0.28, alpha: 1).setFill()
-    NSColor(srgbRed: 0.07, green: 0.10, blue: 0.28, alpha: 1).setStroke()
-    cur.fill()
-    cur.stroke()
+    ], atLocations: [0, 1], colorSpace: .sRGB)!.draw(in: core.bounds.insetBy(dx: -size * 0.1, dy: -size * 0.1), relativeCenterPosition: .zero)
+    NSGraphicsContext.restoreGraphicsState()
+    // The clip above only covers the fill; stroke the same path with the gradient's edge colour for soft corners.
+    NSColor(srgbRed: 0.45, green: 0.62, blue: 1.0, alpha: 1).setStroke()
+    core.stroke()
     return true
   }
 }
