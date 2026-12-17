@@ -1,36 +1,65 @@
 #!/usr/bin/env python3
 """Mutation check for native/cursor-motion: every mutant of src/lib.rs must make the tests fail.
 
-What it does:
-  1. Refuses unsafe paths before touching anything (see `check_paths`).
-  2. Creates one new directory under --work with tempfile.mkdtemp and copies the native
-     workspace into it. The live tree is never written.
-  3. Runs the unmutated tests in the copy. If they do not pass (or ran fewer than 10 tests),
-     it stops with exit status 2 and reports no mutant result.
-  4. Applies one textual mutant at a time to the copy's src/lib.rs, runs the tests, and
-     restores the file. KILLED: tests fail. SURVIVED: tests pass. BUILD-ERROR: no compile.
-  5. Deletes only the directory it created in step 2, and only after checking its marker.
+Steps:
+  1. Refuse unsafe paths before writing anything (exit 3). Paths are compared by file identity
+     (device and inode), so case-insensitive and symlinked spellings are caught too.
+  2. Create one new directory under --work with os.mkdir(name, 0o700, dir_fd=...). An existing
+     name is never adopted. Keep handles (file descriptors) for --work and the run directory.
+     Every later check compares identities (device and inode) with those handles.
+  3. Copy native/ (without target/) into the run directory. Run the unmutated tests. They must
+     pass with at least 10 tests, or the runner stops with exit 2.
+  4. For each mutant: apply it to the copy's src/lib.rs, build, run the tests, restore the file,
+     and check identities again. Only a real test failure counts as KILLED. Anything else
+     (Cargo build error, signal, disk full, a changed run directory) aborts with exit 4.
+  5. Run the unmutated tests once more. Then delete the run directory through the kept handles
+     only, never by path. A replaced or moved directory is not deleted: the runner aborts with
+     exit 4 and names the paths it left alone.
+
+Exit status:
+  0  all mutants killed
+  1  at least one mutant survived (the tests still pass with it)
+  2  the unmutated baseline does not pass
+  3  refused: unsafe or ambiguous paths (nothing written or deleted)
+  4  environment or integrity error: the run was aborted (cleanup done only if it was safe)
 
 Usage:
   run_mutants.py --native-dir <repo>/native --work <existing directory outside $HOME>
 
-The script sets CARGO_TARGET_DIR itself, inside its run directory. Set CARGO_HOME and TMPDIR
-to directories outside $HOME before running.
+Set CARGO_HOME and TMPDIR to directories outside $HOME before running. The script sets
+CARGO_TARGET_DIR itself, inside its run directory.
 Equivalent mutants (no observable change for any input) are not in this list by design.
 """
 
 import argparse
+import errno
 import os
 import pathlib
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
-import tempfile
 
 OWNER_MARKER = "OWNED-BY-cursor-motion-run_mutants"
 MIN_BASELINE_TESTS = 10
+EXIT_OK, EXIT_SURVIVED, EXIT_BASELINE, EXIT_REFUSED, EXIT_ABORTED = 0, 1, 2, 3, 4
+
+# Text that marks an environment failure even when a test summary is also present.
+ENV_MARKERS = (
+    "No space left on device",
+    "error[E",
+    "could not compile",
+    "Segmentation fault",
+    "out of memory",
+    "Too many open files",
+    "Killed",
+    "Aborted",
+    "Bus error",
+)
+OK_RE = re.compile(r"test result: ok\. (\d+) passed")
+FAILED_RE = re.compile(r"test result: FAILED\. (\d+) passed; (\d+) failed")
 
 # (id, description, old, new). Each `old` must occur exactly once in src/lib.rs.
 MUTANTS = [
@@ -74,19 +103,46 @@ MUTANTS = [
 
 
 class Refusal(Exception):
-    """A path or input is unsafe; nothing has been deleted or written."""
+    """An unsafe or ambiguous path. Nothing has been written or deleted."""
 
 
-def is_within(child: pathlib.Path, parent: pathlib.Path) -> bool:
+class Abort(Exception):
+    """An environment or integrity failure. The run stops with exit 4."""
+
+
+# ---------------------------------------------------------------- identity helpers
+
+def ident_path(path: pathlib.Path) -> tuple[int, int, int]:
+    st = os.lstat(path)
+    return (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
+
+
+def ident_fd(fd: int) -> tuple[int, int, int]:
+    st = os.fstat(fd)
+    return (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
+
+
+def ident_name(dir_fd: int, name: str) -> tuple[int, int, int]:
+    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    return (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
+
+
+def same_file(a: pathlib.Path, b: pathlib.Path) -> bool:
     try:
-        child.relative_to(parent)
-        return True
-    except ValueError:
+        return os.path.samefile(a, b)
+    except OSError:
         return False
 
 
+def ancestors_including(p: pathlib.Path):
+    yield p
+    yield from p.parents
+
+
+# ---------------------------------------------------------------- path checks
+
 def check_paths(native_arg: pathlib.Path, work_arg: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
-    """Return (native, work) as resolved paths, or raise Refusal. Pure checks, no writes."""
+    """Return (native, work) as resolved paths, or raise Refusal. Writes nothing."""
     if native_arg.is_symlink():
         raise Refusal(f"--native-dir is a symlink: {native_arg}")
     if not native_arg.is_dir():
@@ -99,37 +155,186 @@ def check_paths(native_arg: pathlib.Path, work_arg: pathlib.Path) -> tuple[pathl
     native = native_arg.resolve(strict=True)
     work = work_arg.resolve(strict=True)
 
-    if work == native:
-        raise Refusal("--work is the same directory as --native-dir")
-    if is_within(work, native):
-        raise Refusal("--work is inside --native-dir")
-    if is_within(native, work):
+    # Identity comparisons, so a case-insensitive file system cannot hide a match.
+    if any(same_file(a, native) for a in ancestors_including(work)):
+        raise Refusal("--work is the same as, or inside, --native-dir")
+    if any(same_file(a, work) for a in ancestors_including(native)):
         raise Refusal("--work is an ancestor of --native-dir (this includes the repository root)")
 
+    # Symlinks anywhere under native/ (except target/, which is build output and never copied).
     for dirpath, dirnames, filenames in os.walk(native, followlinks=False):
+        if "target" in dirnames:
+            dirnames.remove("target")
         for name in dirnames + filenames:
             if (pathlib.Path(dirpath) / name).is_symlink():
                 raise Refusal(f"symlink inside --native-dir: {pathlib.Path(dirpath) / name}")
     return native, work
 
 
-def run_tests(cwd: pathlib.Path, env: dict) -> tuple[int, int, str]:
-    """Return (exit code, passed test count, combined output) for `cargo test` in cwd."""
-    proc = subprocess.run(
-        ["cargo", "test", "-p", "monio-cursor-motion", "--locked", "--quiet"],
-        cwd=cwd, capture_output=True, text=True, env=env,
-    )
-    out = proc.stdout + proc.stderr
-    passed = sum(int(m) for m in re.findall(r"test result: ok\. (\d+) passed", out))
-    return proc.returncode, passed, out
+# ---------------------------------------------------------------- run directory with handles
+
+def rm_children(dir_fd: int) -> None:
+    """Delete everything inside the directory referenced by dir_fd, using only dir_fd operations."""
+    for name in os.listdir(dir_fd):
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            try:
+                rm_children(sub)
+            finally:
+                os.close(sub)
+            os.rmdir(name, dir_fd=dir_fd)
+        else:
+            os.unlink(name, dir_fd=dir_fd)
 
 
-def run_build_only(cwd: pathlib.Path, env: dict) -> int:
-    proc = subprocess.run(
-        ["cargo", "test", "-p", "monio-cursor-motion", "--locked", "--no-run", "--quiet"],
-        cwd=cwd, capture_output=True, text=True, env=env,
-    )
-    return proc.returncode
+class RunDirectory:
+    """One run directory, identified by the handles and identities recorded at creation."""
+
+    def __init__(self, work_path: pathlib.Path):
+        self.work_path = work_path
+        self.work_id = ident_path(work_path)
+        self.work_fd = os.open(work_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.run_fd = None
+        self.marker_token = secrets.token_hex(16)
+        self.copy_id = None
+        self.name = f"cm-mutants-run-{secrets.token_hex(8)}"
+        try:
+            if ident_fd(self.work_fd) != self.work_id:
+                raise Abort("--work changed while it was being opened")
+            os.mkdir(self.name, 0o700, dir_fd=self.work_fd)  # FileExistsError: never adopted
+            self.run_fd = os.open(self.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.work_fd)
+            self.run_id = ident_fd(self.run_fd)
+            if ident_name(self.work_fd, self.name) != self.run_id:
+                raise Abort("run directory changed right after creation")
+            self.run_path = work_path / self.name
+            marker_fd = os.open(OWNER_MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                0o600, dir_fd=self.run_fd)
+            try:
+                os.write(marker_fd, self.marker_token.encode("ascii"))
+                self.marker_id = ident_fd(marker_fd)
+            finally:
+                os.close(marker_fd)
+        except BaseException:
+            self.discard_partial()
+            self.close_handles()
+            raise
+
+    def discard_partial(self) -> None:
+        """Remove a directory that this constructor created but could not finish (same rules)."""
+        if self.run_fd is None or self.work_fd is None:
+            return
+        try:
+            if ident_name(self.work_fd, self.name) == self.run_id and ident_fd(self.run_fd) == self.run_id:
+                rm_children(self.run_fd)
+                if ident_name(self.work_fd, self.name) == self.run_id:
+                    os.rmdir(self.name, dir_fd=self.work_fd)
+        except OSError:
+            pass  # left in place: reported by the caller's exit status path
+
+    def copy_tree(self, native: pathlib.Path) -> None:
+        self.check("before copy")
+        shutil.copytree(native, self.run_path / "native", symlinks=False,
+                        ignore=shutil.ignore_patterns("target"))
+        self.copy_id = ident_name(self.run_fd, "native")
+        self.check("after copy")
+
+    def check(self, where: str) -> None:
+        """Raise Abort unless every recorded identity still matches. Never deletes anything."""
+        try:
+            self._check(where)
+        except OSError as exc:
+            raise Abort(f"{where}: a recorded path is missing or unreadable ({exc.strerror}); "
+                        f"left alone: {self.run_path}") from exc
+
+    def _check(self, where: str) -> None:
+        if ident_path(self.work_path) != self.work_id or ident_fd(self.work_fd) != self.work_id:
+            raise Abort(f"{where}: --work was replaced; left alone: {self.work_path}")
+        if ident_name(self.work_fd, self.name) != self.run_id or ident_fd(self.run_fd) != self.run_id:
+            raise Abort(f"{where}: run directory was replaced or moved; left alone: {self.run_path}")
+        if self.copy_id is not None and ident_name(self.run_fd, "native") != self.copy_id:
+            raise Abort(f"{where}: the copied native/ folder was replaced; left alone")
+        try:
+            marker_now = ident_name(self.run_fd, OWNER_MARKER)
+        except FileNotFoundError as exc:
+            raise Abort(f"{where}: owner marker was removed; left alone") from exc
+        if marker_now != self.marker_id:
+            raise Abort(f"{where}: owner marker was replaced; left alone")
+        fd = os.open(OWNER_MARKER, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self.run_fd)
+        try:
+            token = os.read(fd, 1024).decode("ascii", errors="replace")
+        finally:
+            os.close(fd)
+        if token != self.marker_token:
+            raise Abort(f"{where}: owner marker content changed")
+
+    def destroy(self) -> None:
+        """Delete the run directory through the handles. Only called after a passing check."""
+        self.check("cleanup")
+        rm_children(self.run_fd)  # only inside the directory this run created (handle-based)
+        if ident_name(self.work_fd, self.name) != self.run_id:
+            raise Abort("cleanup: the run directory name no longer refers to the directory this run "
+                        "created; its contents were removed, the empty folder was left in place")
+        os.rmdir(self.name, dir_fd=self.work_fd)
+
+    def close_handles(self) -> None:
+        for fd in (self.run_fd, self.work_fd):
+            if fd is not None:
+                os.close(fd)
+        self.run_fd = None
+        self.work_fd = None
+
+
+# ---------------------------------------------------------------- cargo and classification
+
+def run_cargo(args: list[str], cwd: pathlib.Path, env: dict) -> tuple[int, str]:
+    proc = subprocess.run(["cargo", *args], cwd=cwd, capture_output=True, text=True, env=env)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def test_args(build_only: bool) -> list[str]:
+    args = ["test", "-p", "monio-cursor-motion", "--locked", "--quiet"]
+    return args + ["--no-run"] if build_only else args
+
+
+def classify_tests(rc: int, out: str) -> tuple[str, int]:
+    """Return ("pass", ok_tests) or ("killed", failed_tests). Raise Abort for anything else."""
+    if rc < 0:
+        raise Abort(f"cargo was killed by signal {-rc}")
+    for marker in ENV_MARKERS:
+        if marker in out:
+            raise Abort(f"environment error in cargo output: {marker!r}")
+    ok_tests = sum(int(m) for m in OK_RE.findall(out))
+    failed_lines = FAILED_RE.findall(out)
+    failed_tests = sum(int(f) for _, f in failed_lines)
+    if rc == 0:
+        if ok_tests == 0:
+            raise Abort("cargo exited 0 but reported no passing test results")
+        return "pass", ok_tests
+    if failed_lines and failed_tests >= 1:
+        return "killed", failed_tests
+    raise Abort(f"cargo exited {rc} without a failed test result (not a test failure)")
+
+
+def run_checked_tests(cwd: pathlib.Path, env: dict) -> tuple[str, int]:
+    rc, out = run_cargo(test_args(build_only=False), cwd, env)
+    return classify_tests(rc, out)
+
+
+def run_build(cwd: pathlib.Path, env: dict) -> None:
+    rc, out = run_cargo(test_args(build_only=True), cwd, env)
+    if rc != 0:
+        tail = "\n".join(out.splitlines()[-15:])
+        raise Abort(f"a mutant did not build (exit {rc}); the mutant list or the environment is wrong:\n{tail}")
+
+
+# ---------------------------------------------------------------- main
+
+def restore_lib(run: "RunDirectory", lib: pathlib.Path, original: str, where: str) -> None:
+    run.check(where)
+    lib.write_text(original, encoding="utf-8")
+    if lib.read_text(encoding="utf-8") != original:
+        raise Abort(f"{where}: src/lib.rs does not match the original after restore")
 
 
 def main() -> int:
@@ -140,80 +345,85 @@ def main() -> int:
 
     if len(MUTANTS) != 36:
         print(f"expected 36 mutants, have {len(MUTANTS)}", file=sys.stderr)
-        return 2
+        return EXIT_ABORTED
     ids = [m[0] for m in MUTANTS]
     if len(set(ids)) != len(ids):
         print("duplicate mutant id", file=sys.stderr)
-        return 2
+        return EXIT_ABORTED
 
     try:
         native, work = check_paths(args.native_dir, args.work)
     except Refusal as exc:
         print(f"REFUSED: {exc}. Nothing was written or deleted.", file=sys.stderr)
-        return 3
+        return EXIT_REFUSED
 
-    # The only directory this script creates and later deletes. mkdtemp fails if the name
-    # exists, so an existing directory is never adopted.
-    run_root = pathlib.Path(tempfile.mkdtemp(prefix="cm-mutants-run-", dir=work))
-    marker = run_root / OWNER_MARKER
-    token = secrets.token_hex(16)
+    run = None
     try:
-        marker.write_text(token, encoding="utf-8")
-        env = dict(os.environ, CARGO_TARGET_DIR=str(run_root / "target"))
-        copy = run_root / "native"
-        shutil.copytree(native, copy, symlinks=False)
-        lib = copy / "cursor-motion" / "src" / "lib.rs"
+        run = RunDirectory(work)
+        run.copy_tree(native)
+        env = dict(os.environ, CARGO_TARGET_DIR=str(run.run_path / "target"))
+        lib = run.run_path / "native" / "cursor-motion" / "src" / "lib.rs"
         original = lib.read_text(encoding="utf-8")
 
-        code, passed, out = run_tests(copy, env)
-        if code != 0 or passed < MIN_BASELINE_TESTS:
-            print("BASELINE FAILED: unmutated tests must pass before any mutant is applied.")
-            print(f"exit {code}, passed {passed} (need at least {MIN_BASELINE_TESTS}). No mutant result is reported.")
-            print(out[-2000:])
-            return 2
+        kind, passed = run_checked_tests(run.run_path / "native", env)
+        if kind != "pass" or passed < MIN_BASELINE_TESTS:
+            print(f"BASELINE FAILED: unmutated tests must pass ({kind}, {passed} passed, need "
+                  f"{MIN_BASELINE_TESTS}). No mutant result is reported.", file=sys.stderr)
+            return EXIT_BASELINE
         print(f"baseline: unmutated tests pass ({passed} tests)")
 
-        killed = survived = build_error = 0
+        killed = survived = 0
         rows = []
         for mid, desc, old, new in MUTANTS:
             count = original.count(old)
             if count != 1:
-                print(f"{mid}: pattern occurs {count} times, need exactly 1: {old!r}", file=sys.stderr)
-                return 2
-            lib.write_text(original.replace(old, new, 1), encoding="utf-8")
+                raise Abort(f"{mid}: pattern occurs {count} times, need exactly 1: {old!r}")
+            run.check(f"before {mid}")
+            mutated = original.replace(old, new, 1)
+            lib.write_text(mutated, encoding="utf-8")
             try:
-                if run_build_only(copy, env) != 0:
-                    status = "BUILD-ERROR"
-                    build_error += 1
-                else:
-                    run_code, _, _ = run_tests(copy, env)
-                    if run_code != 0:
-                        status = "KILLED"
-                        killed += 1
-                    else:
-                        status = "SURVIVED"
-                        survived += 1
-            finally:
-                lib.write_text(original, encoding="utf-8")
-            if lib.read_text(encoding="utf-8") != original:
-                print("internal error: copy's lib.rs was not restored", file=sys.stderr)
-                return 2
-            rows.append(f"{mid}  {status:<11} {desc}")
+                run.check(f"after writing {mid}")
+                run_build(run.run_path / "native", env)
+                kind, _ = run_checked_tests(run.run_path / "native", env)
+                run.check(f"after testing {mid}")
+            except BaseException:
+                # Restore only through a verified run directory; never write into a replacement.
+                try:
+                    restore_lib(run, lib, original, f"restore after failed {mid}")
+                except Abort:
+                    pass
+                raise
+            restore_lib(run, lib, original, f"restore after {mid}")
+            if kind == "killed":
+                killed += 1
+                status = "KILLED"
+            else:
+                survived += 1
+                status = "SURVIVED"
+            rows.append(f"{mid}  {status:<9} {desc}")
+
+        kind, passed = run_checked_tests(run.run_path / "native", env)
+        if kind != "pass" or passed < MIN_BASELINE_TESTS:
+            raise Abort("the unmutated tests no longer pass after all mutants were restored")
+        run.check("final baseline")
 
         print("\n".join(rows))
-        print(f"total {len(MUTANTS)} killed {killed} survived {survived} build-error {build_error}")
-        return 0 if survived == 0 and build_error == 0 else 1
+        print(f"total {len(MUTANTS)} killed {killed} survived {survived}")
+        return EXIT_OK if survived == 0 else EXIT_SURVIVED
+    except (Abort, OSError) as exc:
+        print(f"ABORTED: {exc}", file=sys.stderr)
+        return EXIT_ABORTED
     finally:
-        # Delete only run_root, and only if it is still our directory: a real directory,
-        # not a symlink, directly under --work, with our marker holding our token.
-        if run_root.is_symlink() or not run_root.is_dir():
-            print(f"cleanup skipped, unexpected state at {run_root}", file=sys.stderr)
-        elif not is_within(run_root.resolve(strict=True), work) or run_root.resolve(strict=True).parent != work:
-            print(f"cleanup skipped, {run_root} is not directly under --work", file=sys.stderr)
-        elif not marker.is_file() or marker.read_text(encoding="utf-8") != token:
-            print(f"cleanup skipped, marker changed in {run_root}", file=sys.stderr)
-        else:
-            shutil.rmtree(run_root)
+        if run is not None:
+            try:
+                run.destroy()
+                print("cleanup: run directory removed", file=sys.stderr)
+            except Abort as exc:
+                print(f"cleanup refused: {exc}", file=sys.stderr)
+            except OSError as exc:
+                print(f"cleanup failed: {exc}", file=sys.stderr)
+            finally:
+                run.close_handles()
 
 
 if __name__ == "__main__":
