@@ -13,17 +13,20 @@ import QuartzCore
 /// What the agent is doing. Each state has its own colour so a viewer can read the cursor at a glance.
 /// (A visual aid only; colours are not an authorization signal.)
 public enum CursorState: String, CaseIterable, Sendable {
-  case idle, moving, clicking, typing, scrolling, dragging, thinking, error
+  case idle, moving, clicking, typing, scrolling, dragging, listening, thinking, paused, error, done
+  static func hex(_ v: UInt32) -> NSColor {
+    NSColor(calibratedRed: CGFloat((v >> 16) & 255) / 255, green: CGFloat((v >> 8) & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+  }
   public var color: NSColor {
     switch self {
-    case .idle: return NSColor(calibratedRed: 0.28, green: 0.66, blue: 1.0, alpha: 1)      // blue
-    case .moving: return NSColor(calibratedRed: 0.36, green: 0.52, blue: 1.0, alpha: 1)    // indigo
-    case .clicking: return NSColor(calibratedRed: 1.0, green: 0.62, blue: 0.16, alpha: 1)  // orange
-    case .typing: return NSColor(calibratedRed: 0.22, green: 0.84, blue: 0.55, alpha: 1)   // green
-    case .scrolling: return NSColor(calibratedRed: 0.20, green: 0.82, blue: 0.86, alpha: 1) // teal
-    case .dragging: return NSColor(calibratedRed: 0.72, green: 0.46, blue: 1.0, alpha: 1)  // purple
-    case .thinking: return NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.25, alpha: 1)  // amber
-    case .error: return NSColor(calibratedRed: 1.0, green: 0.30, blue: 0.34, alpha: 1)     // red
+    case .idle, .moving, .thinking: return Self.hex(0xFF7246)      // orange
+    case .listening: return Self.hex(0xFF7246)
+    case .clicking, .dragging: return Self.hex(0x7EAFFF)           // sky blue
+    case .typing: return Self.hex(0xB58AFF)                        // violet
+    case .scrolling: return Self.hex(0x35C7C7)                     // teal
+    case .paused: return Self.hex(0xFFBB2E)                        // amber
+    case .error: return Self.hex(0xFF5577)                         // rose
+    case .done: return Self.hex(0x38C98B)                          // green
     }
   }
 }
@@ -47,6 +50,8 @@ public final class AgentCursor {
   private let panel: NSPanel
   private let root = CALayer()
   private let arrow = CAShapeLayer()
+  private let gloss = CAShapeLayer()
+  private let glyph = CAShapeLayer()
   private let halo = CAGradientLayer()
   private var timer: Timer?
   private var tip = Pt(0, 0)  // current tip, y-down global points
@@ -79,6 +84,8 @@ public final class AgentCursor {
     v.layer = root
     root.addSublayer(halo)
     root.addSublayer(arrow)
+    root.addSublayer(gloss)
+    root.addSublayer(glyph)
     panel.contentView = v
     rebuildSprite()
   }
@@ -88,18 +95,40 @@ public final class AgentCursor {
   private func cocoa(_ p: Pt) -> NSPoint { NSPoint(x: p.x, y: primaryHeight - p.y) }
 
   private func spritePath(_ s: CGFloat) -> CGPath {
-    // A soft, rounded arrowhead (triangle with a shallow notch in its base), tip at the origin, pointing up in a
-    // y-up layer space. The rounding comes from stroking with a round join (see `rebuildSprite`). The whole sprite
-    // leans up-left at rest (`restTilt`).
+    // Teardrop: a round body with a sharp tip at the origin (pointing up in a y-up layer space), like the
+    // companion cursors of voice-driven agents. The tip is softened by the round stroke join.
+    let R = s * 0.36, d = s * 0.66
+    let t = (d * d - R * R).squareRoot()              // tip -> tangent point distance
+    let a = asin(R / d)                               // half-angle at the tip
+    let rightT = CGPoint(x: t * sin(a), y: -t * cos(a))
+    let leftT = CGPoint(x: -t * sin(a), y: -t * cos(a))
+    let c = CGPoint(x: 0, y: -d)
     let p = CGMutablePath()
-    p.move(to: CGPoint(x: 0, y: 0))
-    p.addLine(to: CGPoint(x: s * 0.40, y: -s * 0.90))
-    p.addLine(to: CGPoint(x: 0, y: -s * 0.70))
-    p.addLine(to: CGPoint(x: -s * 0.40, y: -s * 0.90))
+    p.move(to: .zero)
+    p.addLine(to: rightT)
+    // arc the long way round the body from the right tangent point to the left one (through the bottom)
+    let a0 = atan2(rightT.y - c.y, rightT.x - c.x), a1 = atan2(leftT.y - c.y, leftT.x - c.x)
+    p.addArc(center: c, radius: R, startAngle: a0, endAngle: a1, clockwise: true)
     p.closeSubpath()
     return p
   }
-  private let restTilt: Double = 0.62  // radians counter-clockwise (tip leans up-left)
+  private func glyphPath(for st: CursorState, at c: CGPoint, s: CGFloat) -> CGPath? {
+    let p = CGMutablePath()
+    switch st {
+    case .paused:
+      for dx in [-s * 0.07, s * 0.07] { p.move(to: CGPoint(x: c.x + dx, y: c.y - s * 0.09)); p.addLine(to: CGPoint(x: c.x + dx, y: c.y + s * 0.09)) }
+    case .error:
+      p.move(to: CGPoint(x: c.x, y: c.y + s * 0.10)); p.addLine(to: CGPoint(x: c.x, y: c.y - s * 0.02))
+      p.move(to: CGPoint(x: c.x, y: c.y - s * 0.10)); p.addLine(to: CGPoint(x: c.x, y: c.y - s * 0.105))
+    case .done:
+      p.move(to: CGPoint(x: c.x - s * 0.10, y: c.y)); p.addLine(to: CGPoint(x: c.x - s * 0.02, y: c.y - s * 0.08)); p.addLine(to: CGPoint(x: c.x + s * 0.11, y: c.y + s * 0.09))
+    default: return nil
+    }
+    // The sprite leans by `restTilt`; pre-rotate the glyph the other way about the body centre so it reads upright.
+    var t = CGAffineTransform(translationX: c.x, y: c.y).rotated(by: CGFloat(-restTilt)).translatedBy(x: -c.x, y: -c.y)
+    return p.copy(using: &t)
+  }
+  private let restTilt: Double = 0.78  // radians counter-clockwise (tip leans up-left)
 
   private func rebuildSprite() {
     let s = style.size
@@ -123,6 +152,19 @@ public final class AgentCursor {
     arrow.shadowRadius = s * 0.28
     arrow.shadowOffset = .zero
     // Soft radial halo centred on the body of the arrow (about 0.45 s below the tip, before tilt).
+    // Gloss highlight and a state glyph, both drawn inside the teardrop body (body centre = 0.66 s below the tip).
+    for l in [gloss, glyph] {
+      l.bounds = arrow.bounds; l.anchorPoint = CGPoint(x: 0.5, y: 0.5); l.position = center
+    }
+    let bodyC = CGPoint(x: center.x, y: center.y - s * 0.66)
+    gloss.path = CGPath(ellipseIn: CGRect(x: bodyC.x - s * 0.20, y: bodyC.y + s * 0.04, width: s * 0.22, height: s * 0.15), transform: nil)
+    gloss.fillColor = NSColor.white.withAlphaComponent(0.42).cgColor
+    glyph.strokeColor = NSColor.white.cgColor
+    glyph.fillColor = nil
+    glyph.lineWidth = s * 0.075
+    glyph.lineCap = .round
+    glyph.lineJoin = .round
+    glyph.path = glyphPath(for: state, at: bodyC, s: s)
     halo.type = .radial
     let r = s * 1.05
     let cyUnit = (center.y - s * 0.45) / panel.frame.height
@@ -141,6 +183,26 @@ public final class AgentCursor {
     style.color = new.color
     lastActivity = CACurrentMediaTime()
     arrow.removeAnimation(forKey: "state")
+    root.sublayers?.filter { $0.name == "listen" }.forEach { $0.removeFromSuperlayer() }
+    let sz = style.size
+    glyph.path = glyphPath(for: new, at: CGPoint(x: panel.frame.width / 2, y: panel.frame.height / 2 - sz * 0.66), s: sz)
+    if new == .listening {
+      // rings that expand and fade from the body, repeating until the next state
+      for i in 0..<2 {
+        let ring = CAShapeLayer(); ring.name = "listen"
+        let bc = CGPoint(x: panel.frame.width / 2, y: panel.frame.height / 2 - sz * 0.66)
+        let small = CGPath(ellipseIn: CGRect(x: bc.x - sz * 0.4, y: bc.y - sz * 0.4, width: sz * 0.8, height: sz * 0.8), transform: nil)
+        let big = CGPath(ellipseIn: CGRect(x: bc.x - sz * 0.95, y: bc.y - sz * 0.95, width: sz * 1.9, height: sz * 1.9), transform: nil)
+        ring.path = small; ring.fillColor = nil; ring.strokeColor = new.color.cgColor; ring.lineWidth = 2
+        root.insertSublayer(ring, below: arrow)
+        let g = CABasicAnimation(keyPath: "path"); g.fromValue = small; g.toValue = big
+        let f = CABasicAnimation(keyPath: "opacity"); f.fromValue = 0.8; f.toValue = 0
+        let grp = CAAnimationGroup(); grp.animations = [g, f]; grp.duration = 1.4; grp.repeatCount = .infinity
+        grp.beginTime = CACurrentMediaTime() + Double(i) * 0.7
+        grp.fillMode = .backwards
+        ring.add(grp, forKey: "listen")
+      }
+    }
     if new == .error {
       let a = CAKeyframeAnimation(keyPath: "transform.translation.x")
       a.values = [0, -7, 7, -5, 5, 0]; a.duration = 0.4
@@ -287,6 +349,8 @@ public final class AgentCursor {
     panel.setFrameOrigin(NSPoint(x: p.x - panel.frame.width / 2, y: p.y - panel.frame.height / 2))
     CATransaction.begin()
     CATransaction.setDisableActions(true)
+    gloss.setAffineTransform(CGAffineTransform(rotationAngle: CGFloat(-(heading + floatTilt) + restTilt)))
+    glyph.setAffineTransform(CGAffineTransform(rotationAngle: CGFloat(-(heading + floatTilt) + restTilt)))
     // layer rotation is counter-clockwise in a y-up layer; our heading is clockwise from "up".
     let rot = -(heading + floatTilt) + restTilt
     arrow.setAffineTransform(CGAffineTransform(rotationAngle: CGFloat(rot)))
