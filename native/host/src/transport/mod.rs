@@ -2,6 +2,8 @@
 mod stub;
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(all(unix, test))]
 pub use unix::test_pair;
