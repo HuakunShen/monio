@@ -34,6 +34,20 @@ impl Client {
         let token = std::fs::read_to_string(runtime_dir.join("host.token"))?;
         Self::connect_with(&runtime_dir.join("host.sock"), &token, name, PROTOCOL_MAJOR)
     }
+    /// Connect with a token the embedder holds (it passed the token over `--token-fd`, so no token file exists).
+    /// The same endpoint checks as `connect` apply; a wrong token is refused by the host.
+    pub fn connect_with_token(
+        runtime_dir: &Path,
+        name: &str,
+        token: &str,
+    ) -> Result<Self, ClientError> {
+        Self::connect_with(
+            &runtime_dir.join("host.sock"),
+            token.trim(),
+            name,
+            PROTOCOL_MAJOR,
+        )
+    }
     pub fn connect_with(
         sock: &Path,
         token: &str,

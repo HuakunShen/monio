@@ -6,6 +6,7 @@ pub mod approval;
 pub mod helper;
 #[cfg(any(feature = "window", feature = "ui-tree"))]
 pub mod line_helper;
+pub mod parent_watch;
 pub mod peer;
 pub mod server;
 pub use peer::PeerInfo;
