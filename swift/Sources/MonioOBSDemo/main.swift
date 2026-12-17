@@ -33,6 +33,7 @@ Task {
   // --host-dir <runtime-dir>: consume the first target of a running `monio-host --helper-jpeg` (shared capture).
   if let i = args.firstIndex(of: "--host-dir"), i + 1 < args.count {
     hub.register(HostWindowSource(id: "host-window", label: "Host window", runtimeDir: args[i + 1])); vid = "host-window"
+    if args.contains("--host-audio") { hub.register(HostAudioSource(runtimeDir: args[i + 1])); aud = "host-audio" }
   }
   if args.contains("--system-audio") { aud = "system-audio" }
   do { try server.start() } catch { log("server: \(error)"); exit(1) }

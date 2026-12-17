@@ -90,3 +90,8 @@ Verified: cargo test (host+core) all pass, incl. denial without grant, in-order 
 XCTest `MonioHostClientTests` against `monio-host --synthetic` (SIMULATED). REAL: `monio-host --helper ... --helper-jpeg --approve all --grant screen.read,audio.system`
 launched from the agent shell, `afplay Submarine.aiff` x4 while `HostAudioSource` read 6 s: 302 chunks (about 50/s), max peak 0.359. Started under an `hc` terminal the helper had no
 Screen Recording and the host correctly refused (`consentNeeded`): permission follows the launching process. Not done: the Sample/obs-demo do not yet use `HostAudioSource` (still own SCStream for audio).
+
+## Host-shared audio + video through the bridge (2026-12-17, REAL)
+`monio-host --helper ... --helper-jpeg --grant screen.read,audio.system` running; `DEMO_ARGS="--host-dir RT --host-audio" node native/scripts/obs-bridge-check.mjs`
+PASS: real window JPEG frames and real system audio (Submarine sound, peak 0.36) both came from the one host capture through the Swift client into the bridge.
+Gaps: Sample UI host-target picker (env var only), audio pts base starts at 0 in audio-only runs, no fake-helper Rust test for the audio ack path.
