@@ -27,6 +27,10 @@ pub enum Approve {
     Apps(Vec<String>),
 }
 
+/// Decides which of the requested capabilities a session may have: `(client label, requested) -> allowed`.
+/// The label is self-declared and untrusted. A panic denies everything (fail closed).
+pub type SessionPolicy = Arc<dyn Fn(&str, &[String]) -> Vec<String> + Send + Sync>;
+
 pub struct HostConfig {
     pub runtime_dir: PathBuf,
     pub approve: Approve,
@@ -37,6 +41,8 @@ pub struct HostConfig {
     pub preauth_ms: u64,
     /// Session lease in ms, renewed by every authenticated call; 0 = default 15 minutes.
     pub lease_ms: u64,
+    /// Optional per-session approval (user prompt, app policy) applied on top of `granted_capabilities`.
+    pub session_policy: Option<SessionPolicy>,
 }
 
 pub struct RunningHost {
@@ -116,6 +122,7 @@ struct Shared {
     host_caps: Vec<String>,
     preauth: Duration,
     lease: Duration,
+    policy: Option<SessionPolicy>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     probe: Box<dyn PermissionProbe>,
     conns: AtomicU64,
@@ -206,6 +213,7 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
         token,
         approve: cfg.approve,
         host_caps: cfg.granted_capabilities.clone(),
+        policy: cfg.session_policy,
         lease: Duration::from_millis(if cfg.lease_ms == 0 {
             15 * 60_000
         } else {
@@ -551,8 +559,21 @@ fn dispatch(
                     "unknown capability",
                 ));
             }
-            let (granted, denied): (Vec<String>, Vec<String>) =
+            let (mut granted, mut denied): (Vec<String>, Vec<String>) =
                 requested.into_iter().partition(|c| allowed(c));
+            if let Some(pol) = &sh.policy {
+                let label = p.get("client").and_then(Value::as_str).unwrap_or("unknown");
+                let label: String = label.chars().take(64).collect();
+                let asked = granted.clone();
+                let ok =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pol(&label, &asked)))
+                        .unwrap_or_default();
+                // The policy can only narrow, never widen.
+                let (keep, drop): (Vec<String>, Vec<String>) =
+                    granted.drain(..).partition(|c| ok.contains(c));
+                granted = keep;
+                denied.extend(drop);
+            }
             let s = Arc::new(Session {
                 id: random_hex(8),
                 generation: AtomicU64::new(1),

@@ -22,6 +22,7 @@ fn cfg(d: &std::path::Path) -> HostConfig {
         token: None,
         preauth_ms: 0,
         lease_ms: 0,
+        session_policy: None,
     }
 }
 fn host(tag: &str, p: Arc<dyn Provider>) -> (RunningHost, PathBuf) {
@@ -570,5 +571,45 @@ fn idle_lease_expiry_releases_captures_and_busy_calls_renew() {
         code(e),
         ErrorCode::Stopped | ErrorCode::NotAuthorized
     ));
+    drop(h);
+}
+
+#[test]
+fn session_policy_can_only_narrow_and_panics_fail_closed() {
+    let d = dir("policy");
+    let mut cf = cfg(&d);
+    cf.granted_capabilities = vec!["screen.read".into(), "ui.act".into()];
+    cf.session_policy = Some(Arc::new(|label, asked| {
+        if label == "boom" {
+            panic!("policy bug");
+        }
+        asked
+            .iter()
+            .filter(|c| c.as_str() != "ui.act")
+            .cloned()
+            .collect()
+    }));
+    let h = start(cf, lab()).unwrap();
+    let mut c = Client::connect(&d, "x").unwrap();
+    let r = c
+        .call(
+            "session.open",
+            serde_json::json!({"request": ["screen.read", "ui.act"]}),
+        )
+        .unwrap();
+    assert_eq!(r["granted"], serde_json::json!(["screen.read"]));
+    assert_eq!(r["denied"], serde_json::json!(["ui.act"]));
+    let mut c2 = Client::connect(&d, "y").unwrap();
+    let r = c2
+        .call(
+            "session.open",
+            serde_json::json!({"request": ["screen.read"], "client": "boom"}),
+        )
+        .unwrap();
+    assert_eq!(
+        r["granted"],
+        serde_json::json!([]),
+        "panicking policy denies everything"
+    );
     drop(h);
 }
