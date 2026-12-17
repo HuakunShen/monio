@@ -50,6 +50,8 @@ let package = Package(
     .executable(name: "monio-demo-app", targets: ["MonioDemoApp"]),
     // Per-session approval dialog used by `monio-host --approval-cmd`.
     .executable(name: "monio-approver", targets: ["MonioApprover"]),
+    // Region picker contract: pure geometry, interaction state machine and result ownership (no AppKit).
+    .library(name: "MonioPicker", targets: ["MonioPicker"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -84,5 +86,7 @@ let package = Package(
     .testTarget(name: "MonioMediaCoreTests", dependencies: ["MonioMediaCore"]),
     .testTarget(name: "MonioOBSControlTests", dependencies: ["MonioOBSControl"]),
     .testTarget(name: "MonioAgentCursorTests", dependencies: ["MonioAgentCursor"]),
+    .target(name: "MonioPicker", exclude: ["README.md"]),
+    .testTarget(name: "MonioPickerTests", dependencies: ["MonioPicker"]),
   ]
 )
