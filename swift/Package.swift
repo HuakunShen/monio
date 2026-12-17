@@ -24,6 +24,7 @@ let package = Package(
     .library(name: "MonioCapture", targets: ["MonioCapture"]),
     .executable(name: "monio-consent-probe", targets: ["MonioConsentProbe"]),
     .executable(name: "monio-fixture-window", targets: ["MonioFixtureWindow"]),
+    .executable(name: "monio-capture-helper", targets: ["MonioCaptureHelper"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -33,6 +34,7 @@ let package = Package(
     .target(name: "MonioCapture", dependencies: ["MonioConsent"]),
     .executableTarget(name: "MonioConsentProbe", dependencies: ["MonioConsent", "MonioCapture"]),
     .executableTarget(name: "MonioFixtureWindow"),
+    .executableTarget(name: "MonioCaptureHelper", dependencies: ["MonioConsent", "MonioCapture"]),
     .testTarget(name: "MonioInputTests", dependencies: ["MonioInput"]),
     .testTarget(name: "MonioConsentTests", dependencies: ["MonioConsent"]),
   ]

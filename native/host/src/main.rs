@@ -9,6 +9,7 @@ use std::time::Duration;
 fn main() {
     let (mut dir, mut synthetic, mut approve, mut grant) = (None, false, Approve::None, vec![]);
     let mut require_challenge = false;
+    let mut helper: Option<String> = None;
     let mut token: Option<String> = None;
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
@@ -42,6 +43,7 @@ fn main() {
                 }
             }
             "--require-challenge" => require_challenge = true,
+            "--helper" => helper = a.next(),
             "--grant" => {
                 grant = a
                     .next()
@@ -67,13 +69,20 @@ fn main() {
         eprintln!("--runtime-dir is required");
         std::process::exit(2)
     };
-    if !synthetic {
-        eprintln!(
-            "unsupported: no real capture provider in this build (use --synthetic; results are SIMULATED)"
-        );
+    let provider: std::sync::Arc<dyn monio_native_core::capture::Provider> = if synthetic {
+        SyntheticProvider::lab(Duration::from_millis(10))
+    } else if let Some(h) = helper {
+        match monio_native_host::helper::HelperProvider::spawn(std::path::Path::new(&h)) {
+            Ok(p) => std::sync::Arc::new(p),
+            Err(e) => {
+                eprintln!("cannot start capture helper {h}: {e}");
+                std::process::exit(3);
+            }
+        }
+    } else {
+        eprintln!("unsupported: pass --synthetic (SIMULATED) or --helper <monio-capture-helper>");
         std::process::exit(3);
-    }
-    let provider = SyntheticProvider::lab(Duration::from_millis(10));
+    };
     match start(
         HostConfig {
             runtime_dir: dir.into(),

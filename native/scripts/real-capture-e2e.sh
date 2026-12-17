@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# REAL capture end to end (macOS): fixture windows -> Swift ScreenCaptureKit helper -> Rust host
+# -> TS client, PNG frames decoded and colour-checked. Needs Screen Recording granted to the
+# process that runs this (never prompts). Only the repo's own fixture windows are approved.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/Volumes/Portable2TB/build/monio-native-target}"
+FIXTURE_APP="${FIXTURE_APP:-monio-fixture-window}"
+SB=/Volumes/Portable2TB/build/monio-swift/debug
+(cd "$ROOT/swift" && swift build --scratch-path /Volumes/Portable2TB/build/monio-swift 2>&1 | tail -1)
+(cd "$ROOT/native" && cargo build -q -p monio-native-host)
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/rce.XXXXXX")"
+trap 'kill ${FX:-0} ${HP:-0} 2>/dev/null || true; rm -rf "$WORK"' EXIT
+"$SB/monio-fixture-window" > "$WORK/fx.out" & FX=$!
+sleep 3
+"$CARGO_TARGET_DIR/debug/monio-host" --runtime-dir "$WORK/rt" --helper "$SB/monio-capture-helper" \
+  --approve "$FIXTURE_APP" --grant screen.read 2> "$WORK/host.err" & HP=$!
+for _ in $(seq 1 300); do grep -q ready "$WORK/host.err" 2>/dev/null && break; sleep 0.02; done
+cd "$ROOT/bindings/ts" && FIXTURE_APP="$FIXTURE_APP" node test/real-capture.ts "$WORK/rt"

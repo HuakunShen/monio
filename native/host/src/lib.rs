@@ -2,5 +2,6 @@
 //! JSON-RPC 2.0), authenticated sessions bound to a control connection, and the
 //! capture hub. No TCP, no network, no models.
 #![allow(clippy::result_large_err)]
+pub mod helper;
 pub mod server;
 pub use server::{Approve, HostConfig, RunningHost, SessionPolicy, start};

@@ -1,0 +1,88 @@
+// monio-capture-helper: the macOS capture provider process for monio-host (stdio protocol).
+// stdin: one JSON command per line: {"cmd":"list"} | {"cmd":"start","id":"123","fps":30} | {"cmd":"stop","id":"123"}
+// stdout: a JSON header line, then `len` raw bytes when the header has "len":
+//   {"t":"list","windows":[{"id","app","title","w","h"}]}  {"t":"frame","id","seq","w","h","len"}+PNG
+//   {"t":"error","id","msg"}  {"t":"stopped","id","msg"}
+// Frames are PNG, downscaled until they fit `maxBytes` (the host frame limit is 256 KiB and
+// base64 inflates by a third). v0 control-channel transport; a data channel is future work.
+// Never prompts: Screen Recording must already be granted to the process that launches this.
+import AppKit
+import CoreImage
+import Foundation
+import MonioCapture
+import MonioConsent
+
+_ = NSApplication.shared
+let outLock = NSLock()
+func emit(_ header: [String: Any], payload: Data? = nil) {
+  var h = header
+  if let p = payload { h["len"] = p.count }
+  guard let d = try? JSONSerialization.data(withJSONObject: h) else { return }
+  outLock.lock()
+  FileHandle.standardOutput.write(d + Data([10]) + (payload ?? Data()))
+  outLock.unlock()
+}
+
+let maxBytes = 150_000
+let ctx = CIContext()
+func png(_ buf: CVPixelBuffer) -> (Data, Int, Int)? {
+  let ci = CIImage(cvPixelBuffer: buf)
+  var scale = min(1.0, 960.0 / Double(max(Int(ci.extent.width), 1)))
+  for _ in 0..<6 {
+    let img = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+    if let d = ctx.pngRepresentation(of: img, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!),
+      d.count <= maxBytes
+    {
+      return (d, Int(img.extent.width), Int(img.extent.height))
+    }
+    scale *= 0.7
+  }
+  return nil
+}
+
+final class Streams: @unchecked Sendable {
+  private var m: [String: MonioWindowStream] = [:]
+  private let l = NSLock()
+  func set(_ id: String, _ s: MonioWindowStream) { l.lock(); m[id] = s; l.unlock() }
+  func take(_ id: String) -> MonioWindowStream? { l.lock(); defer { l.unlock() }; return m.removeValue(forKey: id) }
+}
+let streams = Streams()
+
+func handle(_ line: String) async {
+  guard let d = line.data(using: .utf8), let cmd = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return }
+  switch cmd["cmd"] as? String {
+  case "list":
+    do {
+      let ws = try await MonioCapture.listWindows()
+      emit(["t": "list", "windows": ws.map {
+        ["id": String($0.windowID), "app": $0.app, "title": $0.title,
+         "w": Int($0.frame.width), "h": Int($0.frame.height)] as [String: Any]
+      }])
+    } catch { emit(["t": "error", "id": "", "msg": "\(error)"]) }
+  case "start":
+    guard let id = cmd["id"] as? String, let wid = UInt32(id) else { return emit(["t": "error", "id": "", "msg": "bad id"]) }
+    let fps = (cmd["fps"] as? Int) ?? 30
+    let s = MonioWindowStream()
+    do {
+      try await s.start(windowID: wid, maxFps: fps) { f in
+        guard let (d, w, h) = png(f.buffer) else { return emit(["t": "error", "id": id, "msg": "frame too large to encode"]) }
+        emit(["t": "frame", "id": id, "seq": f.seq, "w": w, "h": h], payload: d)
+      }
+      streams.set(id, s)
+    } catch { emit(["t": "stopped", "id": id, "msg": "\(error)"]) }
+  case "stop":
+    if let id = cmd["id"] as? String, let s = streams.take(id) { await s.stop() }
+  default:
+    emit(["t": "error", "id": "", "msg": "unknown command"])
+  }
+}
+
+// Read commands on a plain thread; run each in a Task. EOF on stdin means the host is gone: exit.
+let reader = Thread {
+  while let line = readLine() {
+    Task { await handle(line) }
+  }
+  exit(0)
+}
+reader.start()
+RunLoop.main.run()

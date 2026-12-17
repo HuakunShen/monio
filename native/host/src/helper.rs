@@ -1,0 +1,236 @@
+//! Capture provider backed by an external helper process (the Swift `monio-capture-helper`
+//! on macOS) speaking a line-JSON + raw-payload protocol over stdio. The helper never prompts;
+//! Screen Recording must already be granted to the responsible process. Frames are PNG and
+//! travel over the control channel in v0 (a data channel is future work).
+use monio_native_core::capture::{Provider, RawFrame, Sink, SourceDesc};
+use monio_native_core::error::{ErrorCode, RpcError};
+use serde_json::{Value, json};
+use std::any::Any;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_PAYLOAD: usize = 192 * 1024;
+
+struct Inner {
+    stdin: Mutex<ChildStdin>,
+    sinks: Mutex<HashMap<String, Sink>>,
+    list: Mutex<Option<Vec<Value>>>,
+    cv: Condvar,
+    list_lock: Mutex<()>,
+    incs: Mutex<HashMap<String, u64>>,
+    next_inc: AtomicU64,
+}
+
+pub struct HelperProvider {
+    inner: Arc<Inner>,
+    child: Mutex<Child>,
+}
+
+impl HelperProvider {
+    pub fn spawn(helper: &Path) -> std::io::Result<Self> {
+        let mut child = Command::new(helper)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("no stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("no stdout"))?;
+        let inner = Arc::new(Inner {
+            stdin: Mutex::new(stdin),
+            sinks: Mutex::new(HashMap::new()),
+            list: Mutex::new(None),
+            cv: Condvar::new(),
+            list_lock: Mutex::new(()),
+            incs: Mutex::new(HashMap::new()),
+            next_inc: AtomicU64::new(1),
+        });
+        let i2 = inner.clone();
+        std::thread::spawn(move || read_loop(i2, stdout));
+        Ok(Self {
+            inner,
+            child: Mutex::new(child),
+        })
+    }
+}
+
+impl Drop for HelperProvider {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn send(i: &Inner, v: Value) -> bool {
+    let mut line = serde_json::to_vec(&v).unwrap();
+    line.push(b'\n');
+    i.stdin
+        .lock()
+        .map(|mut s| s.write_all(&line).is_ok() && s.flush().is_ok())
+        .unwrap_or(false)
+}
+
+fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
+    let mut r = BufReader::new(out);
+    let mut line = String::new();
+    let mut seq_fallback = 0u64;
+    loop {
+        line.clear();
+        if r.read_line(&mut line).unwrap_or(0) == 0 {
+            break; // helper exited: no more frames
+        }
+        let Ok(h) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let len = h.get("len").and_then(Value::as_u64).unwrap_or(0) as usize;
+        if len > MAX_PAYLOAD {
+            break; // protocol violation: cannot resync, give up on the helper
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 && r.read_exact(&mut payload).is_err() {
+            break;
+        }
+        match h.get("t").and_then(Value::as_str) {
+            Some("list") => {
+                *i.list.lock().unwrap() = Some(
+                    h.get("windows")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+                i.cv.notify_all();
+            }
+            Some("frame") => {
+                let id = h.get("id").and_then(Value::as_str).unwrap_or_default();
+                let sink = i.sinks.lock().unwrap().get(id).cloned();
+                if let Some(sink) = sink {
+                    seq_fallback += 1;
+                    sink(RawFrame {
+                        seq: h.get("seq").and_then(Value::as_u64).unwrap_or(seq_fallback),
+                        captured_at: Instant::now(),
+                        pixel_size: [
+                            h.get("w").and_then(Value::as_u64).unwrap_or(0) as u32,
+                            h.get("h").and_then(Value::as_u64).unwrap_or(0) as u32,
+                        ],
+                        geometry_revision: 0,
+                        payload,
+                    });
+                }
+            }
+            Some("stopped") | Some("error") => {
+                // The queue's age/status then turns `stale`; a stopped window is also reaped via list().
+                if let Some(id) = h.get("id").and_then(Value::as_str) {
+                    i.sinks.lock().unwrap().remove(id);
+                }
+                eprintln!("monio-host: helper: {h}");
+            }
+            _ => {}
+        }
+    }
+    i.sinks.lock().unwrap().clear();
+    i.cv.notify_all();
+}
+
+struct Guard {
+    i: Arc<Inner>,
+    id: String,
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.i.sinks.lock().unwrap().remove(&self.id);
+        send(&self.i, json!({"cmd": "stop", "id": self.id}));
+    }
+}
+
+impl Provider for HelperProvider {
+    fn name(&self) -> &'static str {
+        "screencapturekit"
+    }
+    fn is_simulated(&self) -> bool {
+        false
+    }
+    fn payload_format(&self) -> &'static str {
+        "image/png"
+    }
+    fn list(&self) -> Vec<SourceDesc> {
+        let _g = self.inner.list_lock.lock().unwrap();
+        *self.inner.list.lock().unwrap() = None;
+        if !send(&self.inner, json!({"cmd": "list"})) {
+            return vec![];
+        }
+        let mut slot = self.inner.list.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while slot.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return vec![];
+            }
+            slot = self.inner.cv.wait_timeout(slot, left).unwrap().0;
+        }
+        let wins = slot.take().unwrap_or_default();
+        drop(slot);
+        // A window id that disappears and later returns is a new incarnation.
+        let mut incs = self.inner.incs.lock().unwrap();
+        let live: Vec<String> = wins
+            .iter()
+            .filter_map(|w| w["id"].as_str().map(String::from))
+            .collect();
+        incs.retain(|k, _| live.contains(k));
+        wins.iter()
+            .filter_map(|w| {
+                let id = w["id"].as_str()?.to_string();
+                let inc = *incs
+                    .entry(id.clone())
+                    .or_insert_with(|| self.inner.next_inc.fetch_add(1, Ordering::SeqCst));
+                Some(SourceDesc {
+                    id,
+                    incarnation: inc,
+                    app: w["app"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(128)
+                        .collect(),
+                    title: w["title"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(256)
+                        .collect(),
+                    size: [
+                        w["w"].as_u64().unwrap_or(0) as u32,
+                        w["h"].as_u64().unwrap_or(0) as u32,
+                    ],
+                    geometry_revision: 0,
+                })
+            })
+            .collect()
+    }
+    fn start(&self, id: &str, _inc: u64, sink: Sink) -> Result<Box<dyn Any + Send>, RpcError> {
+        self.inner.sinks.lock().unwrap().insert(id.into(), sink);
+        if !send(&self.inner, json!({"cmd": "start", "id": id, "fps": 30})) {
+            self.inner.sinks.lock().unwrap().remove(id);
+            return Err(RpcError::new(
+                ErrorCode::Unsupported,
+                "capture.start",
+                "capture helper is not running",
+            ));
+        }
+        Ok(Box::new(Guard {
+            i: self.inner.clone(),
+            id: id.into(),
+        }))
+    }
+}

@@ -34,6 +34,10 @@ pub type Sink = Arc<dyn Fn(RawFrame) + Send + Sync>;
 pub trait Provider: Send + Sync {
     fn name(&self) -> &'static str;
     fn is_simulated(&self) -> bool;
+    /// What the frame payload is (reported in `FrameMeta.format`), e.g. "image/png".
+    fn payload_format(&self) -> &'static str {
+        "application/octet-stream"
+    }
     fn list(&self) -> Vec<SourceDesc>;
     /// Start one physical capture. Dropping the returned guard stops it.
     fn start(
@@ -283,7 +287,7 @@ impl Hub {
             // The slow platform start runs WITHOUT the hub lock (reads, EOF release and
             // stop of other sessions must not wait on it).
             let host_epoch = self.host_epoch.clone();
-            let fmt = "synthetic-bgra-marker".to_string();
+            let fmt = self.provider.payload_format().to_string();
             let sink: Sink = Arc::new(move |f: RawFrame| {
                 let list: Vec<Arc<SubInner>> = subs_arc.lock().unwrap().clone();
                 for s in list {
@@ -519,6 +523,9 @@ impl SyntheticProvider {
 impl Provider for SyntheticProvider {
     fn name(&self) -> &'static str {
         "synthetic"
+    }
+    fn payload_format(&self) -> &'static str {
+        "synthetic-bgra-marker"
     }
     fn is_simulated(&self) -> bool {
         true
