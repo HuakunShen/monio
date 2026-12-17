@@ -25,6 +25,7 @@ for line in sys.stdin:
         out({"t": "frame", "id": c["id"], "gen": g, "seq": 2, "w": 1, "h": 1}, b"GOOD")
         out({"t": "error", "id": c["id"], "msg": "one oversize frame"})                    # must not drop the sink
         out({"t": "frame", "id": c["id"], "gen": g, "seq": 3, "w": 1, "h": 1}, b"STILL")
+        out({"t": "idle", "id": c["id"], "gen": g})   # static window: re-confirm the last picture
     elif c["cmd"] == "permission" and c["capability"] != "silent":
         out({"t": "permission", "capability": c["capability"], "status": {"capability": c["capability"], "supported": True, "state": "granted", "evidence": "osQuery", "owner": "fake", "canRequest": True, "nextActions": []}})
 "#;
@@ -65,17 +66,20 @@ fn list_incarnations_generation_filter_error_header_and_stop_gen() {
     let sink: Sink = Arc::new(move |f| g2.lock().unwrap().push(f));
     let guard = p.start("1", 1, sink).unwrap();
     std::thread::sleep(Duration::from_millis(500));
-    let payloads: Vec<Vec<u8>> = got
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|f| f.payload.clone())
-        .collect();
+    let frames = got.lock().unwrap();
+    let payloads: Vec<Vec<u8>> = frames.iter().map(|f| f.payload.clone()).collect();
     assert_eq!(
         payloads,
-        vec![b"GOOD".to_vec(), b"STILL".to_vec()],
-        "wrong-generation frame dropped; an `error` header keeps the sink"
+        vec![b"GOOD".to_vec(), b"STILL".to_vec(), b"STILL".to_vec()],
+        "wrong-generation frame dropped; an `error` header keeps the sink; idle re-confirms the last picture"
     );
+    let seqs: Vec<u64> = frames.iter().map(|f| f.seq).collect();
+    assert_eq!(
+        seqs,
+        vec![1, 2, 3],
+        "host-side sequence is monotonic across frames and idle confirmations"
+    );
+    drop(frames);
     drop(guard);
     std::thread::sleep(Duration::from_millis(200));
     let cmds = std::fs::read_to_string(&log).unwrap();

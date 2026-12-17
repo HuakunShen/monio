@@ -80,7 +80,11 @@ func handle(_ line: String) async {
     if let old = streams.take(id) { await old.stop() }  // never leave an earlier stream orphaned
     let s = MonioWindowStream()
     do {
-      try await s.start(windowID: wid, maxFps: fps) { f in
+      try await s.start(
+        windowID: wid, maxFps: fps,
+        onIdle: { emit(["t": "idle", "id": id, "gen": gen]) },
+        onStop: { msg in emit(["t": "stopped", "id": id, "gen": gen, "msg": msg]) }
+      ) { f in
         guard let (d, w, h) = png(f.buffer) else { return emit(["t": "error", "id": id, "msg": "frame too large to encode"]) }
         emit(["t": "frame", "id": id, "gen": gen, "seq": f.seq, "w": w, "h": h], payload: d)
       }

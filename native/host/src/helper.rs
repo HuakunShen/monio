@@ -94,7 +94,8 @@ fn send(i: &Inner, v: Value) -> bool {
 fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
     let mut r = BufReader::new(out);
     let mut line = String::new();
-    let mut seq_fallback = 0u64;
+    // Per window: the last picture and a host-side monotonic sequence (frames and idle confirmations).
+    let mut last: HashMap<String, (u64, u64, [u32; 2], Vec<u8>)> = HashMap::new(); // id -> (gen, out_seq, size, payload)
     loop {
         line.clear();
         if r.read_line(&mut line).unwrap_or(0) == 0 {
@@ -130,30 +131,47 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                     i.perm_cv.notify_all();
                 }
             }
-            Some("frame") => {
-                let id = h.get("id").and_then(Value::as_str).unwrap_or_default();
+            Some("frame") | Some("idle") => {
+                let is_idle = h.get("t").and_then(Value::as_str) == Some("idle");
+                let id = h
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
                 let fgen = h.get("gen").and_then(Value::as_u64).unwrap_or(0);
                 // Frames of an earlier start of the same window id must never reach a newer sink.
                 let sink = i
                     .sinks
                     .lock()
                     .unwrap()
-                    .get(id)
+                    .get(&id)
                     .filter(|(g, _)| *g == fgen)
                     .map(|(_, s)| s.clone());
-                if let Some(sink) = sink {
-                    seq_fallback += 1;
-                    sink(RawFrame {
-                        seq: h.get("seq").and_then(Value::as_u64).unwrap_or(seq_fallback),
-                        captured_at: Instant::now(),
-                        pixel_size: [
+                let Some(sink) = sink else { continue };
+                let (size, body) = if is_idle {
+                    // ScreenCaptureKit says nothing changed: re-confirm the last picture as current.
+                    match last.get(&id).filter(|l| l.0 == fgen) {
+                        Some(l) => (l.2, l.3.clone()),
+                        None => continue, // idle before any picture: nothing to confirm
+                    }
+                } else {
+                    (
+                        [
                             h.get("w").and_then(Value::as_u64).unwrap_or(0) as u32,
                             h.get("h").and_then(Value::as_u64).unwrap_or(0) as u32,
                         ],
-                        geometry_revision: 0,
                         payload,
-                    });
-                }
+                    )
+                };
+                let out_seq = last.get(&id).filter(|l| l.0 == fgen).map_or(1, |l| l.1 + 1);
+                last.insert(id.clone(), (fgen, out_seq, size, body.clone()));
+                sink(RawFrame {
+                    seq: out_seq,
+                    captured_at: Instant::now(),
+                    pixel_size: size,
+                    geometry_revision: 0,
+                    payload: body,
+                });
             }
             Some("stopped") | Some("error") => {
                 // Only a `stopped` for the CURRENT generation ends delivery; an `error` (e.g. one

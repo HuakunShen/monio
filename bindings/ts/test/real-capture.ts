@@ -64,5 +64,10 @@ if (ok !== 2) { console.log("FAIL: expected both fixture windows, got", ok); pro
   const rgb = pngCenter(Buffer.from(f.payload));
   if (f.status !== "live" || !rgb.some((v) => v > 100)) { console.log("FAIL: restart", f.status, rgb); process.exit(1); }
   console.log("restart after rapid subscribe/dispose: live frame PASS");
+  // DEF-swift-2: a perfectly static window must stay live (ScreenCaptureKit idle confirmations), not go stale.
+  await new Promise((r) => setTimeout(r, 4000));
+  const later = await again.latest();
+  console.log("static window after 4 s:", later.status, "ageMs", later.ageMs, "seq", later.seq);
+  if (later.status !== "live") { console.log("FAIL: static window went stale"); process.exit(1); }
 }
 console.log("REAL CAPTURE PASS (ScreenCaptureKit via Swift helper, Rust host, TS client)");

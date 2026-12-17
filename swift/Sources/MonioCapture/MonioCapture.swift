@@ -1,5 +1,6 @@
 import CoreMedia
 import CoreVideo
+import AppKit
 import Foundation
 import MonioConsent
 import ScreenCaptureKit
@@ -49,14 +50,30 @@ public final class MonioWindowStream: NSObject, SCStreamOutput, SCStreamDelegate
   private let queue = DispatchQueue(label: "monio.capture.window")
   private let lock = NSLock()
   private var seq: UInt64 = 0
+  private var starting = false
+  // All mutable state below is guarded by `lock` (SCK calls back on its own queue).
   private var handler: (@Sendable (MonioFrame) -> Void)?
-  public private(set) var stopReason: String?
+  private var idleHandler: (@Sendable () -> Void)?
+  private var stopHandler: (@Sendable (String) -> Void)?
+  private var _stopReason: String?
+  public var stopReason: String? { lock.lock(); defer { lock.unlock() }; return _stopReason }
 
   public override init() { super.init() }
+  // Sync helper so async code never calls NSLock.lock() directly (unavailable from async contexts).
+  private func locked<T>(_ f: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return f() }
 
   public func start(
-    windowID: UInt32, maxFps: Int = 30, handler: @escaping @Sendable (MonioFrame) -> Void
+    windowID: UInt32, maxFps: Int = 30,
+    onIdle: (@Sendable () -> Void)? = nil, onStop: (@Sendable (String) -> Void)? = nil,
+    handler: @escaping @Sendable (MonioFrame) -> Void
   ) async throws {
+    let busy = locked { () -> Bool in
+      let b = stream != nil || starting
+      if !b { starting = true }
+      return b
+    }
+    guard !busy else { throw MonioCaptureError.startFailed("stream already started") }
+    defer { locked { starting = false } }
     guard MonioConsent.check("screen.read").state == .granted else {
       throw MonioCaptureError.consentNeeded
     }
@@ -66,13 +83,17 @@ public final class MonioWindowStream: NSObject, SCStreamOutput, SCStreamDelegate
     }
     let filter = SCContentFilter(desktopIndependentWindow: window)
     let cfg = SCStreamConfiguration()
-    cfg.width = Int(window.frame.width)
-    cfg.height = Int(window.frame.height)
+    // Pixels, not points: Retina windows are scale x larger (pointPixelScale, macOS 14+).
+    var scale: CGFloat = 1
+    if #available(macOS 14.0, *) { scale = max(1.0, CGFloat(filter.pointPixelScale)) }
+    else { scale = NSScreen.main?.backingScaleFactor ?? 2 }
+    cfg.width = Int((window.frame.width * scale).rounded())
+    cfg.height = Int((window.frame.height * scale).rounded())
     cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, maxFps)))
     cfg.queueDepth = 3
     cfg.showsCursor = false
     cfg.pixelFormat = kCVPixelFormatType_32BGRA  // callers read BGRA; do not rely on the default
-    self.handler = handler
+    locked { self.handler = handler; self.idleHandler = onIdle; self.stopHandler = onStop }
     let s = SCStream(filter: filter, configuration: cfg, delegate: self)
     do {
       try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -80,33 +101,46 @@ public final class MonioWindowStream: NSObject, SCStreamOutput, SCStreamDelegate
     } catch {
       throw MonioCaptureError.startFailed("\(error)")
     }
-    stream = s
+    locked { stream = s }
   }
 
   public func stop() async {
-    handler = nil
-    try? await stream?.stopCapture()
-    stream = nil
+    let s = locked { () -> SCStream? in
+      handler = nil; idleHandler = nil; stopHandler = nil
+      let s = stream
+      stream = nil
+      return s
+    }
+    try? await s?.stopCapture()
   }
 
   public func stream(_ s: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
-    guard type == .screen, sb.isValid, let buf = CMSampleBufferGetImageBuffer(sb) else { return }
-    // Only complete frames: idle/blank/suspended are not new pictures.
+    guard type == .screen, sb.isValid else { return }
     guard
       let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-      let raw = arr.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete
+      let raw = arr.first?[.status] as? Int, let status = SCFrameStatus(rawValue: raw)
     else { return }
+    if status == .idle {
+      // Nothing changed since the last picture: a static window is still current, not stale.
+      lock.lock(); let h = idleHandler; lock.unlock()
+      h?()
+      return
+    }
+    // Only complete frames are new pictures (blank/suspended/started are not).
+    guard status == .complete, let buf = CMSampleBufferGetImageBuffer(sb) else { return }
     lock.lock()
     seq += 1
     let n = seq
+    let h = handler
     lock.unlock()
-    handler?(
+    h?(
       MonioFrame(
         seq: n, receivedMonotonicNs: DispatchTime.now().uptimeNanoseconds,
         pixelSize: (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf)), buffer: buf))
   }
 
   public func stream(_ s: SCStream, didStopWithError error: Error) {
-    stopReason = "\(error)"
+    lock.lock(); _stopReason = "\(error)"; let h = stopHandler; lock.unlock()
+    h?("\(error)")
   }
 }
