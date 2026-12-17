@@ -50,3 +50,8 @@ are BLOCKED on TCC grants for one.monio.sample (user must grant); obs-websocket 
 PASS via `DEMO_ARGS="--window OBS --system-audio" node native/scripts/obs-bridge-check.mjs`: JPEG frames of the real OBS window and SCK system audio with a played system sound
 (peak ~0.36) arrive over the bridge; the same URL in the OBS Browser Source showed the captured OBS window live (infinite-mirror picture). Bandwidth for a large window is high (~44 Mbit/s JPEG);
 H.264 is the planned fix. Camera and microphone remain BLOCKED on TCC for the Sample.
+
+## obs-websocket client (A+) (2026-12-17)
+`MonioOBSControl`: v5 auth, loopback only, allowlist (GetVersion, GetSceneList, GetInputList, CreateInput, SetInputSettings/RemoveInput only for inputs it created),
+refuses to reuse an existing input name, no Start/Stop Record/Stream or scene switching. Unit tests PASS (auth vector from the protocol doc, non-loopback and allowlist refusals).
+`monio-obs-demo --obs-add <scene>` uses it (password via env). NOT verified against a live OBS: BLOCKED until the user enables Tools > WebSocket Server Settings and provides the password.

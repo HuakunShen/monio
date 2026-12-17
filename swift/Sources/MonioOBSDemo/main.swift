@@ -1,10 +1,12 @@
 // monio-obs-demo: publish tracks to a loopback URL for an OBS Browser Source.
-//   monio-obs-demo [--seconds N] [--window <app-substring>] [--system-audio]
+//   monio-obs-demo [--seconds N] [--window <app-substring>] [--system-audio] [--obs-add <scene>]
+// --obs-add creates a Browser Source "Monio" in that scene via obs-websocket (user enables the server; password in env MONIO_OBS_PASSWORD, port MONIO_OBS_PORT).
 // Default is the synthetic pattern + tone (SIMULATED). --window / --system-audio use real capture (need Screen Recording).
 import Foundation
 import MonioCapture
 import MonioMediaCore
 import MonioOBSBridge
+import MonioOBSControl
 import MonioScreenTrack
 import MonioSystemAudio
 
@@ -30,6 +32,16 @@ Task {
   do { try server.start() } catch { log("server: \(error)"); exit(1) }
   let pub = server.publish(PublicationSpec(video: vid, audio: aud))
   print(pub.url); fflush(stdout)
+  if let i = args.firstIndex(of: "--obs-add"), i + 1 < args.count {
+    let env = ProcessInfo.processInfo.environment
+    do {
+      let c = try OBSClient(port: Int(env["MONIO_OBS_PORT"] ?? "4455") ?? 4455, password: env["MONIO_OBS_PASSWORD"] ?? "")
+      try await c.connect()
+      log("OBS \(try await c.version())")
+      let id = try await c.addBrowserSource(scene: args[i + 1], name: "Monio", url: pub.url)
+      log("added Browser Source Monio (\(id)); start/stop recording stays with you")
+    } catch { log("obs-add failed: \(error)") }
+  }
   if let i = args.firstIndex(of: "--seconds"), i + 1 < args.count, let s = Double(args[i + 1]) {
     DispatchQueue.main.asyncAfter(deadline: .now() + s) { server.unpublish(pub); server.stop(); exit(0) }
   }
