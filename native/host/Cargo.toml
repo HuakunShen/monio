@@ -27,6 +27,8 @@ input-control = ["ui-tree", "monio-native-core/input-control"]
 # Group `record` (R2: host wiring with the SIMULATED provider; not default). Group `trajectory` (R7: pure-Rust
 # agent audit folder, off by default, started only by the `trajectory.start` RPC). Neither may enlarge the default build.
 record = ["monio-native-core/record"]
+# Group `display` (G7): screenshot of a display or region; REAL provider swift `monio-display-helper`; off by default.
+display = ["monio-native-core/display"]
 trajectory = ["monio-native-core/trajectory"]
 
 [dependencies]

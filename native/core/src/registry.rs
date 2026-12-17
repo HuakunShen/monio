@@ -91,6 +91,11 @@ pub const GROUPS: &[Group] = &[
             "monio_record_stop",
             "monio_record_state",
         ]),
+    // display (G7): screenshot of a whole display or a region. Distinct from `screen.read` (frames of an approved
+    // window). Risk `read`; the host additionally requires a per-session display approval (`display.pick`).
+    g("display", &["screen.display.read"], Some("display"), "read")
+        .methods(&["display.list", "display.pick", "display.capture"])
+        .tools(&["monio_list_displays", "monio_screenshot_display"]),
     g("obs", &[], None, "export"),
     g("cursor", &[], None, "none"),
     g("mcp", &[], None, "none"),
@@ -251,5 +256,26 @@ mod tests {
         assert_eq!(group_of("screen.record").unwrap().id, "record");
         assert_eq!(group_of("trajectory.record").unwrap().id, "trajectory");
         assert_eq!(group_of("artifact.export").unwrap().id, "trajectory");
+    }
+
+    /// G7: `screen.display.read` is its own capability in its own group (never implied by `screen.read`), with the
+    /// cargo feature `display` and the three RPCs and two MCP tools named in the registry.
+    #[test]
+    fn display_group_is_registered_and_distinct_from_screen() {
+        let d = GROUPS.iter().find(|g| g.id == "display").unwrap();
+        assert_eq!(d.capabilities.to_vec(), vec!["screen.display.read"]);
+        assert_eq!(d.cargo_feature, Some("display"));
+        assert_eq!(d.risk, "read");
+        assert_eq!(
+            d.rpc_methods.to_vec(),
+            vec!["display.list", "display.pick", "display.capture"]
+        );
+        assert_eq!(
+            d.mcp_tools.to_vec(),
+            vec!["monio_list_displays", "monio_screenshot_display"]
+        );
+        assert_eq!(group_of("screen.display.read").unwrap().id, "display");
+        assert_eq!(group_of("screen.read").unwrap().id, "screen");
+        assert_eq!(group_of_method("display.capture").unwrap().id, "display");
     }
 }

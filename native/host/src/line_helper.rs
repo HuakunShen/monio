@@ -134,8 +134,14 @@ impl LineHelper {
                 .collect();
             return Err(match e {
                 "consentNeeded" => RpcError::new(ErrorCode::ConsentNeeded, self.stage, msg)
-                    .reason("accessibilityNotGranted")
+                    // A helper may name the missing permission (`screenRecordingNotGranted`); default: Accessibility.
+                    .reason(match v.get("reason").and_then(Value::as_str) {
+                        Some("screenRecordingNotGranted") => "screenRecordingNotGranted",
+                        _ => "accessibilityNotGranted",
+                    })
                     .next("openSettings"),
+                "resourceLimit" => RpcError::new(ErrorCode::ResourceLimit, self.stage, msg)
+                    .reason("maxBytesExceeded"),
                 "notFound" => {
                     RpcError::new(ErrorCode::StaleTarget, self.stage, msg).next("targets.list")
                 }
@@ -342,6 +348,97 @@ mod input {
             Ok(Delivery {
                 mode: s("mode", "pid-event"),
                 effect: s("effect", "unverifiable"),
+            })
+        }
+    }
+}
+
+#[cfg(feature = "display")]
+pub use display::HelperDisplay;
+
+#[cfg(feature = "display")]
+mod display {
+    use super::LineHelper;
+    use monio_native_core::display::{DisplayInfo, DisplayProvider, Format, Region, Shot};
+    use monio_native_core::error::{ErrorCode, RpcError};
+    use serde_json::{Value, json};
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// REAL macOS display screenshots through `monio-display-helper` (ScreenCaptureKit one-shot). The helper reads
+    /// `CGPreflightScreenCaptureAccess()` only and answers `consentNeeded` without the grant: it never prompts.
+    pub struct HelperDisplay(LineHelper);
+    impl HelperDisplay {
+        pub fn spawn(path: &Path) -> std::io::Result<Self> {
+            LineHelper::spawn(path, "display.capture").map(Self)
+        }
+    }
+    impl DisplayProvider for HelperDisplay {
+        fn name(&self) -> &'static str {
+            "screencapturekit"
+        }
+        fn is_simulated(&self) -> bool {
+            false
+        }
+        fn screen_recording(&self) -> Option<bool> {
+            self.0
+                .call("trusted", json!({}), Duration::from_secs(3))
+                .ok()
+                .and_then(|v| v["screenRecording"].as_bool())
+        }
+        fn displays(&self) -> Result<Vec<DisplayInfo>, RpcError> {
+            let v = self.0.call("displays", json!({}), Duration::from_secs(3))?;
+            let f = |d: &Value, k: &str| d["frame"][k].as_f64().unwrap_or(0.0);
+            Ok(v["displays"]
+                .as_array()
+                .map(|a| a.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .take(32)
+                .filter_map(|d| {
+                    Some(DisplayInfo {
+                        id: d["id"].as_str()?.chars().take(32).collect(),
+                        frame: [f(d, "x"), f(d, "y"), f(d, "w"), f(d, "h")],
+                        pixel_size: [
+                            d["pixelWidth"].as_u64()?.min(u32::MAX as u64) as u32,
+                            d["pixelHeight"].as_u64()?.min(u32::MAX as u64) as u32,
+                        ],
+                        scale: d["scale"].as_f64().unwrap_or(1.0),
+                        primary: d["primary"].as_bool().unwrap_or(false),
+                    })
+                })
+                .collect())
+        }
+        fn capture(
+            &self,
+            d: &DisplayInfo,
+            r: Region,
+            format: Format,
+            max_bytes: u64,
+        ) -> Result<Shot, RpcError> {
+            let v = self.0.call(
+                "capture",
+                json!({"displayId": d.id, "region": {"x": r.x, "y": r.y, "w": r.w, "h": r.h},
+                    "format": format.name(), "maxBytes": max_bytes}),
+                Duration::from_secs(10),
+            )?;
+            let bad = || {
+                RpcError::new(
+                    ErrorCode::Internal,
+                    "display.capture",
+                    "helper returned a bad image",
+                )
+                .reason("backendUnavailable")
+            };
+            let bytes = v["dataB64"]
+                .as_str()
+                .and_then(monio_native_core::protocol::unb64)
+                .ok_or_else(bad)?;
+            Ok(Shot {
+                bytes,
+                width: v["width"].as_u64().ok_or_else(bad)? as u32,
+                height: v["height"].as_u64().ok_or_else(bad)? as u32,
+                format,
             })
         }
     }

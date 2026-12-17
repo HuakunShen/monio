@@ -196,6 +196,30 @@ NOT done: Swift and TS bindings, the `--token-fd` path (the handle starts the ho
 - ui-tree change: elements now carry `secure`; a secure field's value is never returned (host strips it, helper never reads it).
 - Decisions (no owner question needed): (1) design 19 §5.2 listed no MCP tools for input; the slice brief asked for them, so they exist but are off unless named (default MCP stays read-only); (2) `input.control.foreground` is a separate capability in the same group, never implied by `input.control`; (3) cargo feature `input-control` requires `ui-tree` (tokens), and is in the host's and client's default features for development, while the capability is granted only by `--grant`; (4) the walk is shared code so a token index means the same element in both helpers; (5) an AX press reports `unverifiable` because nothing re-reads its effect.
 - Owner step for the REAL path on another Mac or a signed embedder: grant Accessibility to the app that launches `monio-input-helper` (it covers PostEvent on current macOS). Monio never prompts.
+### Group `display` (cargo feature `display`, default OFF) — G7, 2026-12-18
+
+One-shot screenshot of a whole display or a region (`capture.display`), capability `screen.display.read` (distinct from
+`screen.read`, which is frames of an approved window). Build: `cargo build -p monio-native-host --features display --bins` and
+`cargo build -p monio-native-client --features display --bin monio`. A host without the feature answers `notCompiledIn` even with a forged `--grant`.
+
+- RPCs: `display.list` (ids, `frame` in global points, `pixelSize`, `scale`, `primary`, `approved`; no names), `display.pick`
+  (`{displayId}`: the per-session approval; only `--approve all` approves a display, an app-name policy never does, because a
+  display shows everything on it), `display.capture` (`{displayId, region?, format?: png|jpeg, maxBytes?}`).
+- **Region convention:** `{x, y, w, h}` in whole PIXELS of that display's bitmap, local to the display, origin top-left, y down. Not points
+  (a 1440x900-point 2x display has 2880x1800 pixels), and independent of the display's global position (a display left of the primary has a negative global x
+  but its region still starts at 0,0). A region not fully inside the display is `badRequest`/`regionOutsideDisplay`, never clamped. Other typed
+  refusals: `emptyRegion`, `badRegion`, `regionTooLarge` (resourceLimit), `unknownDisplay` (notFound), `displayNotApproved` (notAuthorized, next `display.pick`),
+  `maxBytesExceeded` (resourceLimit; no image bytes in the refusal), `badFormat`, `formatUnsupported`, and `consentNeeded`/`screenRecordingNotGranted`.
+- Result: `{displayId, region, pixelSize, format, mime, bytes, maxBytes, dataB64, provider, simulated}`. The image travels inline in the 256 KiB control frame, so
+  `maxBytes` is clamped to 180000; ask for a region or `jpeg`. The data channel is not used (follow-up). The host never writes the image anywhere (tested: no file
+  appears, and none after a `kill -9`).
+- `--synthetic` serves SIMULATED displays 1 (2880x1800 px at scale 2), 2 (1920x1080, global x -1920) and 3 (160x100) as generated PNGs whose pixel (x, y) is
+  `(x mod 256, y mod 256, tag)`; no JPEG. REAL provider: `--display-helper PATH` = swift `monio-display-helper` (ScreenCaptureKit one-shot, preflight only; never
+  requests or prompts; without Screen Recording it answers `consentNeeded`). REAL path NOT RUN by the agent.
+- MCP: `monio_list_displays`, `monio_screenshot_display` (off unless named in `--tools`; picks the display, then captures; returns an image block).
+- Example: `cargo run -p monio-native-client --example display_shot -- RUNTIME_DIR --display 3 --region 0,0,64,64 --out /Volumes/Portable2TB/tmp/shot.png`.
+- Tests: `host/tests/display_{capture,refusals,process,helper,mcp,not_compiled}.rs`, `core/src/display.rs`, swift `MonioDisplayHelperTests`; markers in `scripts/group-markers-check.sh`.
+
 ## Embedder lifetime and explicit token (Studio S03b, 2026-12-18)
 
 - Parent-death exit (unix): a `monio-host` started with `--token-fd N` polls its parent every 500 ms (`getppid()` against the parent recorded at startup). When the embedder is gone (SIGKILL included) the host runs the same shutdown as a normal stop (removes `host.sock` and `host.lock`, removes the runtime dir only if empty) and exits 0. A host started by launchd or by hand (no `--token-fd`) is unchanged. `--no-parent-watch` disables the watch for debugging.

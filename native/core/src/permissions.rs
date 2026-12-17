@@ -20,6 +20,7 @@ pub const CAPABILITIES: &[&str] = &[
     "window.manage",
     "trajectory.record",
     "artifact.export",
+    "screen.display.read",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

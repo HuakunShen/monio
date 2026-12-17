@@ -48,6 +48,8 @@ let package = Package(
     .executable(name: "monio-ui-tree-helper", targets: ["MonioUITree"]),
     // Group `input-control`: background click/type/key/scroll/drag/set value (AX actions, CGEventPostToPid).
     .executable(name: "monio-input-helper", targets: ["MonioInputHelper"]),
+    // Group `display` (G7): one-shot display and region screenshot (ScreenCaptureKit, preflight only, never prompts).
+    .executable(name: "monio-display-helper", targets: ["MonioDisplayHelper"]),
     // Permission guide (open the Privacy pane, drag this app into the list) and a demo app using it.
     .library(name: "MonioPermissionGuide", targets: ["MonioPermissionGuide"]),
     .executable(name: "monio-demo-app", targets: ["MonioDemoApp"]),
@@ -106,6 +108,8 @@ let package = Package(
     .target(name: "MonioAXRead"),
     .executableTarget(name: "MonioUITree", dependencies: ["MonioAXRead"]),
     .executableTarget(name: "MonioInputHelper", dependencies: ["MonioAXRead"]),
+    .executableTarget(name: "MonioDisplayHelper", exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(name: "MonioDisplayHelperTests", dependencies: ["MonioDisplayHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioInputTests", dependencies: ["MonioInput"]),
     .testTarget(name: "MonioHostClientTests", dependencies: ["MonioHostClient", "MonioHostSource", "MonioMediaCore"]),
     .testTarget(name: "MonioHostHandleTests", dependencies: ["MonioHostHandle", "MonioHostClient"]),
