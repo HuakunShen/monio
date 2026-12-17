@@ -87,7 +87,7 @@ impl RunningHost {
     }
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        transport::wake_listener(&self.socket); // unblock accept
+        transport::wake_listener(&self._lock, &self.socket); // unblock accept
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -147,7 +147,7 @@ struct Shared {
 }
 
 pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<RunningHost> {
-    let (socket, lock) = transport::prepare_endpoint(&cfg.runtime_dir)?;
+    let (socket, mut lock) = transport::prepare_endpoint(&cfg.runtime_dir)?;
     if cfg.token.as_ref().is_some_and(|t| t.len() < 32) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -157,7 +157,7 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
     let token = cfg.token.clone().unwrap_or_else(|| random_hex(32));
     let write_token_file = cfg.token.is_none();
     let token_path = cfg.runtime_dir.join("host.token");
-    let listener: Listener = transport::bind_listener(&socket)?;
+    let listener: Listener = transport::bind_listener(&mut lock, &socket)?;
     if write_token_file {
         // Publish the token only after a successful bind, atomically.
         transport::write_token_file(&cfg.runtime_dir, &token_path, &token)?;
@@ -312,7 +312,9 @@ struct Req {
 }
 
 fn handle(sh: &Arc<Shared>, mut c: Stream) {
-    if !transport::admit(&mut c) {
+    // One absolute deadline covers admission and hello.
+    let due = std::time::Instant::now() + sh.preauth;
+    if !transport::admit(&mut c, due) {
         return;
     }
     if !crate::peer::peer_allowed(&c, sh.peer_requirement.as_deref()) {
@@ -325,11 +327,10 @@ fn handle(sh: &Arc<Shared>, mut c: Stream) {
     if let Ok(c2) = c.try_clone() {
         // Total (not per-read) deadline for hello, so a byte-per-9s client cannot hold a slot.
         // One watcher thread serves every connection (no thread per connection).
-        sh.deadlines.lock().unwrap().push((
-            std::time::Instant::now() + sh.preauth,
-            c2,
-            authed_flag.clone(),
-        ));
+        sh.deadlines
+            .lock()
+            .unwrap()
+            .push((due, c2, authed_flag.clone()));
     }
     // Reader thread: parses requests and handles session.stop OUT OF BAND, so a stop
     // is never queued behind a blocked read on this connection.

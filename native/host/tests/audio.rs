@@ -3,9 +3,9 @@ use monio_native_client::{Client, ClientError};
 use monio_native_core::capture::SyntheticProvider;
 use monio_native_core::error::ErrorCode;
 use monio_native_core::wire::{read_frame, write_frame};
+use monio_native_host::transport::{Stream, connect_raw};
 use monio_native_host::{Approve, HostConfig, RunningHost, start};
 use serde_json::{Value, json};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -46,9 +46,9 @@ fn open_audio(d: &Path, name: &str) -> (Client, String) {
     let sub = sub["subscription"].as_str().unwrap().to_string();
     (c, sub)
 }
-fn attach(c: &mut Client, d: &Path, method: &str, sub: &str) -> UnixStream {
+fn attach(c: &mut Client, d: &Path, method: &str, sub: &str) -> Stream {
     let t = c.call(method, json!({"subscription": sub})).unwrap();
-    let mut raw = UnixStream::connect(d.join("host.sock")).unwrap();
+    let mut raw = connect_raw(d).unwrap();
     raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     write_frame(
         &mut raw,
@@ -62,7 +62,7 @@ fn attach(c: &mut Client, d: &Path, method: &str, sub: &str) -> UnixStream {
     raw
 }
 /// One data.readAudio: Ok((meta, payload)) or Err(error data).
-fn read_audio(raw: &mut UnixStream, n: u32, timeout_ms: u64) -> Result<(Value, Vec<u8>), Value> {
+fn read_audio(raw: &mut Stream, n: u32, timeout_ms: u64) -> Result<(Value, Vec<u8>), Value> {
     write_frame(
         raw,
         json!({"jsonrpc":"2.0","id":format!("r{n}"),"method":"data.readAudio","params":{"timeoutMs":timeout_ms}})

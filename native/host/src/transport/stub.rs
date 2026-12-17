@@ -17,6 +17,10 @@ pub enum Stream {
     },
 }
 
+impl Drop for Stream {
+    fn drop(&mut self) {}
+}
+
 impl Stream {
     pub fn try_clone(&self) -> std::io::Result<Self> {
         match self {
@@ -102,7 +106,7 @@ pub fn prepare_endpoint(_runtime_dir: &Path) -> std::io::Result<(PathBuf, Lock)>
     Err(unsupported())
 }
 
-pub fn bind_listener(_socket: &Path) -> std::io::Result<Listener> {
+pub fn bind_listener(_lock: &mut Lock, _socket: &Path) -> std::io::Result<Listener> {
     Err(unsupported())
 }
 
@@ -114,9 +118,9 @@ pub fn write_token_file(
     Err(unsupported())
 }
 
-pub fn wake_listener(_socket: &Path) {}
+pub fn wake_listener(_lock: &Lock, _socket: &Path) {}
 
-pub fn admit(_s: &mut Stream) -> bool {
+pub fn admit(_s: &mut Stream, _due: std::time::Instant) -> bool {
     false
 }
 
@@ -148,7 +152,7 @@ mod tests {
     #[test]
     fn windows_stub_admit_and_endpoints_fail_closed() {
         let mut s = Stream::Stub;
-        assert!(!admit(&mut s));
+        assert!(!admit(&mut s, std::time::Instant::now()));
         assert_eq!(
             s.read(&mut [0u8; 4]).unwrap_err().kind(),
             ErrorKind::Unsupported
@@ -171,7 +175,10 @@ mod tests {
             ErrorKind::Unsupported
         );
         assert_eq!(
-            bind_listener(Path::new("unused")).err().unwrap().kind(),
+            bind_listener(&mut Lock, Path::new("unused"))
+                .err()
+                .unwrap()
+                .kind(),
             ErrorKind::Unsupported
         );
         assert_eq!(
@@ -184,7 +191,7 @@ mod tests {
             connect_raw(Path::new("unused")).err().unwrap().kind(),
             ErrorKind::Unsupported
         );
-        wake_listener(Path::new("unused"));
+        wake_listener(&Lock, Path::new("unused"));
         assert!(Listener.incoming().next().is_none());
     }
 }

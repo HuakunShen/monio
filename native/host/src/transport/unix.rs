@@ -63,7 +63,7 @@ pub fn prepare_endpoint(runtime_dir: &Path) -> std::io::Result<(PathBuf, Lock)> 
     Ok((socket, lock))
 }
 
-pub fn bind_listener(socket: &Path) -> std::io::Result<Listener> {
+pub fn bind_listener(_lock: &mut Lock, socket: &Path) -> std::io::Result<Listener> {
     let listener = UnixListener::bind(socket)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
@@ -82,7 +82,7 @@ pub fn write_token_file(runtime_dir: &Path, token_path: &Path, token: &str) -> s
     std::fs::rename(&tmp, token_path)
 }
 
-pub fn wake_listener(socket: &Path) {
+pub fn wake_listener(_lock: &Lock, socket: &Path) {
     let _ = UnixStream::connect(socket); // unblock accept
 }
 
@@ -113,7 +113,8 @@ fn peer_uid(s: &UnixStream) -> Option<u32> {
     }
 }
 
-pub fn admit(s: &mut Stream) -> bool {
+/// `due` is the connection's one pre-auth deadline. Unix never waits here: the kernel already knows the peer.
+pub fn admit(s: &mut Stream, _due: std::time::Instant) -> bool {
     peer_uid(s) == Some(unsafe { libc::geteuid() })
 }
 

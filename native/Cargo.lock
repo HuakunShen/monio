@@ -102,6 +102,7 @@ version = "0.0.1"
 dependencies = [
  "libc",
  "monio-native-core",
+ "monio-native-host",
  "serde",
  "serde_json",
  "thiserror",
