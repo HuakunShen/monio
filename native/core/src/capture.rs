@@ -43,11 +43,13 @@ pub trait Provider: Send + Sync {
         None
     }
     /// Whether `start_audio` can work (advertised as the `audio.system` feature).
+    #[cfg(feature = "audio")]
     fn supports_audio(&self) -> bool {
         false
     }
     /// Start the ONE shared system-audio capture; dropping the guard stops it. Must refuse (never
     /// prompt) when the OS permission is missing.
+    #[cfg(feature = "audio")]
     fn start_audio(&self, _sink: crate::audio::AudioSink) -> Result<Box<dyn Any + Send>, RpcError> {
         Err(RpcError::new(
             ErrorCode::Unsupported,
@@ -104,6 +106,7 @@ pub struct Hub {
     next_entry: AtomicU64,
     pub physical_captures_started: AtomicU64,
     /// System audio: one shared capture, a bounded FIFO per subscriber.
+    #[cfg(feature = "audio")]
     pub audio: crate::audio::AudioHub,
 }
 
@@ -146,15 +149,18 @@ impl Hub {
             start_cv: std::sync::Condvar::new(),
             next_entry: AtomicU64::new(1),
             physical_captures_started: AtomicU64::new(0),
+            #[cfg(feature = "audio")]
             audio: Default::default(),
         })
     }
     pub fn provider_permission(&self, capability: &str) -> Option<crate::permissions::Status> {
         self.provider.check_permission(capability)
     }
+    #[cfg(feature = "audio")]
     pub fn provider_supports_audio(&self) -> bool {
         self.provider.supports_audio()
     }
+    #[cfg(feature = "audio")]
     pub fn audio_subscribe(
         &self,
         session: &str,
@@ -433,7 +439,10 @@ impl Hub {
         for i in &ids {
             self.unsubscribe(i);
         }
+        #[cfg(feature = "audio")]
         let n_audio = self.audio.release_session(session);
+        #[cfg(not(feature = "audio"))]
+        let n_audio = 0;
         let mut st = self.st.lock().unwrap();
         st.refs.retain(|_, i| i.session != session);
         st.ref_index.retain(|(s, _, _), _| s != session);
@@ -564,9 +573,11 @@ impl Provider for SyntheticProvider {
     fn is_simulated(&self) -> bool {
         true
     }
+    #[cfg(feature = "audio")]
     fn supports_audio(&self) -> bool {
         true
     }
+    #[cfg(feature = "audio")]
     fn start_audio(&self, sink: crate::audio::AudioSink) -> Result<Box<dyn Any + Send>, RpcError> {
         Ok(crate::audio::synthetic_tone(sink))
     }

@@ -124,3 +124,7 @@ Rebuilding did not drop the grants this time (they were re-granted by the owner 
 ## CUA-only cut, full-product view (2026-12-17)
 Swift: `slim-check.sh` builds the three CUA products (capture helper, demo app, approver) and scans nm+strings: 0 markers of MonioMediaCore/Mic/Camera/SystemAudio/OBSBridge/ScreenTrack, AVCaptureDevice*, AVAudioEngine, NWListener, camera/mic usage strings; the Sample is the positive control (2834 markers). Re-run: PASS x3.
 Rust: `monio-native-core::audio` (hub, FIFO, tickets) and the `audio.*` RPC methods are always compiled into `monio-host`, but contain no OS code and no capture: `audio.system` is only advertised when the helper reports it, and the only audio capture code lives in the Swift helper (`AudioCapture.swift`), a separate product. A Cargo feature to drop the ~protocol-only audio module is possible but not done; no camera, microphone, recorder or OBS code exists on the Rust side at all.
+
+## Rust `audio` Cargo feature (2026-12-17)
+`monio-native-core` and `monio-native-host` get a default-on `audio` feature. `cargo build -p monio-native-host --no-default-features` has 0 audio symbols (nm); only the protocol capability-name list in `permissions.rs` still mentions "audio.*" strings. Default tests: 63 pass; no-default tests: 59 pass; clippy clean for both.
+Caveat: `monio-native-client` depends on core with default features, so a consumer using that crate must set `default-features = false` on core itself.

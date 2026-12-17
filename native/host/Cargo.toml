@@ -13,8 +13,12 @@ name = "monio_native_host"
 name = "monio-host"
 path = "src/main.rs"
 
+[features]
+default = ["audio"]
+audio = ["monio-native-core/audio"]
+
 [dependencies]
-monio-native-core.workspace = true
+monio-native-core = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
