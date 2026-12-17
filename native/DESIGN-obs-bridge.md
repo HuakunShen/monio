@@ -134,3 +134,9 @@ Enabled Tools -> WebSocket Server Settings in OBS with its own generated passwor
 `monio-obs-demo --obs-add "Monio Test"` (same OBSClient the Sample uses): connected (obs-websocket auth OK, "OBS 33.0.3"), created Browser Source "Monio" in scene "Monio Test"; OBS showed the live source (screenshot), nothing recorded or streamed by us. PASS.
 The Sample's own "Add to OBS" button returned `authFailed` when the password was injected with cua-driver (AX set_value / synthetic keystrokes into the SwiftUI SecureField): unresolved, likely the automation not updating the field's binding; the client path itself is proven by the CLI. A human typing into the field is the remaining check.
 Afterwards OBS's WebSocket server was switched OFF again. The "Monio" source remains in scene "Monio Test" (created by us).
+
+## Sample "Add to OBS" button, end to end (2026-12-17) PASS
+The earlier `authFailed` came from the automation not reaching the SwiftUI SecureField. The Sample now also pre-fills the password field from `MONIO_OBS_PASSWORD` (for headless runs; never stored).
+Run: OBS WebSocket enabled via GUI -> Sample launched with the env -> Test pattern -> Publish -> Add to OBS: first press returned `refused("an input named Monio already exists")` (designed refusal of an existing name, proves auth); after deleting the old source in OBS, second press: "Added Browser Source “Monio” to Scene", Sample showed `viewers: 1` (OBS's browser source connected to the bridge).
+OBS WebSocket server switched OFF again afterwards (4455 no listener); the Sample was closed.
+Also: workspace dep `monio-native-core` is now `default-features = false`, so `monio-native-client` no longer re-enables core audio; `audio` comes only through the host feature.
