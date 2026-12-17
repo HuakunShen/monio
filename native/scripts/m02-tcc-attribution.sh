@@ -4,9 +4,12 @@
 # each process's own view. Does not touch TCC state. Signing here is ad-hoc (no team identity).
 #   A  bare binary started from this shell (inherits the responsible process)
 #   C  the same binary inside a minimal ad-hoc signed .app, launched through LaunchServices
+#   D  (opt-in, M02_SIGN_ID="<identity>") same .app signed with a real identity
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-OUT="${M02_OUT:-/Volumes/Portable2TB/build/m02}"; rm -rf "$OUT"; mkdir -p "$OUT"
+OUT="${M02_OUT:-/Volumes/Portable2TB/build/m02}"
+case "$OUT" in */m02|*/m02/*) ;; *) echo "refusing to rm -rf $OUT (path must end in m02)"; exit 2;; esac
+rm -rf "$OUT"; mkdir -p "$OUT"
 # `open --stdout` fails (-10810) for paths on the external volume; use a small file on the data volume.
 RES="${M02_RES:-${TMPDIR:-/tmp}/m02-result}"; mkdir -p "$RES"
 (cd "$ROOT/swift" && swift build --scratch-path /Volumes/Portable2TB/build/monio-swift 2>&1 | tail -1)
@@ -36,5 +39,5 @@ run_app() { # $1 label, $2 signing identity ("-" = ad-hoc)
   grep -E '"(capability|state|owner)"|pid=|bundle=' "$RES/c.out" | paste -sd' ' - | sed 's/  */ /g'
 }
 run_app "C: ad-hoc signed .app via LaunchServices (one.monio.m02probe)" -
-ID="${M02_SIGN_ID:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development[^"]*\)".*/\1/p' | head -1)}"
-[ -n "$ID" ] && run_app "D: same .app signed with local '$ID'" "$ID"
+# Mode D is opt-in: signing with a keychain identity can raise a keychain prompt.
+if [ -n "${M02_SIGN_ID:-}" ]; then run_app "D: same .app signed with '$M02_SIGN_ID'" "$M02_SIGN_ID"; fi

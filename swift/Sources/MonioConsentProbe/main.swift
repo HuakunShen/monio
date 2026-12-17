@@ -45,12 +45,19 @@ do {
       print("frames:", got.items.count, got.items.prefix(3))
       if got.items.isEmpty {
         print("RESULT FAIL (no frames)")
-      } else if let e = expect, let last = got.items.last,
-        let rgb = last.split(separator: " ").last?.split(separator: ",").compactMap({ Int($0) }), rgb.count == 3,
-        // Display colour spaces (P3 vs sRGB) shift exact values; identity is the dominant colour.
-        zip(rgb, [e.0, e.1, e.2]).contains(where: { abs($0 - $1) > 60 })
-      {
-        print("RESULT FAIL (center pixel \(last) too far from expected \(e))")
+      } else if let e = expect {
+        // Fail closed: every frame must parse and be near the expected colour (display colour
+        // spaces shift exact values, so the tolerance is per channel).
+        let bad = got.items.filter { item in
+          guard let rgb = item.split(separator: " ").last?.split(separator: ",").compactMap({ Int($0) }), rgb.count == 3
+          else { return true }
+          return zip(rgb, [e.0, e.1, e.2]).contains(where: { abs($0 - $1) > 60 })
+        }
+        if let first = bad.first {
+          print("RESULT FAIL (\(bad.count) of \(got.items.count) frames off expected \(e), e.g. \(first))")
+        } else {
+          print("RESULT PASS")
+        }
       } else {
         print("RESULT PASS")
       }
