@@ -21,6 +21,12 @@ mod mac {
         static kCFTypeDictionaryKeyCallBacks: c_void;
         static kCFTypeDictionaryValueCallBacks: c_void;
         fn CFRelease(cf: CFTypeRef);
+        fn CFURLGetFileSystemRepresentation(
+            url: CFTypeRef,
+            resolve: u8,
+            buf: *mut u8,
+            max: isize,
+        ) -> u8;
         fn CFDataCreate(alloc: CFTypeRef, bytes: *const u8, len: isize) -> CFTypeRef;
         fn CFStringCreateWithCString(
             alloc: CFTypeRef,
@@ -51,6 +57,7 @@ mod mac {
             req: *mut CFTypeRef,
         ) -> OSStatus;
         fn SecCodeCheckValidity(code: CFTypeRef, flags: u32, req: CFTypeRef) -> OSStatus;
+        fn SecCodeCopyPath(code: CFTypeRef, flags: u32, path: *mut CFTypeRef) -> OSStatus;
     }
 
     /// Releases a CF object on drop.
@@ -63,23 +70,81 @@ mod mac {
         }
     }
 
-    /// True only if the peer's code satisfies `requirement`. Any failure (no token, bad requirement
-    /// text, unsigned peer, invalid signature) is a denial.
-    pub fn peer_satisfies(s: &UnixStream, requirement: &str) -> bool {
-        unsafe {
-            let mut tok = [0u8; 32]; // audit_token_t: 8 x u32
-            let mut len = tok.len() as libc::socklen_t;
-            if libc::getsockopt(
+    /// The peer's code object from its audit token (bound to pid AND pid version, so it fails after an exec).
+    unsafe fn guest_of(s: &UnixStream) -> Option<(Cf, [u32; 8])> {
+        let mut tok = [0u8; 32]; // audit_token_t: 8 x u32
+        let mut len = tok.len() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
                 s.as_raw_fd(),
                 SOL_LOCAL,
                 LOCAL_PEERTOKEN,
                 tok.as_mut_ptr().cast(),
                 &mut len,
-            ) != 0
-                || len as usize != tok.len()
-            {
-                return false;
+            )
+        } != 0
+            || len as usize != tok.len()
+        {
+            return None;
+        }
+        let data = Cf(unsafe { CFDataCreate(std::ptr::null(), tok.as_ptr(), tok.len() as isize) });
+        if data.0.is_null() {
+            return None;
+        }
+        let (keys, vals) = ([unsafe { kSecGuestAttributeAudit }], [data.0]);
+        let attrs = Cf(unsafe {
+            CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                vals.as_ptr(),
+                1,
+                std::ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
+                std::ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
+            )
+        });
+        if attrs.0.is_null() {
+            return None;
+        }
+        let mut guest: CFTypeRef = std::ptr::null();
+        if unsafe { SecCodeCopyGuestWithAttributes(std::ptr::null(), attrs.0, 0, &mut guest) } != 0
+            || guest.is_null()
+        {
+            return None;
+        }
+        let mut words = [0u32; 8];
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = u32::from_ne_bytes(tok[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        Some((Cf(guest), words))
+    }
+
+    /// (pid, executable path) of the peer, resolved from its audit token. After an `exec` the token no
+    /// longer matches a live code object, so this returns None rather than the new program's path.
+    pub fn peer_identity(s: &UnixStream) -> Option<(i32, String)> {
+        unsafe {
+            let (guest, words) = guest_of(s)?;
+            let mut url: CFTypeRef = std::ptr::null();
+            if SecCodeCopyPath(guest.0, 0, &mut url) != 0 || url.is_null() {
+                return None;
             }
+            let url = Cf(url);
+            let mut buf = vec![0u8; 4096];
+            if CFURLGetFileSystemRepresentation(url.0, 1, buf.as_mut_ptr(), buf.len() as isize) == 0
+            {
+                return None;
+            }
+            let n = buf.iter().position(|b| *b == 0)?;
+            Some((
+                words[5] as i32,
+                String::from_utf8_lossy(&buf[..n]).into_owned(),
+            ))
+        }
+    }
+
+    /// True only if the peer's code satisfies `requirement`. Any failure (no token, bad requirement
+    /// text, unsigned peer, invalid signature) is a denial.
+    pub fn peer_satisfies(s: &UnixStream, requirement: &str) -> bool {
+        unsafe {
             let Ok(text) = CString::new(requirement) else {
                 return false;
             };
@@ -96,33 +161,9 @@ mod mac {
                 return false;
             }
             let req = Cf(req);
-            let data = Cf(CFDataCreate(
-                std::ptr::null(),
-                tok.as_ptr(),
-                tok.len() as isize,
-            ));
-            if data.0.is_null() {
+            let Some((guest, _)) = guest_of(s) else {
                 return false;
-            }
-            let (keys, vals) = ([kSecGuestAttributeAudit], [data.0]);
-            let attrs = Cf(CFDictionaryCreate(
-                std::ptr::null(),
-                keys.as_ptr(),
-                vals.as_ptr(),
-                1,
-                std::ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
-                std::ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
-            ));
-            if attrs.0.is_null() {
-                return false;
-            }
-            let mut guest: CFTypeRef = std::ptr::null();
-            if SecCodeCopyGuestWithAttributes(std::ptr::null(), attrs.0, 0, &mut guest) != 0
-                || guest.is_null()
-            {
-                return false;
-            }
-            let guest = Cf(guest);
+            };
             SecCodeCheckValidity(guest.0, 0, req.0) == 0
         }
     }
@@ -157,30 +198,13 @@ pub struct PeerInfo {
 pub fn peer_info(s: &UnixStream) -> PeerInfo {
     #[cfg(target_os = "macos")]
     {
-        use std::os::fd::AsRawFd;
-        const LOCAL_PEERPID: libc::c_int = 0x002;
-        let mut pid: libc::pid_t = 0;
-        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-        // SAFETY: valid fd, out-pointer and length of the right size.
-        let rc = unsafe {
-            libc::getsockopt(
-                s.as_raw_fd(),
-                0,
-                LOCAL_PEERPID,
-                (&mut pid as *mut libc::pid_t).cast(),
-                &mut len,
-            )
-        };
-        if rc != 0 || pid <= 0 {
-            return PeerInfo::default();
-        }
-        let mut buf = vec![0u8; 4096];
-        // SAFETY: buf is writable for its length.
-        let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-        let path = (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned());
-        PeerInfo {
-            pid: Some(pid),
-            path,
+        // Resolved from the audit token, not from a pid looked up later: an exec after connect yields None.
+        match mac::peer_identity(s) {
+            Some((pid, path)) => PeerInfo {
+                pid: Some(pid),
+                path: Some(path),
+            },
+            None => PeerInfo::default(),
         }
     }
     #[cfg(not(target_os = "macos"))]

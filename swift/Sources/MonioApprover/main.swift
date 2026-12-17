@@ -13,11 +13,18 @@ guard args.count >= 2 else {
   FileHandle.standardError.write(Data("usage: monio-approver <client label> <capability>...\n".utf8))
   exit(2)
 }
-let label = String(args[0].prefix(80))
+let label = clean(String(args[0].prefix(80)))
 let caps = Array(args.dropFirst())
 // Kernel-observed requester (set by monio-host, not by the client). Empty when the host could not tell.
-let peerPath = ProcessInfo.processInfo.environment["MONIO_PEER_PATH"] ?? ""
-let peerPid = ProcessInfo.processInfo.environment["MONIO_PEER_PID"] ?? ""
+// Shown in a dialog, so strip control and bidirectional-override characters that could forge the text.
+func clean(_ x: String) -> String {
+  String(x.unicodeScalars.filter { u in
+    !(u.properties.generalCategory == .control || u.properties.generalCategory == .format
+      || (0x2028...0x2029).contains(u.value) || (0x202A...0x202E).contains(u.value) || (0x2066...0x2069).contains(u.value))
+  }.prefix(300))
+}
+let peerPath = clean(ProcessInfo.processInfo.environment["MONIO_PEER_PATH"] ?? "")
+let peerPid = clean(ProcessInfo.processInfo.environment["MONIO_PEER_PID"] ?? "")
 
 func describe(_ c: String) -> (String, Bool) {  // (text, checked by default)
   switch c {
