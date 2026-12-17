@@ -12,18 +12,17 @@ Separate Cargo workspace; the root `monio` crate and `swift/MonioInput` are unto
 
 ## Status (honest)
 
-| Area (task) | Status |
+| Area (task) | Result |
 |---|---|
-| M07 private host, auth, session lifecycle, EOF release, stop gate | SIMULATED-capture only; protocol behaviour tested (14 integration tests) |
-| M03/M04 windows A/B/C, independent subscriptions, one physical capture per source, slow reader | SIMULATED (synthetic provider) |
-| M05 stale refs, incarnation reuse, generation/opId dedupe | SIMULATED |
-| M06 permission check | read-only probe, evidence `simulated`; no real TCC probe yet |
-| M02 TCC identity A/B/C, real ScreenCaptureKit window capture, Swift Host.app | **BLOCKED / not started**: needs signed apps and a user granting Screen Recording |
-| JS client, data channel for large frames, recording, audio, input, other OS | not started |
-
-`monio-host --synthetic` is the only provider; without it the host exits `unsupported`
-(no silent fallback to anything). Frames travel base64 on the control channel; real
-frames need the planned data channel.
+| M07 private host, auth, session lifecycle, EOF release, out-of-band stop | PASS on SIMULATED capture (`host/tests/lab.rs`, `defs.rs`) |
+| M03/M04 windows A/B/C, independent subscriptions, one physical capture per source, slow reader | PASS, SIMULATED |
+| M05 stale refs, incarnation reuse, generation/opId dedupe, session-bound refs | PASS, SIMULATED |
+| M06 permission check/explain | Rust synthetic probe: SIMULATED. Swift `MonioConsent` (read-only, never prompts): PASS (4 unit tests); real values on this Mac: all four probed capabilities `granted`, owner = the probe's own name |
+| M08 JS client (`bindings/ts`, pure TS, node and bun) | PASS, SIMULATED host (3 smoke tests) |
+| M09 clean consumer (`scripts/embed-clean.sh`) | PASS, SIMULATED: Rust and TS samples built/run from an empty dir against the packaged host. Host 0.75 MiB stripped; cold start to ready about 106 ms; numbers are from one machine, not a benchmark |
+| Real ScreenCaptureKit single-window capture (`MonioWindowStream`) | First run PASS: 24 frames, 320x268, from our own fixture window A (probe launched from this session). Colour check FAIL then (fixture drew with a layer colour; fixed to `draw`). Re-run after the fix BLOCKED: a macOS dialog was pending, nothing was clicked on the user's behalf |
+| M02 TCC identity A/B/C (in-process vs bare helper vs signed Host.app) | BLOCKED: needs a signed app and the user's grants. Data point so far: an unsigned CLI launched from this session reported `granted` for Screen Recording and Accessibility, i.e. it appears attributed to the launching app, not to itself (not yet proven) |
+| Data channel for large frames, recording, audio, input, Windows/Linux | not started |
 
 ## Run
 

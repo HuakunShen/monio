@@ -32,7 +32,7 @@ export class MonioError extends Error {
 export interface TargetInfo { target: string; kind: string; app: string; geometryRevision: number; title: string | null }
 export interface FrameMeta {
   hostEpoch: string; target: string; streamEpoch: number; seq: number; captureMonotonicNs: string;
-  droppedBefore: number; geometryRevision: number; pixelSize: [number, number]; format: string; status: string;
+  droppedBefore: number; ageMs: number; geometryRevision: number; pixelSize: [number, number]; format: string; status: string;
 }
 export interface Frame extends FrameMeta { payload: Uint8Array }
 
