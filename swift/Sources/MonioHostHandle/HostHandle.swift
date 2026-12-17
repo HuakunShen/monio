@@ -359,8 +359,29 @@ final class HostCore: @unchecked Sendable {
     lock.unlock()
   }
 
+  /// Clients connected through this handle. Weak: a client the caller drops is forgotten.
+  private var clients: [WeakClient] = []
+
+  func track(_ client: MonioHostClient) {
+    lock.lock()
+    clients.removeAll { $0.client == nil }
+    clients.append(WeakClient(client))
+    lock.unlock()
+  }
+
+  /// Invalidates every client connected before a restart. Runs BEFORE the old child is killed (fail closed), so their
+  /// next call fails `stopped` + `hostRestarted` even when it races the kill.
+  func invalidateClients() {
+    lock.lock()
+    let live = clients.compactMap { $0.client }
+    clients = []
+    lock.unlock()
+    for c in live { c.invalidateForRestart() }
+  }
+
   /// Kills the old child (not reported as a crash), launches a new one and bumps the generation.
   func relaunch() throws -> UInt64 {
+    invalidateClients()
     lock.lock()
     let old = child
     child = nil
@@ -483,6 +504,11 @@ final class WeakHandle: @unchecked Sendable {
   init(handle: HostHandle) { self.handle = handle }
 }
 
+final class WeakClient: @unchecked Sendable {
+  weak var client: MonioHostClient?
+  init(_ client: MonioHostClient) { self.client = client }
+}
+
 private func registryKey(_ dir: URL) -> String {
   dir.standardizedFileURL.resolvingSymlinksInPath().path
 }
@@ -524,10 +550,16 @@ public final class HostHandle: @unchecked Sendable {
   public var isRunning: Bool { core.isRunning }
 
   /// Connects a new authenticated client. The token is passed in memory and never written to disk.
-  public func connect(label: String) throws -> MonioHostClient {
+  /// `expectedHostId` pins the host process: a different host (restarted) is refused as `stopped` + `hostRestarted`.
+  public func connect(label: String, expectedHostId: String? = nil) throws -> MonioHostClient {
     guard let token = core.liveToken() else { throw HostError.notRunning }
     do {
-      return try MonioHostClient(runtimeDir: core.options.runtimeDir.path, label: label, token: token)
+      let client = try MonioHostClient(runtimeDir: core.options.runtimeDir.path, label: label, token: token,
+                                       expectedHostId: expectedHostId)
+      core.track(client)
+      return client
+    } catch let typed as MonioHostError {
+      throw typed
     } catch {
       throw HostError.io(String(describing: error))
     }

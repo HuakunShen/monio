@@ -7,6 +7,9 @@ import Darwin
 #endif
 
 public let monioProtocolMajor = 0
+/// Protocol 0.2: `hostId` pinning, `protocolVersion` at `session.open`, `hostRestarted`, `minClientVersion`.
+public let monioProtocolMinor = 2
+public let monioProtocolVersion = "\(monioProtocolMajor).\(monioProtocolMinor)"
 let maxControlFrame = 256 * 1024
 
 public struct MonioHostError: Error, CustomStringConvertible {
@@ -14,7 +17,31 @@ public struct MonioHostError: Error, CustomStringConvertible {
   public let stage: String
   public let message: String
   public let retryable: Bool
+  /// The host's `reason` refinement, e.g. `hostRestarted`, `versionMismatch`, `unknownCapability`. Nil when absent.
+  public let reason: String?
+
+  public init(code: String, stage: String, message: String, retryable: Bool, reason: String? = nil) {
+    self.code = code; self.stage = stage; self.message = message; self.retryable = retryable; self.reason = reason
+  }
+  /// `stopped` + `hostRestarted`: the host this client (or id) was bound to was replaced. Connect again; nothing re-binds.
+  public var isHostRestarted: Bool { code == "stopped" && reason == "hostRestarted" }
+  /// `versionMismatch`: the host needs a different client protocol (checked locally at connect, or refused by the host).
+  public var isVersionMismatch: Bool { reason == "versionMismatch" }
   public var description: String { "\(code) at \(stage): \(message)" }
+}
+
+/// The typed `stopped` + `hostRestarted` refusal, raised by the client itself (invalidated client, or a pin that no longer matches).
+func monioHostRestarted(stage: String) -> MonioHostError {
+  MonioHostError(code: "stopped", stage: stage, message: "the host restarted; this client's session and ids are void",
+                 retryable: false, reason: "hostRestarted")
+}
+
+/// Parses a protocol version `"M.m"` or `"M.m.p"` (patch ignored). Anything else is nil.
+func monioParseVersion(_ s: String) -> (major: Int, minor: Int)? {
+  let parts = s.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+  guard parts.count == 2 || parts.count == 3, let a = Int(parts[0]), let b = Int(parts[1]), a >= 0, b >= 0 else { return nil }
+  if parts.count == 3 { guard Int(parts[2]) != nil else { return nil } }
+  return (a, b)
 }
 
 public enum MonioHostClientError: Error, Equatable, CustomStringConvertible {
@@ -117,6 +144,8 @@ final class FramedSocket: @unchecked Sendable {
     guard r == 0 else { let e = String(cString: strerror(errno)); Darwin.close(fd); fd = -1; throw MonioHostClientError.io("connect: \(e)") }
   }
   func close() { if fd >= 0 { shutdown(fd, SHUT_RDWR); Darwin.close(fd); fd = -1 } }
+  /// Wakes a blocked reader without closing the descriptor (used when the handle invalidates a client).
+  func shutdownConnection() { let f = fd; if f >= 0 { shutdown(f, SHUT_RDWR) } }
   deinit { if fd >= 0 { Darwin.close(fd) } }
 
   func writeAll(_ d: Data) throws {
@@ -160,7 +189,7 @@ final class FramedSocket: @unchecked Sendable {
         throw MonioHostClientError.protocolViolation("malformed error")
       }
       throw MonioHostError(code: code, stage: e["stage"] as? String ?? "", message: e["message"] as? String ?? "",
-                           retryable: e["retryable"] as? Bool ?? false)
+                           retryable: e["retryable"] as? Bool ?? false, reason: e["reason"] as? String)
     }
     return msg["result"] ?? NSNull()
   }
@@ -170,88 +199,114 @@ public final class MonioHostClient: @unchecked Sendable {
   private let sock: FramedSocket
   private let sockPath: String
   private let lock = NSLock()
+  private let stateLock = NSLock()
   private var next = 1
+  private var invalidated = false
   public private(set) var hostEpoch = ""
+  /// The host process this client is pinned to: the host's `hostId` (the epoch when the host is older than 0.2).
+  public private(set) var hostId = ""
+  /// The host's own protocol version `"M.m"`, as it reported it at hello.
+  public private(set) var hostVersion = ""
   public private(set) var features: [String] = []
 
   private init(sock: FramedSocket, path: String) { self.sock = sock; self.sockPath = path }
 
   /// Connect with a token the embedder holds in memory (it passed the token to the host over `--token-fd`, so there is
   /// no token file). The same endpoint checks and challenge handshake as `connect(runtimeDir:name:)` apply.
-  public init(runtimeDir: String, label: String, token: String) throws {
+  /// `expectedHostId` pins the host process: a different host id is refused as `stopped` + `hostRestarted`.
+  public init(runtimeDir: String, label: String, token: String, expectedHostId: String? = nil) throws {
     try assertPrivateEndpoint(runtimeDir)
     let path = runtimeDir + "/host.sock"
     self.sock = try FramedSocket(path: path)
     self.sockPath = path
-    do {
-      guard let ch = try call("host.challenge") as? [String: Any], let serverNonce = ch["serverNonce"] as? String else {
-        throw MonioHostClientError.protocolViolation("no serverNonce")
-      }
-      var nonce = [UInt8](repeating: 0, count: 32)
-      guard SecRandomCopyBytes(kSecRandomDefault, 32, &nonce) == errSecSuccess else { throw MonioHostClientError.io("random failed") }
-      let clientNonce = nonce.map { String(format: "%02x", $0) }.joined()
-      let hello = try call("host.hello", [
-        "major": monioProtocolMajor, "minor": 1, "clientName": label, "clientNonce": clientNonce,
-        "proof": monioProof(token: token, label: "client", parts: [serverNonce, clientNonce, label]),
-      ])
-      guard let h = hello as? [String: Any], let epoch = h["hostEpoch"] as? String else {
-        throw MonioHostClientError.protocolViolation("bad hello")
-      }
-      let want = monioProof(token: token, label: "host", parts: [clientNonce, serverNonce, epoch])
-      guard constantTimeEqual(want, String(describing: h["hostProof"] ?? "")) else {
-        throw MonioHostClientError.authFailed("host failed to prove it holds the token")
-      }
-      self.hostEpoch = epoch
-      self.features = h["features"] as? [String] ?? []
-    } catch { sock.close(); throw error }
+    do { try handshake(token: token, name: label, expectedHostId: expectedHostId) } catch { sock.close(); throw error }
   }
 
   /// Connect with the token file in `runtimeDir` (same-user filesystem access).
-  public static func connect(runtimeDir: String, name: String = "swift") throws -> MonioHostClient {
+  /// `expectedHostId` pins the host process (see `init(runtimeDir:label:token:expectedHostId:)`).
+  public static func connect(runtimeDir: String, name: String = "swift", expectedHostId: String? = nil) throws -> MonioHostClient {
     try assertPrivateEndpoint(runtimeDir)
     let token = try String(contentsOfFile: runtimeDir + "/host.token", encoding: .utf8)
     let path = runtimeDir + "/host.sock"
     let c = MonioHostClient(sock: try FramedSocket(path: path), path: path)
-    do {
-      guard let ch = try c.call("host.challenge") as? [String: Any], let serverNonce = ch["serverNonce"] as? String else {
-        throw MonioHostClientError.protocolViolation("no serverNonce")
-      }
-      var nonce = [UInt8](repeating: 0, count: 32)
-      guard SecRandomCopyBytes(kSecRandomDefault, 32, &nonce) == errSecSuccess else { throw MonioHostClientError.io("random failed") }
-      let clientNonce = nonce.map { String(format: "%02x", $0) }.joined()
-      let hello = try c.call("host.hello", [
-        "major": monioProtocolMajor, "minor": 1, "clientName": name, "clientNonce": clientNonce,
-        "proof": monioProof(token: token, label: "client", parts: [serverNonce, clientNonce, name]),
-      ])
-      guard let h = hello as? [String: Any], let epoch = h["hostEpoch"] as? String else {
-        throw MonioHostClientError.protocolViolation("bad hello")
-      }
-      let want = monioProof(token: token, label: "host", parts: [clientNonce, serverNonce, epoch])
-      guard constantTimeEqual(want, String(describing: h["hostProof"] ?? "")) else {
-        throw MonioHostClientError.authFailed("host failed to prove it holds the token")
-      }
-      c.hostEpoch = epoch
-      c.features = h["features"] as? [String] ?? []
-    } catch { c.close(); throw error }
+    do { try c.handshake(token: token, name: name, expectedHostId: expectedHostId) } catch { c.close(); throw error }
     return c
+  }
+
+  /// Challenge handshake, host identity, version check and pin. Refuses a host that needs a newer client BEFORE any session.
+  private func handshake(token: String, name: String, expectedHostId: String?) throws {
+    guard let ch = try call("host.challenge") as? [String: Any], let serverNonce = ch["serverNonce"] as? String else {
+      throw MonioHostClientError.protocolViolation("no serverNonce")
+    }
+    var nonce = [UInt8](repeating: 0, count: 32)
+    guard SecRandomCopyBytes(kSecRandomDefault, 32, &nonce) == errSecSuccess else { throw MonioHostClientError.io("random failed") }
+    let clientNonce = nonce.map { String(format: "%02x", $0) }.joined()
+    let hello = try call("host.hello", [
+      "major": monioProtocolMajor, "minor": monioProtocolMinor, "clientName": name, "clientNonce": clientNonce,
+      "proof": monioProof(token: token, label: "client", parts: [serverNonce, clientNonce, name]),
+    ])
+    guard let h = hello as? [String: Any], let epoch = h["hostEpoch"] as? String else {
+      throw MonioHostClientError.protocolViolation("bad hello")
+    }
+    let want = monioProof(token: token, label: "host", parts: [clientNonce, serverNonce, epoch])
+    guard constantTimeEqual(want, String(describing: h["hostProof"] ?? "")) else {
+      throw MonioHostClientError.authFailed("host failed to prove it holds the token")
+    }
+    if let minStr = h["minClientVersion"] as? String {
+      guard let min = monioParseVersion(minStr) else { throw MonioHostClientError.protocolViolation("host sent a malformed minClientVersion") }
+      if min.major != monioProtocolMajor || min.minor > monioProtocolMinor {
+        throw MonioHostError(code: "unsupported", stage: "client", message: "host needs client protocol \(minStr) or newer",
+                             retryable: false, reason: "versionMismatch")
+      }
+    }
+    let id = (h["hostId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? epoch
+    if let expected = expectedHostId, expected != id { throw monioHostRestarted(stage: "connect") }
+    hostEpoch = epoch
+    hostId = id
+    hostVersion = (h["protocolVersion"] as? String) ?? "\(h["major"] ?? 0).\(h["minor"] ?? 0)"
+    features = h["features"] as? [String] ?? []
+  }
+
+  /// Called by the handle BEFORE it kills the old child: from now on every call on this client fails `hostRestarted`.
+  public func invalidateForRestart() {
+    stateLock.lock(); invalidated = true; stateLock.unlock()
+    sock.shutdownConnection()
+  }
+
+  private var isInvalidated: Bool {
+    stateLock.lock(); defer { stateLock.unlock() }
+    return invalidated
   }
 
   @discardableResult
   public func call(_ method: String, _ params: [String: Any] = [:]) throws -> Any {
+    if isInvalidated { throw monioHostRestarted(stage: method) }
     lock.lock(); defer { lock.unlock() }
+    if isInvalidated { throw monioHostRestarted(stage: method) }
     let id = String(next); next += 1
-    try sock.sendRequest(id: id, method: method, params: params)
-    return try sock.readReply(id: id)
+    do {
+      try sock.sendRequest(id: id, method: method, params: params)
+      return try sock.readReply(id: id)
+    } catch let e as MonioHostClientError {
+      // The connection broke because the handle restarted the host: say so, typed (never a generic I/O error).
+      if isInvalidated { throw monioHostRestarted(stage: method) }
+      throw e
+    }
+  }
+
+  /// Every `session.open` names the pinned host and the protocol version this client speaks.
+  private func sessionParams(purpose: String, request: [String]) -> [String: Any] {
+    ["purpose": purpose, "request": request, "hostId": hostId, "protocolVersion": monioProtocolVersion]
   }
 
   public func openSession(request: [String] = ["metadata.list", "target.select", "screen.read"]) throws -> String {
-    let r = try call("session.open", ["purpose": "preview", "request": request]) as? [String: Any]
+    let r = try call("session.open", sessionParams(purpose: "preview", request: request)) as? [String: Any]
     guard let s = r?["session"] as? String else { throw MonioHostClientError.protocolViolation("no session") }
     return s
   }
   /// Like `openSession`, but also returns the capabilities the host actually granted (the host may grant fewer).
   public func openSessionGranted(request: [String]) throws -> (session: String, granted: [String]) {
-    let r = try call("session.open", ["purpose": "audio", "request": request]) as? [String: Any]
+    let r = try call("session.open", sessionParams(purpose: "audio", request: request)) as? [String: Any]
     guard let s = r?["session"] as? String else { throw MonioHostClientError.protocolViolation("no session") }
     return (s, r?["granted"] as? [String] ?? [])
   }

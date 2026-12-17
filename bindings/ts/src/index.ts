@@ -6,6 +6,9 @@ import path from "node:path";
 import crypto from "node:crypto";
 
 export const PROTOCOL_MAJOR = 0;
+/** Protocol 0.2: `hostId` pinning, `protocolVersion` at `session.open`, `hostRestarted`, `minClientVersion`. */
+export const PROTOCOL_MINOR = 2;
+export const PROTOCOL_VERSION = `${PROTOCOL_MAJOR}.${PROTOCOL_MINOR}`;
 const MAX_FRAME = 256 * 1024;
 
 /** The host's closed code set (wire strings of `monio-native-core` `ErrorCode`, camelCase). */
@@ -30,6 +33,9 @@ export const ERROR_REASONS = [
   "indicatorMissing", "indicatorFailed", "storageUnavailable", "sourceFailed", "finalizeFailed",
   "typedTextNotAllowed", "badParams", "unsupportedManifestVersion", "badManifest", "exists",
   "consentNeeded",
+  // Protocol 0.2: `stopped` + `hostRestarted` (a host process was replaced), `unsupported` + `versionMismatch`
+  // (client too old or wrong major), and a denied capability this host does not know (`unknownCapability`).
+  "hostRestarted", "versionMismatch", "unknownCapability",
 ] as const;
 export type ErrorReason = (typeof ERROR_REASONS)[number] | (string & {});
 
@@ -57,6 +63,18 @@ export function monioErrorFromData(e: any): MonioError {
     typeof e.reason === "string" ? e.reason : null);
 }
 
+/** The typed `stopped` + `hostRestarted` refusal, raised by the client itself (an invalidated client, or a pin that no longer matches). */
+export function hostRestartedError(stage: string): MonioError {
+  return new MonioError("stopped", stage, "the host restarted; this client's session and ids are void", false,
+    "session.open", "", "none", "hostRestarted");
+}
+
+/** Parses a protocol version `"M.m"` or `"M.m.p"` (patch ignored). Anything else is null. */
+function parseVersion(s: string): { major: number; minor: number } | null {
+  const m = /^(\d{1,9})\.(\d{1,9})(?:\.\d{1,9})?$/.exec(s);
+  return m ? { major: Number(m[1]), minor: Number(m[2]) } : null;
+}
+
 export interface TargetInfo { target: string; kind: string; app: string; geometryRevision: number; title: string | null }
 export interface FrameMeta {
   hostEpoch: string; target: string; streamEpoch: number; seq: number; captureMonotonicNs: string;
@@ -76,18 +94,34 @@ export class MonioClient implements AsyncDisposable {
   #next = 1;
   #pending = new Map<string, Pending>();
   #closed = false;
-  hello!: { major: number; minor: number; hostEpoch: string; hostProof?: string; features: string[] };
+  #invalidated = false; // set by HostHandle.restart() BEFORE it kills the old child
+  #hostId = "";
+  #hostVersion = "";
+  hello!: { major: number; minor: number; hostEpoch: string; hostProof?: string; features: string[];
+    hostId?: string; protocolVersion?: string; minClientVersion?: string };
 
   private constructor(sock: net.Socket) {
     this.#sock = sock;
     sock.on("data", (d: Buffer) => this.#onData(d)); // typed: TS 5.9 infers string | Buffer
-    const fail = () => this.#failAll(new Error("host connection closed"));
+    const fail = () => this.#failAll(this.#invalidated ? hostRestartedError("client") : new Error("host connection closed"));
     sock.on("close", fail);
     sock.on("error", fail);
   }
 
-  /** Connect with the token file in runtimeDir (same-user filesystem access; see DEF-auth-1). */
-  static async connect(opts: { runtimeDir: string; name?: string; token?: string; signal?: AbortSignal }): Promise<MonioClient> {
+  /**
+   * The host process this client is pinned to (`hostId`, or the epoch when the host is older than 0.2). A restarted
+   * host has a new one; every id the old host handed out is void.
+   */
+  get hostId(): string { return this.#hostId; }
+  /** The host's own protocol version `"M.m"`. */
+  get hostVersion(): string { return this.#hostVersion; }
+
+  /**
+   * Connect with the token file in runtimeDir (same-user filesystem access; see DEF-auth-1). `expectedHostId` pins the
+   * host process: a different host id is refused as `stopped` + `hostRestarted`. A host that needs a newer client is
+   * refused as `unsupported` + `versionMismatch` before any session.
+   */
+  static async connect(opts: { runtimeDir: string; name?: string; token?: string; expectedHostId?: string; signal?: AbortSignal }): Promise<MonioClient> {
     assertPrivateEndpoint(opts.runtimeDir);
     // A host started with --token-fd keeps the token in memory (no host.token file): pass it in.
     const token = opts.token ?? fs.readFileSync(path.join(opts.runtimeDir, "host.token"), "utf8");
@@ -106,15 +140,34 @@ export class MonioClient implements AsyncDisposable {
       const { serverNonce } = await c.call("host.challenge", {});
       const clientNonce = crypto.randomBytes(32).toString("hex");
       c.hello = await c.call("host.hello", {
-        major: PROTOCOL_MAJOR, minor: 1, clientName: name, clientNonce,
+        major: PROTOCOL_MAJOR, minor: PROTOCOL_MINOR, clientName: name, clientNonce,
         proof: proof(token, "client", [serverNonce, clientNonce, name]),
       });
       const want = proof(token, "host", [clientNonce, serverNonce, c.hello.hostEpoch]);
       const got = Buffer.from(String(c.hello.hostProof ?? ""));
       const exp = Buffer.from(want);
       if (got.length !== exp.length || !crypto.timingSafeEqual(got, exp)) throw new Error("host failed to prove it holds the token");
+      // The host says which clients it still serves: refuse here (before any session) when we are too old.
+      if (typeof c.hello.minClientVersion === "string") {
+        const min = parseVersion(c.hello.minClientVersion);
+        if (!min) throw new Error("host sent a malformed minClientVersion");
+        if (min.major !== PROTOCOL_MAJOR || min.minor > PROTOCOL_MINOR) {
+          throw new MonioError("unsupported", "client", `host needs client protocol ${c.hello.minClientVersion} or newer`,
+            false, "upgrade", "", "none", "versionMismatch");
+        }
+      }
+      c.#hostId = c.hello.hostId || c.hello.hostEpoch;
+      c.#hostVersion = c.hello.protocolVersion ?? `${c.hello.major}.${c.hello.minor}`;
+      if (opts.expectedHostId !== undefined && opts.expectedHostId !== c.#hostId) throw hostRestartedError("connect");
     } catch (e) { c.dispose(); throw e; }
     return c;
+  }
+
+  /** Called by HostHandle.restart() BEFORE it kills the old child: every later call fails `stopped` + `hostRestarted`. */
+  invalidateForRestart(): void {
+    this.#invalidated = true;
+    this.#failAll(hostRestartedError("client"));
+    this.#sock.destroy();
   }
 
   #onData(d: Buffer) {
@@ -150,6 +203,7 @@ export class MonioClient implements AsyncDisposable {
 
   /** Raw call. An aborted call rejects at once; its late reply is discarded. */
   call<T = any>(method: string, params: object = {}, signal?: AbortSignal): Promise<T> {
+    if (this.#invalidated) return Promise.reject(hostRestartedError(method));
     if (this.#closed) return Promise.reject(new Error("client closed"));
     if (signal?.aborted) return Promise.reject(signal.reason);
     const id = String(this.#next++);
@@ -175,8 +229,9 @@ export class MonioClient implements AsyncDisposable {
     return DataChannel.attach(this.#sockPath, t.ticket, t.maxFrameBytes);
   }
 
+  /** Opens a session on the pinned host, declaring the protocol version this client speaks (`session.open`). */
   async openSession(request: string[] = ["metadata.list", "target.select", "screen.read"]): Promise<string> {
-    return (await this.call("session.open", { purpose: "preview", request })).session;
+    return (await this.call("session.open", { purpose: "preview", request, hostId: this.#hostId, protocolVersion: PROTOCOL_VERSION })).session;
   }
   async targets(): Promise<TargetInfo[]> { return (await this.call("targets.list")).targets; }
   /** Ask the host to approve a target (host-side consent); returns it with its title. */
