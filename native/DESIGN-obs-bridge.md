@@ -128,3 +128,9 @@ Rust: `monio-native-core::audio` (hub, FIFO, tickets) and the `audio.*` RPC meth
 ## Rust `audio` Cargo feature (2026-12-17)
 `monio-native-core` and `monio-native-host` get a default-on `audio` feature. `cargo build -p monio-native-host --no-default-features` has 0 audio symbols (nm); only the protocol capability-name list in `permissions.rs` still mentions "audio.*" strings. Default tests: 63 pass; no-default tests: 59 pass; clippy clean for both.
 Caveat: `monio-native-client` depends on core with default features, so a consumer using that crate must set `default-features = false` on core itself.
+
+## Live "Add to OBS" against a real OBS 33.0.3 (2026-12-17, GUI-driven)
+Enabled Tools -> WebSocket Server Settings in OBS with its own generated password (read from "Show Connect Info"), Apply.
+`monio-obs-demo --obs-add "Monio Test"` (same OBSClient the Sample uses): connected (obs-websocket auth OK, "OBS 33.0.3"), created Browser Source "Monio" in scene "Monio Test"; OBS showed the live source (screenshot), nothing recorded or streamed by us. PASS.
+The Sample's own "Add to OBS" button returned `authFailed` when the password was injected with cua-driver (AX set_value / synthetic keystrokes into the SwiftUI SecureField): unresolved, likely the automation not updating the field's binding; the client path itself is proven by the CLI. A human typing into the field is the remaining check.
+Afterwards OBS's WebSocket server was switched OFF again. The "Monio" source remains in scene "Monio Test" (created by us).
