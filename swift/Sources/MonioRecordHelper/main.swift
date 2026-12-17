@@ -1,7 +1,7 @@
 // monio-record-helper: group `record` provider process for monio-host (`--record-helper PATH`, slice R4).
 //   monio-record-helper --recordings-dir ABS_DIR [--source synthetic|screen|window]
-// Line JSON over stdio (see HelperCore.swift). SOURCES: synthetic only; screen|window are refused at `start`
-// (`unsupportedSource`) until slice R5. Never records before a `start` command; finalizes on stop, stdin close, SIGTERM.
+// Line JSON over stdio (see HelperCore.swift). SOURCES: synthetic, and (R5) screen|window via ScreenCaptureKit plus the mic;
+// permission state is only read, never requested. Never records before a `start` command; finalizes on stop, stdin close, SIGTERM.
 // One recording per helper process: the host spawns it lazily at `record.start` and ends it after the recording.
 import Foundation
 

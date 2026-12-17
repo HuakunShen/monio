@@ -1,14 +1,16 @@
-// monio-record-helper core (design 05, slice R4): the line-JSON protocol, path validation and the synthetic source.
-// SOURCES in this slice are SYNTHETIC ONLY (gradient frames + a sine tone from MonioRecorder). The real ScreenCaptureKit
-// source is slice R5: `--source screen|window` is accepted on the command line but every `start` is refused with
-// `unsupportedSource` (see `RecordHelperCore.startSource`). Nothing here uses a permission API.
+// monio-record-helper core (design 05, slices R4 and R5): the line-JSON protocol, path validation and the sources.
+// SOURCES: `synthetic` (gradient frames + a sine tone from MonioRecorder, no capture API) and, since R5, `screen` / `window`
+// (ScreenCaptureKit, SCKSource.swift) plus the microphone. The helper only READS permission state (Permissions.swift) and
+// refuses `start` with `screenRecordingNotGranted` / `microphoneNotGranted`; it never asks and never starts by itself.
+// `start` spec for real sources adds: target {kind: display|window, id}, fps (30), pixelScale (1.0), showsCursor (true).
 //
 // Protocol, one JSON object per line, matched by "id":
 //   -> {"id":1,"cmd":"start","spec":{"recordingId":"<id>","dir":"<recordings dir>","video":true,"systemAudio":false,
 //        "mic":false,"maxDurationS":600,"maxBytes":N}}   <- {"id":1,"ok":true,"state":"recording"}
 //   -> {"id":2,"cmd":"pause"|"resume"|"state"}            <- {"id":2,"ok":true,"state":"paused"|...}
 //   -> {"id":3,"cmd":"stop"}   <- {"id":3,"ok":true,"state":"done"|"failed","reason":..,"durationMs":..,"dir":..}
-//   <- {"id":N,"error":"badRequest|unknownCommand|wrongState|pathRefused|unsupportedSource|sourceFailed|lineTooLong","msg":".."}
+//   <- {"id":N,"error":"badRequest|unknownCommand|wrongState|pathRefused|unsupportedSource|sourceFailed|lineTooLong|
+//        screenRecordingNotGranted|microphoneNotGranted|targetNotFound","msg":".."}
 //   <- unsolicited {"event":"state","state":..,"seq":n,"reason":..}; the terminal one also carries dir and durationMs.
 // The helper records nothing until a valid `start` arrives; it finalizes on `stop`, on stdin close and on SIGTERM.
 import Foundation
@@ -122,14 +124,17 @@ final class RecordHelperCore: @unchecked Sendable {
   private let lock = NSLock()      // protects the fields below
   private let finLock = NSLock()   // serialises finalize (stop command vs limit timer vs stdin close)
   private var session: RecordSession?
-  private var synth: SyntheticSource?
+  private var stopSource: (() -> Void)?
+  private let probe: PermissionProbe
+  private let factory: SourceFactory
   private var limitTimer: DispatchSourceTimer?
   private var outcome: [String: Any]?
   private var maxDurationNs: UInt64 = 0, maxBytes: UInt64 = 0
   private var startedNs: UInt64 = 0, pausedTotalNs: UInt64 = 0, pausedAtNs: UInt64?
 
-  init(source: HelperSource, launchDir: String?, send: @escaping @Sendable (Data) -> Void) {
-    self.source = source; self.launchDir = launchDir; self.send = send
+  init(source: HelperSource, launchDir: String?, probe: PermissionProbe = SystemPermissionProbe(), factory: @escaping SourceFactory = defaultSourceFactory,
+       send: @escaping @Sendable (Data) -> Void) {
+    self.source = source; self.launchDir = launchDir; self.send = send; self.probe = probe; self.factory = factory
   }
 
   // MARK: output
@@ -175,38 +180,76 @@ final class RecordHelperCore: @unchecked Sendable {
     if session != nil { lock.unlock(); throw HelperError(code: "wrongState", msg: "a recording was already started in this helper") }
     lock.unlock()
     guard let spec = rawSpec as? [String: Any] else { throw HelperError(code: "badRequest", msg: "missing spec") }
-    // R5 will add the ScreenCaptureKit sources here; until then nothing but the synthetic source can record.
-    guard source == .synthetic else { throw HelperError(code: "unsupportedSource", msg: "source \(source.rawValue) arrives in slice R5; only synthetic records") }
     guard let rid = spec["recordingId"] as? String, let dir = spec["dir"] as? String else { throw HelperError(code: "badRequest", msg: "spec needs recordingId and dir") }
     let video = spec["video"] as? Bool ?? true, system = spec["systemAudio"] as? Bool ?? false, mic = spec["mic"] as? Bool ?? false
     guard video || system || mic else { throw HelperError(code: "badRequest", msg: "nothing to record") }
-    guard video || system else { throw HelperError(code: "badRequest", msg: "a microphone-only recording is not supported yet") }
+    let plan = try Self.parsePlan(spec, source: source, video: video, system: system, mic: mic)
+    // Real sources: the permission state is read first; a missing grant refuses the start before anything exists.
+    if source != .synthetic { try PermissionGate.check(plan, probe: probe) }
     let dirURL = try PathCheck.validate(dir: dir, launchDir: launchDir, id: rid)
-    let opts = RecordOptions(video: video, fps: SyntheticSource.fps, systemAudioSampleRate: system ? SyntheticSource.rate : nil,
-                             micSampleRate: mic ? SyntheticSource.rate : nil)
+    let synthetic = source == .synthetic
+    let opts = RecordOptions(video: video, fps: synthetic ? SyntheticSource.fps : plan.fps,
+                             systemAudioSampleRate: system ? (synthetic ? SyntheticSource.rate : SampleIngest.audioRate) : nil,
+                             micSampleRate: mic ? (synthetic ? SyntheticSource.rate : SampleIngest.audioRate) : nil)
     let s = RecordSession(directory: dirURL, recordingId: rid, options: opts)
     s.onEvent = { [weak self] e in
       guard let self, e.state != .done, e.state != .failed else { return }
       self.emit(["event": "state", "state": e.state.rawValue, "seq": e.seq, "reason": e.reason ?? NSNull()])
     }
     do { try s.start() } catch { throw HelperError(code: "pathRefused", msg: "cannot create the partial directory") }
-    let src = SyntheticSource(session: s, video: video, system: system, mic: mic)
     lock.lock()
-    session = s; synth = src
+    session = s
     maxDurationNs = UInt64(spec["maxDurationS"] as? Int ?? 0) &* 1_000_000_000
     maxBytes = UInt64(max(0, spec["maxBytes"] as? Int ?? 0))
     startedNs = hostNowNs(); pausedTotalNs = 0; pausedAtNs = nil
     lock.unlock()
-    src.start()
-    // First frame moves the session to recording; bounded wait, then fail closed.
-    let deadline = Date().addingTimeInterval(3)
+    if synthetic {
+      let src = SyntheticSource(session: s, video: video, system: system, mic: mic)
+      lock.lock(); stopSource = { src.stop() }; lock.unlock()
+      src.start()
+    } else {
+      let ingest = SampleIngest(session: s, video: video, systemAudio: system, mic: mic, onEnded: { [weak self] _ in
+        // Off the capture queue: finalize stops the source, which must not happen inside its own callback.
+        DispatchQueue.global().async { _ = self?.finalize(reason: "sourceEnded", requireStarted: false) }
+      })
+      let src = factory(plan)
+      lock.lock(); stopSource = { src.stop() }; lock.unlock()
+      do { try src.start(sink: ingest) } catch {
+        _ = finalize(reason: "sourceFailed", requireStarted: false)
+        if let e = error as? HelperError { throw e }
+        throw HelperError(code: "sourceFailed", msg: "\(error)")
+      }
+    }
+    // First sample moves the session to recording (video frame, system audio, or the microphone when video is off); bounded wait, then fail closed.
+    let deadline = Date().addingTimeInterval(synthetic ? 3 : 5)
     while s.state == .starting && Date() < deadline { usleep(5_000) }
     guard s.state == .recording else {
       _ = finalize(reason: "sourceFailed", requireStarted: false)
-      throw HelperError(code: "sourceFailed", msg: "no first sample within 3 s")
+      throw HelperError(code: "sourceFailed", msg: "no first sample within \(synthetic ? 3 : 5) s")
     }
     armLimits()
     reply(id, ["ok": true, "state": s.state.rawValue])
+  }
+
+  /// Parses and validates the part of the spec that names the source. Touches no capture API.
+  static func parsePlan(_ spec: [String: Any], source: HelperSource, video: Bool, system: Bool, mic: Bool) throws -> SourcePlan {
+    func bad(_ m: String) -> HelperError { HelperError(code: "badRequest", msg: m) }
+    let fps = min(60, max(1, spec["fps"] as? Int ?? 30))
+    var scale = (spec["pixelScale"] as? NSNumber)?.doubleValue ?? 1.0
+    guard scale.isFinite, scale > 0 else { throw bad("pixelScale must be a positive number") }
+    scale = min(4, max(0.25, scale))
+    var plan = SourcePlan(targetKind: nil, targetId: nil, video: video, systemAudio: system, mic: mic, fps: fps, pixelScale: scale,
+                          showsCursor: spec["showsCursor"] as? Bool ?? true)
+    guard source != .synthetic, plan.needsScreenRecording else { return plan }   // microphone-only needs no target
+    guard let t = spec["target"] as? [String: Any], let k = t["kind"] as? String, let kind = SourcePlan.TargetKind(rawValue: k) else {
+      throw bad("spec needs target {kind: display|window, id}")
+    }
+    guard let n = t["id"] as? Int, n >= 0, n <= Int(UInt32.max) else { throw bad("target.id must be an unsigned 32-bit integer") }
+    guard (source == .screen && kind == .display) || (source == .window && kind == .window) else {
+      throw bad("target.kind \(k) does not match --source \(source.rawValue)")
+    }
+    plan.targetKind = kind; plan.targetId = UInt32(n)
+    return plan
   }
 
   private func pause(_ id: Any) throws {
@@ -267,17 +310,17 @@ final class RecordHelperCore: @unchecked Sendable {
       lock.unlock()
       return requireStarted ? ["error": "wrongState", "msg": "nothing was started"] : nil
     }
-    let src = synth; let lt = limitTimer; limitTimer = nil
+    let stopper = stopSource; stopSource = nil; let lt = limitTimer; limitTimer = nil
     lock.unlock()
     lt?.cancel()
-    src?.stop()
+    stopper?()
     let r = s.stop(reason: reason)
     var o: [String: Any] = ["ok": true]
     if r.state == .done, let rec = r.recURL {
       o["state"] = "done"; o["reason"] = reason; o["dir"] = rec.path
       o["durationMs"] = Int(((r.manifest?.durationSec ?? 0) * 1000).rounded())
     } else {
-      o["state"] = "failed"; o["reason"] = "writerFailed"; o["dir"] = s.partialURL.path; o["durationMs"] = 0
+      o["state"] = "failed"; o["reason"] = reason == "sourceEnded" ? "sourceEnded" : "writerFailed"; o["dir"] = s.partialURL.path; o["durationMs"] = 0
     }
     lock.lock(); outcome = o; lock.unlock()
     var ev = o; ev["event"] = "state"; ev.removeValue(forKey: "ok"); ev["seq"] = s.eventSeq + 1

@@ -50,20 +50,20 @@ final class ProtocolTests: XCTestCase {
     h.closeStdin(); XCTAssertEqual(h.waitExit(), 0)
   }
 
-  func testScreenAndWindowSourcesAreRefusedUntilR5() throws {
+  func testScreenAndWindowStartWithoutTargetIsBadRequestAndWritesNothing() throws {
+    // R5: the real sources need a target; no permission API is reached (spec check precedes the permission read).
     let d = try makeRecDir(); defer { try? FileManager.default.removeItem(at: d) }
     for src in ["screen", "window"] {
       let h = try HelperProc(dir: d, source: src)
-      XCTAssertEqual(h.call("start", startSpec(d))["error"] as? String, "unsupportedSource", src)
+      XCTAssertEqual(h.call("start", startSpec(d))["error"] as? String, "badRequest", src)
       h.closeStdin(); XCTAssertEqual(h.waitExit(), 0)
     }
     XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: d.path), [], "a refused source writes nothing")
   }
 
-  func testMicOnlyAndEmptySpecsAreRefused() throws {
+  func testEmptyAndMissingSpecsAreRefused() throws {
     let d = try makeRecDir(); defer { try? FileManager.default.removeItem(at: d) }
     let h = try HelperProc(dir: d)
-    XCTAssertEqual(h.call("start", startSpec(d, video: false, system: false, extra: ["mic": true]))["error"] as? String, "badRequest")
     XCTAssertEqual(h.call("start", startSpec(d, video: false, system: false))["error"] as? String, "badRequest")
     XCTAssertEqual(h.call("start")["error"] as? String, "badRequest")
     XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: d.path), [])

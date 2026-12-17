@@ -119,6 +119,7 @@ public final class RecordSession: @unchecked Sendable {
     guard _state == .starting || _state == .recording, let ms = clockOfferAudio(hostNs) else { lock.unlock(); return false }
     var ok = false
     if let movie { ok = movie.appendAudio(chunk, mediaNs: ms) } else if let f = sysAudioFile { ok = f.append(chunk) }
+    if ok && !options.video { noteAudioEndLocked(chunk, ms) }
     let cbs = (ok && !options.video) ? firstSampleLocked() : []
     lock.unlock(); cbs.forEach { $0() }
     return ok
@@ -127,10 +128,19 @@ public final class RecordSession: @unchecked Sendable {
   @discardableResult
   public func appendMic(_ chunk: AudioChunk, hostNs: UInt64? = nil) -> Bool {
     lock.lock()
-    guard _state == .starting || _state == .recording, let mic, clockOfferAudio(hostNs) != nil else { lock.unlock(); return false }
+    guard _state == .starting || _state == .recording, let mic, let ms = clockOfferAudio(hostNs) else { lock.unlock(); return false }
     let ok = mic.append(chunk)
-    lock.unlock()
+    // R5: with no video track the first microphone chunk is the first sample (a mic-only recording used to stay `starting`).
+    var cbs: [() -> Void] = []
+    if ok && !options.video { noteAudioEndLocked(chunk, ms); cbs = firstSampleLocked() }
+    lock.unlock(); cbs.forEach { $0() }
     return ok
+  }
+
+  /// Audio-only recordings have no video frames to give the duration: it is the end of the last audio chunk.
+  private func noteAudioEndLocked(_ chunk: AudioChunk, _ ms: UInt64) {
+    let end = ms &+ UInt64(Double(chunk.frameCount) / Double(max(1, chunk.sampleRate)) * 1e9)
+    if end > lastVideoMediaNs { lastVideoMediaNs = end }
   }
 
   // Audio chunks are offered to the same clock as video, so both pause at the same host instant. A paused chunk is skipped.
