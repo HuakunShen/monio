@@ -85,6 +85,20 @@ rpc_methods = ["trajectory.start", "trajectory.stop", "trajectory.state", "traje
 mcp_tools = ["monio_trajectory_start", "monio_trajectory_stop", "monio_trajectory_state"]
 risk = "export"
 
+# G14 (input-hook / input-inject): monio's global hook, grab and simulate. Cargo features off by default, never in a
+# default profile, NO MCP tools (embedder-only RPC). Needs a host-owner policy (--input-hook-policy) and an indicator.
+[group.input-hook]
+capabilities = ["input.hook.listen", "input.hook.listen.keys", "input.hook.grab"]
+cargo_feature = "input-hook"
+rpc_methods = ["inputhook.start", "inputhook.stop", "inputhook.state", "inputhook.poll"]
+risk = "observe"
+
+[group.input-inject]
+capabilities = ["input.inject", "input.inject.keys"]
+cargo_feature = "input-inject"
+rpc_methods = ["inputinject.send", "inputinject.state"]
+risk = "act"
+
 # display (G7): one-shot screenshot of a whole display or a region (`display.capture`), distinct from `screen.read`
 # (frames of an approved window). Reading a display shows everything on it, so besides the grant the host needs a
 # per-session approval of that display id (`display.pick`, same consent model as `targets.pick`). Cargo feature

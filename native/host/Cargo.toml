@@ -30,6 +30,10 @@ record = ["monio-native-core/record"]
 # Group `display` (G7): screenshot of a display or region; REAL provider swift `monio-display-helper`; off by default.
 display = ["monio-native-core/display"]
 trajectory = ["monio-native-core/trajectory"]
+# G14 groups `input-hook` (global listen/grab) and `input-inject` (simulate). Off by default and never in a default
+# profile; the monio library (CGEventTap/CGEventPost) is linked ONLY with one of them. No MCP tools exist for either.
+input-hook = ["monio-native-core/input-hook", "dep:monio"]
+input-inject = ["monio-native-core/input-inject", "dep:monio"]
 
 [dependencies]
 monio-native-core.workspace = true
@@ -38,6 +42,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 libc.workspace = true
 getrandom.workspace = true
+monio = { path = "../..", optional = true, default-features = false }
 
 [dev-dependencies]
 monio-native-client.workspace = true

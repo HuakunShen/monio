@@ -19,6 +19,9 @@ record = []
 # Group `display` (G7): one-shot display and region screenshot. Off by default.
 display = []
 trajectory = []
+# G14 groups (default off): hook/inject types, policy, redaction, SIMULATED providers.
+input-hook = []
+input-inject = []
 
 [dependencies]
 serde.workspace = true

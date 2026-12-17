@@ -16,6 +16,8 @@ pub mod display;
 pub mod error;
 #[cfg(feature = "input-control")]
 pub mod input;
+#[cfg(any(feature = "input-hook", feature = "input-inject"))]
+pub mod inputhook;
 pub mod permissions;
 pub mod protocol;
 pub mod queue;

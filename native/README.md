@@ -326,3 +326,43 @@ not captured (ScreenCaptureKit is slice R5).
   `MonioRecordHelper` and `AVAssetWriter`, and that the cut host lacks `HelperRecorder`.
 - Known R3 writer flake (fragmented mp4 sometimes fails once a recording passes 1 s): see
   `swift/Sources/MonioRecordHelper/README.md`.
+
+## Input hook and inject (G14, 2026-12-18): groups `input-hook` / `input-inject` — SIMULATED tests, REAL provider code-only
+
+monio's original global hook (`listen`/`grab`) and `simulate`, exposed through the host as two separate groups.
+Cargo features `input-hook` and `input-inject` are **off by default** and in no profile; the monio library is an
+optional dependency linked only with one of them (`scripts/group-markers-check.sh` checks the cut and default hosts
+contain no hook markers; `cargo tree` for cua/studio shows no `monio` crate). **Not exposed over MCP, in any build**:
+the groups own no MCP tool, and `monio mcp --tools <anything with hook/inject/grab>` is a launch error. Embedder-only RPC.
+
+| Item | Rule |
+|---|---|
+| Capabilities | `input.hook.listen`, `input.hook.listen.keys` (printable key content), `input.hook.grab` (blocking); `input.inject`, `input.inject.keys`. None is implied by `input.control` or `screen.*`. |
+| Policy | Mandatory `--input-hook-policy ABS_FILE` (owner-owned, not group/world-writable, regular file, <= 64 KiB). Without it both groups are `backendUnavailable` + `policyMissing`; an invalid file is a launch error (exit 2). |
+| Policy JSON | `{"classes":["pointer-move","button","wheel","key"], "keys":"none"\|"modifiers"\|"all" (default none), "rate":N (<=1000/s), "maxDurationSeconds":N (<=3600), "indicator":true (required), "escapeChord":"ctrl+opt+cmd+esc", "allowGrab":false, "heartbeatSeconds":10, "bufferEvents":1024, "inject":{"ratePerSecond":N (<=500), "maxPerSession":N}}` |
+| Redaction | Printable key content leaves the host only with `keys:"all"` AND `input.hook.listen.keys`; otherwise key events carry class, kind, modifier state and `key:"redacted"` (`keys:"modifiers"` names only modifiers, Escape, F-keys, arrows, Home/End/PageUp/PageDown). `typed` events are dropped unless `all`. |
+| Secure input | While macOS secure event input is on, every key event is suppressed (counted, `secureInputActive`), never blocked. |
+| Escape chord | >= 2 modifiers + Esc/F-key. Always ends the hook (listen or grab); its key events are never delivered or blocked; grab needs it (`escapeChordMissing`); injection is refused while it is held (`escapeChordHeld`). |
+| Ends | `inputhook.stop`, escape chord, session stop/close, lease expiry, client disconnect, SIGTERM/host exit, `limitReached` (duration), `heartbeatLost` (no `inputhook.poll`/`state` within `heartbeatSeconds`), `indicatorFailed`. kill -9: the OS removes the dead process's tap (REAL: NOT VERIFIED). |
+| Delivery | Bounded in-memory ring, owner session only, `inputhook.poll {max, timeoutMs}`. Nothing on disk; record/trajectory never see these events. Provenance `synthetic` only for this host's own injections (monio `ThisMonioSession`), else `unknown`; never `physical` from the REAL provider. |
+| Inject | `inputinject.send {target, events}`: `target` must be approved via `targets.pick` (scope), pointer points window-relative and inside the window; keys need `input.inject.keys`, refused under secure input; per-second and per-session caps (`rateLimited`, `sessionCapReached`). |
+| Permissions | Read-only preflight (`CGPreflightListenEventAccess`, `AXIsProcessTrusted`, `CGPreflightPostEventAccess`); never requested: `consentNeeded`. Windows/Linux: `backendUnavailable` + `platformNotImplemented`. |
+
+Tests (SIMULATED): `host/tests/inputhook_*.rs` (`cargo test -p monio-native-host --features input-hook,input-inject`),
+`inputhook_not_compiled.rs` in the default build, core `inputhook::tests`.
+
+Owner-run REAL commands (macOS; NOT RUN by any agent; need Input Monitoring for `monio-host`, plus Accessibility for
+grab/inject, granted by the owner in System Settings — monio never prompts):
+```bash
+cd native && cargo build -p monio-native-host --features input-hook,input-inject --bins
+cargo build -p monio-native-client --features input-hook,input-inject --example input_hook_demo
+printf '%s' '{"classes":["pointer-move","button","wheel","key"],"keys":"none","rate":200,"maxDurationSeconds":30,"indicator":true,"escapeChord":"ctrl+opt+cmd+esc"}' > /Volumes/Portable2TB/tmp/ih-policy.json && chmod 600 /Volumes/Portable2TB/tmp/ih-policy.json
+# The capture side needs a helper (or use --synthetic for capture AND hook: then the hook is SIMULATED, not real).
+$CARGO_TARGET_DIR/debug/monio-host --runtime-dir /Volumes/Portable2TB/tmp/ih-rt --helper <monio-capture-helper> \
+  --input-hook-policy /Volumes/Portable2TB/tmp/ih-policy.json --input-hook-indicator stderr --grant input.hook.listen &
+$CARGO_TARGET_DIR/debug/examples/input_hook_demo --real --runtime-dir /Volumes/Portable2TB/tmp/ih-rt
+# Expect: pointer/button/wheel events with provenance "unknown", key events with key "redacted"; ctrl+opt+cmd+esc ends it.
+```
+SIMULATED demo: `cargo run -p monio-native-client --features input-hook,input-inject --example input_hook_demo -- --synthetic`.
+Release builds refuse `--input-hook-indicator stderr` (no real indicator UI exists yet), so a release host reports
+`indicatorMissing` until an embedder installs a `HookIndicator`.

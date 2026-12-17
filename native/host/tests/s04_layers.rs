@@ -26,6 +26,8 @@ const ROWS: &[(&str, Option<&str>)] = &[
     ("window", Some("window.list")),
     ("trajectory", None),
     ("record", None),
+    ("input-hook", None),
+    ("input-inject", None),
     ("display", Some("display.list")),
     ("obs", None),
     ("cursor", None),
@@ -41,6 +43,8 @@ fn compiled(id: &str) -> bool {
         "window" => cfg!(feature = "window"),
         "ui-tree" => cfg!(feature = "ui-tree"),
         "input-control" => cfg!(feature = "input-control"),
+        "input-hook" => cfg!(feature = "input-hook"),
+        "input-inject" => cfg!(feature = "input-inject"),
         "display" => cfg!(feature = "display"),
         // Registry groups this build does not implement at all (no cargo feature yet).
         "audio-mic" | "audio-playback" | "camera" | "input-observe" | "trajectory" | "record"
@@ -55,6 +59,9 @@ fn compiled(id: &str) -> bool {
 fn skipped(id: &str) -> bool {
     (id == "record" && cfg!(feature = "record"))
         || (id == "trajectory" && cfg!(feature = "trajectory"))
+        // G14: needs a host-owner policy file and an indicator; `inputhook_*.rs` covers its layers.
+        || (id == "input-hook" && cfg!(feature = "input-hook"))
+        || (id == "input-inject" && cfg!(feature = "input-inject"))
 }
 
 fn row_method(id: &str) -> Option<&'static str> {
