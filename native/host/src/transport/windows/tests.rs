@@ -653,3 +653,504 @@ fn ws1a_smb_loopback_remote_client_rejected_differential() {
         );
     }
 }
+
+use super::pool::PipePoolListener;
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
+use windows::Win32::Storage::FileSystem::FILE_SHARE_NONE;
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+};
+use windows::Win32::System::Pipes::{
+    CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
+
+fn try_create_raw_pipe(pipe_name: &str, first: bool, max_instances: u32) -> Result<(), u32> {
+    let w = wide(pipe_name);
+    let mut open_mode = FILE_FLAG_OVERLAPPED | PIPE_ACCESS_DUPLEX;
+    if first {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    let h = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(w.as_ptr()),
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            max_instances,
+            PIPE_BUFFER_BYTES,
+            PIPE_BUFFER_BYTES,
+            0,
+            None,
+        )
+    };
+    if h == windows::Win32::Foundation::INVALID_HANDLE_VALUE {
+        Err(unsafe { GetLastError().0 })
+    } else {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        Ok(())
+    }
+}
+
+fn try_open_raw_client(pipe_name: &str) -> Result<OwnedHandle, u32> {
+    let w = wide(pipe_name);
+    let res = unsafe {
+        CreateFileW(
+            PCWSTR(w.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    };
+    match res {
+        Ok(h) => Ok(OwnedHandle::new(h)),
+        Err(e) => Err(e.code().0 as u32 & 0xFFFF),
+    }
+}
+
+#[test]
+fn ws1a_pool_48_rejects_squatter_and_rearms_across_500_cycles() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let pname = unique_test_pipe("pool500");
+    let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+    assert_eq!(listener.open_handle_count(), PIPE_POOL as usize);
+
+    // NC-12a: squatter fails (FIRST_PIPE_INSTANCE -> 5 ERROR_ACCESS_DENIED, ordinary -> 231 ERROR_PIPE_BUSY)
+    assert_eq!(
+        try_create_raw_pipe(&pname, true, PIPE_POOL),
+        Err(ERROR_ACCESS_DENIED.0)
+    );
+    assert_eq!(
+        try_create_raw_pipe(&pname, false, PIPE_POOL),
+        Err(ERROR_PIPE_BUSY.0)
+    );
+
+    // NC-12b: 500 connect/disconnect cycles (half write+read reply, half send header+abrupt close)
+    let pname_c = pname.clone();
+    let cli_th = std::thread::spawn(move || {
+        for i in 0..500u32 {
+            // Retry briefly if all 48 instances are momentarily busy re-arming (R2-C-08).
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let ch = loop {
+                match try_open_raw_client(&pname_c) {
+                    Ok(h) => break h,
+                    Err(e) if e == ERROR_PIPE_BUSY.0 && Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("client open failed at iter {i}: err={e}"),
+                }
+            };
+            let tag = if i % 2 == 0 { b"EVEN" } else { b"ABRT" };
+            write_all_sync_handle(ch.raw(), tag);
+            if i % 2 == 0 {
+                let mut ack = [0u8; 2];
+                let n = read_all_sync_handle(ch.raw(), &mut ack);
+                assert_eq!(&ack[..n], b"OK");
+            }
+            drop(ch);
+        }
+    });
+    for _ in 0..500u32 {
+        let mut s = listener.accept().unwrap();
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).unwrap();
+        if &b == b"EVEN" {
+            s.write_all(b"OK").unwrap();
+        }
+        s.shutdown(std::net::Shutdown::Both).unwrap();
+    }
+    cli_th.join().unwrap();
+
+    // Wait briefly for last Closing entries to finish draining and re-arm
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(listener.open_handle_count(), PIPE_POOL as usize);
+    assert_eq!(
+        try_create_raw_pipe(&pname, true, PIPE_POOL),
+        Err(ERROR_ACCESS_DENIED.0)
+    );
+    assert_eq!(
+        try_create_raw_pipe(&pname, false, PIPE_POOL),
+        Err(ERROR_PIPE_BUSY.0)
+    );
+
+    // I-3 / NC-12c: holding an old clone keeps its handle InUse and prevents premature re-arm;
+    // dropping only one clone leaves the handle open, and `shutdown` only cancels that connection.
+    let cli_hold = open_client_handle(&pname, 0);
+    let s_hold = listener.accept().unwrap();
+    let s_clone = s_hold.try_clone().unwrap();
+    drop(s_hold);
+    // Clone still held: shutdown does not close or re-arm; 48 instances remain busy.
+    s_clone.shutdown(std::net::Shutdown::Both).unwrap();
+    assert_eq!(listener.open_handle_count(), PIPE_POOL as usize);
+    assert_eq!(
+        try_create_raw_pipe(&pname, false, PIPE_POOL),
+        Err(ERROR_PIPE_BUSY.0)
+    );
+    drop(s_clone);
+    drop(cli_hold);
+
+    listener.stop(&mut lock);
+    drop(listener);
+    drop(lock);
+    assert_eq!(
+        try_open_raw_client(&pname).err(),
+        Some(ERROR_FILE_NOT_FOUND.0)
+    );
+}
+
+#[test]
+fn ws1a_t_shut_1_to_4_and_6_parking_and_endpoint_ordering() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let tmp = std::env::temp_dir().join(format!("monio-tshut-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let ep = tmp.join("host.endpoint");
+
+    // T-SHUT-3: idle pool shutdown removes name and closes all 48 handles
+    {
+        let p_idle = unique_test_pipe("tshut3");
+        let (listener, mut lock) = PipePoolListener::bind(&p_idle, &sddl, PIPE_POOL, None).unwrap();
+        std::fs::write(&ep, p_idle.as_bytes()).unwrap();
+        lock.set_endpoint_path(ep.clone());
+        let t0 = Instant::now();
+        listener.stop(&mut lock);
+        drop(listener);
+        drop(lock);
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert!(!ep.exists());
+        assert_eq!(
+            try_open_raw_client(&p_idle).err(),
+            Some(ERROR_FILE_NOT_FOUND.0)
+        );
+    }
+
+    // T-SHUT-1 + T-SHUT-2 + T-SHUT-4: in-use approval stream survives stop, endpoint removed before
+    // parked handles close, squatter never succeeds while endpoint exists, new host starts in same dir.
+    let p_main = unique_test_pipe("tshut1");
+    let (listener, mut lock) = PipePoolListener::bind(&p_main, &sddl, PIPE_POOL, None).unwrap();
+    std::fs::write(&ep, p_main.as_bytes()).unwrap();
+    lock.set_endpoint_path(ep.clone());
+    let core_ref = lock.core().clone();
+
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        clients.push(open_client_handle(&p_main, 0));
+    }
+    let mut active_streams = Vec::new();
+    for _ in 0..8 {
+        active_streams.push(listener.accept().unwrap());
+    }
+    // 1 blocked "approval" stream kept alive past shutdown
+    let cli_blocked = open_client_handle(&p_main, 0);
+    let stream_blocked = listener.accept().unwrap();
+
+    // T-SHUT-6: put 7 streams into Closing (unread reply, client keeps pipe open)
+    for mut s in active_streams.drain(..7) {
+        let _ = s.write_all(b"UNREAD");
+        drop(s);
+    }
+    active_streams.clear();
+    drop(clients);
+
+    // T-SHUT-4: race squatter while endpoint file still exists during stop
+    let p_race = p_main.clone();
+    let ep_race = ep.clone();
+    let stop_race = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sr2 = stop_race.clone();
+    let squatter_th = std::thread::spawn(move || {
+        while !sr2.load(Ordering::SeqCst) {
+            let r_first = try_create_raw_pipe(&p_race, true, PIPE_POOL);
+            let r_ord = try_create_raw_pipe(&p_race, false, PIPE_POOL);
+            if ep_race.exists() {
+                assert!(
+                    r_first.is_err(),
+                    "FIRST_PIPE_INSTANCE succeeded while endpoint existed"
+                );
+                assert!(
+                    r_ord.is_err(),
+                    "ordinary create succeeded while endpoint existed"
+                );
+            }
+        }
+    });
+
+    let t0 = Instant::now();
+    listener.stop(&mut lock);
+    drop(listener);
+    // Keep lock until blocked handler simulates approval delay, then drop lock:
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    drop(lock);
+    stop_race.store(true, Ordering::SeqCst);
+    squatter_th.join().unwrap();
+
+    assert!(!ep.exists());
+    // T-SHUT-1: blocked stream is still the sole open handle (47 parked closed, 1 in-use intact)
+    assert_eq!(core_ref.open_handle_count(), 1);
+    assert!(stream_blocked.shutdown(std::net::Shutdown::Both).is_ok());
+
+    // T-SHUT-2: new pool starts in same dir before blocked handler drops
+    let p_new = unique_test_pipe("tshut2");
+    let (l2, mut lock2) = PipePoolListener::bind(&p_new, &sddl, PIPE_POOL, None).unwrap();
+    let c_new = open_client_handle(&p_new, 0);
+    let _s_new = l2.accept().unwrap();
+    drop(c_new);
+    drop(_s_new);
+    l2.stop(&mut lock2);
+    drop(l2);
+    drop(lock2);
+
+    // Now blocked approval finishes and drops stream_blocked -> open_handle_count reaches 0
+    drop(stream_blocked);
+    drop(cli_blocked);
+    assert_eq!(core_ref.open_handle_count(), 0);
+
+    // T-SHUT-4p positive control: a 47-of-48 pool MUST allow ordinary create with nMaxInstances=48
+    let p_47 = unique_test_pipe("tshut4p");
+    let (l47, mut lock47) = PipePoolListener::bind_with_max(&p_47, &sddl, 47, 48, None).unwrap();
+    assert_eq!(try_create_raw_pipe(&p_47, false, 48), Ok(()));
+    l47.stop(&mut lock47);
+    drop(l47);
+    drop(lock47);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ws1a_q01_failed_start_stops_pool_and_closes_all_48() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let tmp = std::env::temp_dir().join(format!("monio-q01-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // T-SHUT-5: failed start after publishing endpoint stops pool, removes file, closes 48 handles
+    {
+        let pname = unique_test_pipe("tshut5");
+        let ep = tmp.join("ep5.json");
+        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        std::fs::write(&ep, b"{\"pipe\":\"test\"}").unwrap();
+        lock.set_endpoint_path(ep.clone());
+        let core_ref = lock.core().clone();
+
+        // Simulate start() returning Err after bind + endpoint publish (no listener.stop called!)
+        drop(listener);
+        drop(lock);
+        assert!(!ep.exists(), "endpoint removed by PoolLock::drop");
+        assert_eq!(core_ref.open_handle_count(), 0, "all 48 handles closed");
+        assert_eq!(
+            try_open_raw_client(&pname).err(),
+            Some(ERROR_FILE_NOT_FOUND.0)
+        );
+    }
+
+    // T-SHUT-5a: client connects between endpoint publish and failure -> gets EOF within 1s, 48 closed
+    {
+        let pname = unique_test_pipe("tshut5a");
+        let ep = tmp.join("ep5a.json");
+        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        std::fs::write(&ep, b"{\"pipe\":\"test\"}").unwrap();
+        lock.set_endpoint_path(ep.clone());
+        let core_ref = lock.core().clone();
+
+        let cli = open_client_handle(&pname, 0);
+        // Drop listener (carrying un-accepted or queued stream) + lock without calling stop()
+        drop(listener);
+        let t0 = Instant::now();
+        drop(lock);
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(core_ref.open_handle_count(), 0);
+        let mut buf = [0u8; 16];
+        let mut n = 0u32;
+        let rr = unsafe {
+            windows::Win32::Storage::FileSystem::ReadFile(
+                cli.raw(),
+                Some(&mut buf),
+                Some(&mut n),
+                None,
+            )
+        };
+        // Per review 14 §3 note 3: disconnected client observes EOF (0) or 109/233
+        if rr.is_ok() {
+            assert_eq!(n, 0);
+        } else {
+            let e = unsafe { GetLastError().0 };
+            assert!(e == 109 || e == 233, "unexpected read error {e}");
+        }
+        drop(cli);
+    }
+
+    // T-SHUT-5c negative control: skipping stop in PoolLock::drop leaks 48 handles & keeps thread alive
+    {
+        let pname = unique_test_pipe("tshut5c");
+        let ep = tmp.join("ep5c.json");
+        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        std::fs::write(&ep, b"{\"pipe\":\"test\"}").unwrap();
+        lock.set_endpoint_path(ep.clone());
+        lock.set_test_skip_stop_on_drop(true);
+        let leaked_th = lock.test_take_thread();
+        let core_ref = lock.core().clone();
+        drop(listener);
+        drop(lock);
+        // Observe the leak that T-SHUT-5 catches: 48 handles still open, thread still running, pipe still opens!
+        assert_eq!(core_ref.open_handle_count(), PIPE_POOL as usize);
+        assert!(leaked_th.as_ref().is_some_and(|t| !t.is_finished()));
+        assert!(try_open_raw_client(&pname).is_ok());
+        // Clean up the intentionally leaked pool before returning from test.
+        core_ref.test_force_stop_and_release(leaked_th);
+        assert_eq!(core_ref.open_handle_count(), 0);
+    }
+
+    // T-SHUT-5d: endpoint held open without FILE_SHARE_DELETE -> handles still close, no hang
+    {
+        let pname = unique_test_pipe("tshut5d");
+        let ep = tmp.join("ep5d.json");
+        std::fs::write(&ep, b"{\"pipe\":\"locked\"}").unwrap();
+        let w_ep = super::wide(ep.to_str().unwrap());
+        let ep_lock = unsafe {
+            CreateFileW(
+                PCWSTR(w_ep.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_NONE, // prevents deletion!
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .unwrap()
+        };
+        let ep_lock = OwnedHandle::new(ep_lock);
+        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        lock.set_endpoint_path(ep.clone());
+        let core_ref = lock.core().clone();
+        let t0 = Instant::now();
+        drop(listener);
+        drop(lock);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_eq!(core_ref.open_handle_count(), 0);
+        assert!(
+            ep.exists(),
+            "undeletable file remained as expected exception"
+        );
+        drop(ep_lock);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ws1a_t_close_1_and_6_pooled_nonblocking_drain_and_200_final_replies() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let pname = unique_test_pipe("tclose16");
+    let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+
+    // T-CLOSE-1: 200 final error replies delivered cleanly before disconnect/re-arm
+    let pname_c1 = pname.clone();
+    let cli_th = std::thread::spawn(move || {
+        for i in 0..200u32 {
+            let ch = open_client_handle(&pname_c1, 0);
+            write_all_sync_handle(ch.raw(), b"\x00\x00\x00\x01");
+            let mut buf = [0u8; 32];
+            let n = read_all_sync_handle(ch.raw(), &mut buf);
+            let want = format!("ERR-{i:03}");
+            assert_eq!(&buf[..n], want.as_bytes(), "lost reply on iter {i}");
+        }
+    });
+    for i in 0..200u32 {
+        let mut s = listener.accept().unwrap();
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).unwrap();
+        let msg = format!("ERR-{i:03}");
+        s.write_all(msg.as_bytes()).unwrap();
+        s.shutdown(std::net::Shutdown::Both).unwrap();
+    }
+    cli_th.join().unwrap();
+
+    // T-CLOSE-6: 30 clients never read and never close; 10 subsequent normal clients succeed < 1 s
+    let mut stalled_clients = Vec::new();
+    for _ in 0..30 {
+        stalled_clients.push(open_client_handle(&pname, 0));
+    }
+    for _ in 0..30 {
+        let mut s = listener.accept().unwrap();
+        s.write_all(b"UNREAD-FATAL-REPLY").unwrap();
+        s.shutdown(std::net::Shutdown::Both).unwrap();
+        // drop `s` -> moves into Closing (30 instances draining in parallel over 250 ms)
+    }
+
+    let t0 = Instant::now();
+    for j in 0..10u32 {
+        let ch = open_client_handle(&pname, 0);
+        let mut s = listener.accept().unwrap();
+        let msg = format!("FAST-{j}");
+        s.write_all(msg.as_bytes()).unwrap();
+        s.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(s);
+        let mut buf = vec![0u8; msg.len()];
+        let n = read_all_sync_handle(ch.raw(), &mut buf);
+        assert_eq!(&buf[..n], msg.as_bytes());
+        drop(ch);
+    }
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "30 stalled closings blocked normal clients for {:?}",
+        t0.elapsed()
+    );
+
+    drop(stalled_clients);
+    listener.stop(&mut lock);
+    drop(listener);
+    drop(lock);
+}
+
+/// P-02 SSH Session 0 server role (marked #[ignore] because plain cargo test has only one logon).
+#[ignore = "needs two SSH logons"]
+#[test]
+fn two_logon_server() {
+    let pipe_name = std::env::var("MONIO_TWO_LOGON_PIPE").expect("MONIO_TWO_LOGON_PIPE");
+    let mode = std::env::var("MONIO_TWO_LOGON_MODE").unwrap_or_else(|_| "normal".into());
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = if let Some(other_logon) = mode.strip_prefix("widened:") {
+        format!(
+            "O:{}D:P(A;;0x0012019F;;;{})(A;;0x0012019F;;;{})(A;;RC;;;OW)S:(ML;;NWNR;;;ME)",
+            facts.user_sid, facts.logon_sid, other_logon
+        )
+    } else {
+        build_pipe_sddl(&facts)
+    };
+    println!(
+        "two_logon_server user={} logon={} session={} mode={}",
+        facts.user_sid, facts.logon_sid, facts.session_id, mode
+    );
+    let (listener, mut lock) = PipePoolListener::bind(&pipe_name, &sddl, PIPE_POOL, None).unwrap();
+    let mut s = listener.accept().unwrap();
+    let res = admit_with_facts(&mut s, Instant::now() + Duration::from_secs(5), &facts);
+    println!("two_logon_server admit={res:?}");
+    listener.stop(&mut lock);
+}
+
+/// P-02 SSH Session 0 client role (marked #[ignore] because plain cargo test has only one logon).
+#[ignore = "needs two SSH logons"]
+#[test]
+fn two_logon_client() {
+    let pipe_name = std::env::var("MONIO_TWO_LOGON_PIPE").expect("MONIO_TWO_LOGON_PIPE");
+    let facts = host_facts_from_current_process().unwrap();
+    println!(
+        "two_logon_client user={} logon={} session={}",
+        facts.user_sid, facts.logon_sid, facts.session_id
+    );
+    match try_open_raw_client(&pipe_name) {
+        Ok(h) => {
+            write_all_sync_handle(h.raw(), b"\x00\x00\x00\x01");
+            println!("two_logon_client open=OK");
+        }
+        Err(e) => {
+            println!("two_logon_client open=ERR({e})");
+        }
+    }
+}

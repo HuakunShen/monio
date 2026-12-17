@@ -1,8 +1,9 @@
 #![allow(unsafe_op_in_unsafe_fn)]
-// W-S1a H17c-independent building blocks; wired into production transport after H17c completes.
+// W-S1a H17c-independent + pool-parking building blocks; wired into production transport in W-S1a/b.
 #![allow(dead_code)]
 pub(crate) mod admit;
 pub(crate) mod pipe;
+pub(crate) mod pool;
 pub(crate) mod security;
 
 #[cfg(test)]

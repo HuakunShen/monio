@@ -1,4 +1,5 @@
 use super::OwnedHandle;
+use super::pool::{PoolCore, TrackedPipeHandle};
 use super::security::create_non_inheritable_event;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,8 +22,36 @@ pub(crate) const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 /// Per-chunk overlapped write size (16 KiB) per v0.3/01 §3.2.
 pub(crate) const MAX_WRITE_CHUNK: usize = 16 * 1024;
 
+enum PipeSlotHandle {
+    Standalone(OwnedHandle),
+    Pooled {
+        handle: Option<TrackedPipeHandle>,
+        slot: usize,
+        pool: Arc<PoolCore>,
+    },
+}
+
+impl PipeSlotHandle {
+    fn raw(&self) -> HANDLE {
+        match self {
+            Self::Standalone(h) => h.raw(),
+            Self::Pooled { handle, .. } => handle.as_ref().expect("pipe handle present").raw(),
+        }
+    }
+}
+
+impl Drop for PipeSlotHandle {
+    fn drop(&mut self) {
+        if let Self::Pooled { handle, slot, pool } = self
+            && let Some(h) = handle.take()
+        {
+            pool.return_handle(*slot, h);
+        }
+    }
+}
+
 struct Inner {
-    handle: OwnedHandle,
+    handle: PipeSlotHandle,
     closed: AtomicBool,
     closed_event: OwnedHandle,
     prefix: Mutex<Option<(usize, [u8; 4])>>,
@@ -31,12 +60,9 @@ struct Inner {
     client_token: Mutex<Option<OwnedHandle>>,
 }
 
-/// Standalone non-pooled overlapped named pipe stream with `closed_event` + `CancelIoEx`
-/// cancellation and 16 KiB chunked write timeouts.
-///
-/// NOTE: 48-instance pool parking and shutdown (`Lock` + `Stopping`/`Released`) are NOT wired here
-/// and remain blocked on probe `H17c`. Dropping the last clone of this standalone stream closes
-/// its `OwnedHandle`.
+/// Overlapped named pipe stream with `closed_event` + `CancelIoEx` cancellation and
+/// 16 KiB chunked write timeouts. When created via `new_pooled`, the last clone returns the
+/// pipe handle to `PoolCore` for 250 ms closing drain / H17c Mode A parking / re-arming.
 #[derive(Clone)]
 pub(crate) struct PipeStream {
     inner: Arc<Inner>,
@@ -47,7 +73,7 @@ impl PipeStream {
         let closed_event = create_non_inheritable_event(true, false)?;
         Ok(Self {
             inner: Arc::new(Inner {
-                handle,
+                handle: PipeSlotHandle::Standalone(handle),
                 closed: AtomicBool::new(false),
                 closed_event,
                 prefix: Mutex::new(None),
@@ -56,6 +82,29 @@ impl PipeStream {
                 client_token: Mutex::new(None),
             }),
         })
+    }
+
+    pub(crate) fn new_pooled_with_event(
+        handle: TrackedPipeHandle,
+        slot: usize,
+        pool: Arc<PoolCore>,
+        closed_event: OwnedHandle,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                handle: PipeSlotHandle::Pooled {
+                    handle: Some(handle),
+                    slot,
+                    pool,
+                },
+                closed: AtomicBool::new(false),
+                closed_event,
+                prefix: Mutex::new(None),
+                write_timeout: Mutex::new(None),
+                read_timeout: Mutex::new(None),
+                client_token: Mutex::new(None),
+            }),
+        }
     }
 
     pub(crate) fn handle(&self) -> HANDLE {
