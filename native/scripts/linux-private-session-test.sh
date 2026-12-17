@@ -21,7 +21,7 @@ if [ "${1:-}" != __inside ]; then
   trap 'rm -rf -- "$TP"' EXIT
   rc=0
   timeout -k 10 "${MLP_TEST_TIMEOUT:-1500}" bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run \
-    --tmpfs /home --bind "$TP" "$TP" --unshare-pid --unshare-net --unshare-ipc --unshare-uts \
+    --tmpfs /home --bind "$TP" "$TP" --unshare-pid --as-pid-1 --unshare-net --unshare-ipc --unshare-uts \
     --die-with-parent --new-session -- \
     /usr/bin/env -i PATH=/usr/bin:/bin HOME="$TP/home" LANG=C.UTF-8 MLP_BASE="$TP/base" MLP_TEST_PRIV="$TP" \
     /usr/bin/bash "$SELF" __inside || rc=$?
@@ -29,6 +29,8 @@ if [ "${1:-}" != __inside ]; then
 fi
 
 TP="$MLP_TEST_PRIV"
+# Marks this as the test's outer sandbox. The harness accepts its test-only binds only with this marker.
+: > "$TP/outer-sandbox"
 RUN_DIR="/run/user/$(id -u)"
 PASSN=0
 FAILN=0
@@ -171,9 +173,10 @@ reset_logs
 
 # D1b. GTK 4 client (zenity) under the default run: no connection to the decoy Wayland, bus, PipeWire, X or system bus.
 if command -v zenity > /dev/null; then
-  MLP_TIMEOUT=90 "$HARNESS" run -- zenity --info --timeout=2 --text=probe > "$TP/d1b.out" 2>&1 || true
+  # zenity exits 5 on its own timeout only after it has opened its window; a failed display gives 1.
+  MLP_TIMEOUT=90 "$HARNESS" run -- zenity --info --timeout=2 --text=probe > "$TP/d1b.out" 2>&1 && d1brc=0 || d1brc=$?
   sleep 0.5
-  if grep -q '^PASS Xvfb on :6' "$TP/d1b.out" && \
+  if [ "$d1brc" = 5 ] && grep -q '^PASS Xvfb on :6' "$TP/d1b.out" && \
      [ "$(accepts wayland)$(accepts bus)$(accepts pipewire)$(accepts x0)$(accepts x0abs)$(accepts sysbus)" = 000000 ]; then
     pass "D1b GTK4 zenity under the default run: harness ran, 0 accepts on decoy Wayland, bus, PipeWire, X0, system bus"
   else
@@ -327,10 +330,32 @@ exec 9>&-
 if grep -q '^PASS run finished' "$TP/d10.out" && ! grep -qx '9' "$TP/d10.out"; then pass "D10 inherited fd 9 is closed before the command"; else fail "D10 inherited fd 9 reached the command or the run did not finish"; fi
 grep -qx '1' "$TP/d10.out" && pass "D10 control: stdout is still open for the command" || fail "D10 control: stdout missing"
 
-# D11. Rejected inputs: outside Data2, test-only binds without the decoy flag, and binds other than /tmp and the runtime dir.
-MLP_BASE=/tmp/mlp-reject "$HARNESS" run -- /bin/true > /dev/null 2>&1 && fail "D11 MLP_BASE outside Data2 accepted" || pass "D11 MLP_BASE outside Data2 refused"
-MLP_TEST_EXTRA_BIND=/tmp "$HARNESS" run -- /bin/true > /dev/null 2>&1 && fail "D11 test bind without decoy flag accepted" || pass "D11 test bind without decoy flag refused"
-MLP_TEST_DECOY=1 MLP_TEST_EXTRA_BIND=/home "$HARNESS" run -- /bin/true > /dev/null 2>&1 && fail "D11 bind of /home accepted" || pass "D11 bind of /home refused"
+# D10b. The run token and the caller's PATH reach the command (review 13, N-CD-4 and N-CD-7). The token is then
+# visible to the on_exit scan; the PATH is the caller's, which the header now says.
+MARK_PATH="/usr/bin:/bin:/mlp-path-marker"
+env PATH="$MARK_PATH" "$HARNESS" run -- /bin/sh -c 'echo CMD_TOKEN=$MLP_RUN_TOKEN; echo CMD_PATH=$PATH' > "$TP/d10b.out" 2>&1 || true
+CMDTOK="$(grep -m1 '^CMD_TOKEN=' "$TP/d10b.out" | cut -d= -f2)"
+RUNTOK="$(run_token "$TP/d10b.out")"
+if [ -n "$CMDTOK" ] && [ "$CMDTOK" = "$RUNTOK" ]; then pass "D10b the run token reaches the command"; else fail "D10b command token '$CMDTOK' does not match run token '$RUNTOK'"; fi
+grep -qxF "CMD_PATH=$MARK_PATH" "$TP/d10b.out" && pass "D10b the command gets the caller's PATH" || fail "D10b command PATH differs from the caller's"
+
+# D11. Rejected inputs: outside Data2, test-only binds without the decoy flag or without the outer-sandbox marker,
+# binds other than /tmp and the runtime dir, and an invalid base in selftest (review 13, N-CD-6).
+MLP_BASE=/tmp/mlp-reject "$HARNESS" run -- /bin/true > "$TP/d11a.out" 2>&1 && fail "D11 MLP_BASE outside Data2 accepted" || grep -q 'MLP_BASE must be under' "$TP/d11a.out" && pass "D11 MLP_BASE outside Data2 refused"
+MLP_BASE=/tmp/mlp-reject "$HARNESS" selftest > "$TP/d11s.out" 2>&1 && fail "D11 selftest accepted MLP_BASE outside Data2" || grep -q 'MLP_BASE must be under' "$TP/d11s.out" && pass "D11 selftest validates MLP_BASE too"
+MLP_TEST_EXTRA_BIND=/tmp "$HARNESS" run -- /bin/true > "$TP/d11b.out" 2>&1 && fail "D11 test bind without decoy flag accepted" || grep -q 'needs MLP_TEST_DECOY=1' "$TP/d11b.out" && pass "D11 test bind without decoy flag refused"
+MLP_TEST_DECOY=1 MLP_TEST_EXTRA_BIND=/tmp MLP_TEST_PRIV="$TP/no-marker" "$HARNESS" run -- /bin/true > "$TP/d11c.out" 2>&1 && fail "D11 test bind without outer-sandbox marker accepted" || grep -q 'outer-sandbox' "$TP/d11c.out" && pass "D11 test bind without the outer-sandbox marker refused"
+MLP_TEST_DECOY=1 MLP_TEST_EXTRA_BIND=/home "$HARNESS" run -- /bin/true > "$TP/d11d.out" 2>&1 && fail "D11 bind of /home accepted" || grep -q 'may only name' "$TP/d11d.out" && pass "D11 bind of /home refused"
+
+# D11e. Control for the /home mask and the /var/snap mask (review 13, N-CD-1): the outer sandbox lists /var/snap
+# (a control only when the host has entries there), the session does not.
+OUTER_SNAP="$(ls -A /var/snap 2>/dev/null | wc -l)"
+"$HARNESS" run -- /bin/sh -c 'echo SNAP=$(ls -A /var/snap 2>/dev/null | wc -l); echo HOMEN=$(ls -A /home 2>/dev/null | wc -l)' > "$TP/d11e.out" 2>&1 || true
+if [ "$OUTER_SNAP" -ge 1 ]; then
+  if grep -qx 'SNAP=0' "$TP/d11e.out" && grep -qx 'HOMEN=0' "$TP/d11e.out"; then pass "D11e /var/snap and /home are empty inside the session (outer sandbox lists $OUTER_SNAP entries in /var/snap)"; else fail "D11e /var/snap or /home visible inside the session"; fi
+else
+  fail "D11e control: no entries in /var/snap on this host, so the mask is not shown"
+fi
 
 # D12. No input device node inside the session. Control: a plain bwrap that binds a stand-in node is seen by the probe.
 "$HARNESS" run -- /bin/sh -c 'for p in /dev/uinput /dev/input /dev/input/event0; do [ -e "$p" ] && echo "VISIBLE $p"; done; echo DEV_CHECK_DONE' > "$TP/d12.out" 2>&1 || true
@@ -383,12 +408,32 @@ sleep 0.3
 if grep -q '^REFUSED' "$TP/d15.out" && [ "$(accepts sysbus)" = 0 ]; then pass "D15 system bus socket is refused inside the session"; else fail "D15 system bus reachable: $(cat "$TP/d15.out" | tr '\n' ' ') accepts=$(accepts sysbus)"; fi
 reset_logs
 
-# D16. Harness internals refuse to run without their own markers: outside the sandbox, or without the start marker.
-mkdir -p "$TP/nomark/rt" && chmod 700 "$TP/nomark" "$TP/nomark/rt"
-"$HARNESS" __session "$TP/nomark" "$TP/nomark/rt" -- /bin/true > "$TP/d16a.out" 2>&1 && d16a=0 || d16a=$?
-MLP_IN_SANDBOX=1 "$HARNESS" __session "$TP/nomark" "$TP/nomark/rt" -- /bin/true > "$TP/d16b.out" 2>&1 && d16b=0 || d16b=$?
-if [ "$d16a" != 0 ] && grep -q 'outside the sandbox' "$TP/d16a.out"; then pass "D16 session refuses to start outside the sandbox"; else fail "D16 session started outside the sandbox"; fi
-if [ "$d16b" != 0 ] && grep -q 'no start marker' "$TP/d16b.out"; then pass "D16 session refuses to start without its start marker"; else fail "D16 session started without its marker"; fi
+# D16. Internal modes refuse outside the harness pid namespace (review 13, N-MF-1). This test sandbox runs with
+# --as-pid-1, so its pid 1 is the test shell, not bwrap: a direct call here must be refused, and must not touch the
+# bystander process or the decoy bus that the call is pointed at.
+mkdir -p "$TP/fakepriv/rt" && chmod 700 "$TP/fakepriv" "$TP/fakepriv/rt" && : > "$TP/fakepriv/session.ok"
+sleep 300 &
+BYSTANDER=$!
+reset_logs
+"$HARNESS" __session "$TP/fakepriv" "$TP/fakepriv/rt" -- /bin/true > "$TP/d16a.out" 2>&1 && d16a=0 || d16a=$?
+MLP_IN_SANDBOX=1 "$HARNESS" __session "$TP/fakepriv" "$TP/fakepriv/rt" -- /bin/true > "$TP/d16b.out" 2>&1 && d16b=0 || d16b=$?
+DBUS_SESSION_BUS_ADDRESS="unix:path=$RUN_DIR/bus" DISPLAY=:0 "$HARNESS" __client "$TP/fakepriv" "$TP/fakepriv/rt" :0 -- /bin/true > "$TP/d16c.out" 2>&1 && d16c=0 || d16c=$?
+sleep 0.3
+if [ "$d16a" != 0 ] && grep -q 'not in the harness pid namespace' "$TP/d16a.out"; then pass "D16 session refuses a direct call outside the harness pid namespace"; else fail "D16 session direct call not refused: $(tr '\n' ' ' < "$TP/d16a.out")"; fi
+if [ "$d16b" != 0 ] && grep -q 'not in the harness pid namespace' "$TP/d16b.out"; then pass "D16 session refuses a direct call with MLP_IN_SANDBOX=1 outside the namespace"; else fail "D16 session direct call with MLP_IN_SANDBOX=1 not refused"; fi
+if [ "$d16c" != 0 ] && grep -q 'not in the harness pid namespace' "$TP/d16c.out" && [ "$(accepts bus)" = 0 ]; then pass "D16 client refuses a direct call and does not contact the bus it was given"; else fail "D16 client direct call: rc=$d16c bus accepts=$(accepts bus)"; fi
+if kill -0 "$BYSTANDER" 2> /dev/null; then pass "D16 bystander process survives the direct calls"; else fail "D16 bystander process was killed"; fi
+# Controls: inside a sandbox whose pid 1 is bwrap (as `run` makes), the same calls pass the pid check and fail later.
+bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --bind "$TP" "$TP" --unshare-pid --unshare-net \
+  --unshare-ipc --unshare-uts --die-with-parent --new-session -- /usr/bin/env -i PATH=/usr/bin:/bin MLP_IN_SANDBOX=1 \
+  MLP_BASE="$TP/base" "$HARNESS" __session "$TP/fakepriv" "$TP/fakepriv/rt" -- /bin/true > "$TP/d16ca.out" 2>&1 || true
+bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --bind "$TP" "$TP" --unshare-pid --unshare-net \
+  --unshare-ipc --unshare-uts --die-with-parent --new-session -- /usr/bin/env -i PATH=/usr/bin:/bin \
+  DBUS_SESSION_BUS_ADDRESS="unix:path=$RUN_DIR/bus" DISPLAY=:0 "$HARNESS" __client "$TP/fakepriv" "$TP/fakepriv/rt" :0 -- /bin/true > "$TP/d16cc.out" 2>&1 || true
+if grep -q 'guard refused the runtime dir' "$TP/d16ca.out" && ! grep -q 'not in the harness pid namespace' "$TP/d16ca.out"; then pass "D16 control: a session call under a bwrap pid 1 passes the pid check and stops at the later guard"; else fail "D16 control: session call under bwrap pid 1: $(tr '\n' ' ' < "$TP/d16ca.out")"; fi
+if grep -q 'session environment is not private' "$TP/d16cc.out" && ! grep -q 'not in the harness pid namespace' "$TP/d16cc.out"; then pass "D16 control: a client call under a bwrap pid 1 passes the pid check and stops at the environment check"; else fail "D16 control: client call under bwrap pid 1: $(tr '\n' ' ' < "$TP/d16cc.out")"; fi
+kill -KILL "$BYSTANDER" 2> /dev/null || true
+wait "$BYSTANDER" 2> /dev/null || true
 
 for name in "${!DPID[@]}"; do kill -KILL "${DPID[$name]}" 2>/dev/null || true; done
 echo "SUMMARY: $PASSN PASS, $FAILN FAIL"

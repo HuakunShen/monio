@@ -16,12 +16,20 @@
 # Variables: MLP_BASE (under /media/hk/Data2 and not under $HOME; default /media/hk/Data2/tmp), MLP_TIMEOUT
 # (seconds, default 600), MLP_KEEP (keep the temp dir, debugging only).
 # Test-only: MLP_TEST_DECOY=1 with MLP_TEST_EXTRA_BIND set to "/tmp" and/or "/run/user/UID" makes that path visible
-# inside the sandbox. Used only by linux-private-session-test.sh, inside its own sandbox.
+# inside the sandbox. Accepted only when MLP_TEST_PRIV names a directory holding the marker "outer-sandbox", which
+# linux-private-session-test.sh creates inside its own outer sandbox. `run` prints a banner while such binds are on.
+# Internal modes (__session, __client) refuse to run unless pid 1 of their pid namespace is bwrap, i.e. they were
+# started by `run`. Calling them by hand outside that sandbox is refused and touches nothing.
 # Residuals: the X socket and lock of the session sit in the sandbox /tmp (not on the host). On SIGKILL of the
 # run process the temp dir is not removed, but the sandbox and its processes are (bwrap --die-with-parent).
+# Routes the sandbox does not close (review 13, N-CD-1): unix sockets in other world-writable directories that
+# are not /home, /root, /var/snap, /run or /tmp (for example a socket file under /var/lib) stay reachable by
+# connect(). Use an outer sandbox for code you do not trust.
+# PATH: the harness's own tools use /usr/bin:/bin. The command gets the caller's PATH (carried as MLP_CALLER_PATH
+# across the inner modes). That PATH may name /home entries; it is not a security boundary.
 set -euo pipefail
 
-CALLER_PATH="${PATH:-/usr/bin:/bin}"
+CALLER_PATH="${MLP_CALLER_PATH:-${PATH:-/usr/bin:/bin}}"
 CALLER_HOME="${HOME:-}"
 PATH=/usr/bin:/bin
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
@@ -82,6 +90,8 @@ validate_inputs() {
   local p
   for p in ${MLP_TEST_EXTRA_BIND:-}; do
     [ "${MLP_TEST_DECOY:-}" = 1 ] || { say FAIL "MLP_TEST_EXTRA_BIND needs MLP_TEST_DECOY=1"; exit 1; }
+    [ -n "${MLP_TEST_PRIV:-}" ] && [ -e "$MLP_TEST_PRIV/outer-sandbox" ] || \
+      { say FAIL "MLP_TEST_EXTRA_BIND is only for the test script's outer sandbox (no outer-sandbox marker)"; exit 1; }
     case "$p" in /tmp|"$LIVE_RT") ;; *) say FAIL "MLP_TEST_EXTRA_BIND may only name /tmp or $LIVE_RT"; exit 1 ;; esac
   done
 }
@@ -106,8 +116,12 @@ guard_runtime_dir() {
   [ "$mode" = 700 ] || { echo "mode $mode, want 700: $rt"; return 1; }
   [ "$(stat -c %u -- "$rt")" = "$LIVE_UID" ] || { echo "not owned by uid $LIVE_UID: $rt"; return 1; }
   [ "${#real}" -le 90 ] || { echo "path too long for a unix socket: ${#real} bytes"; return 1; }
-  for n in wayland-0 wayland-1 pipewire-0 bus; do
-    if [ -e "$rt/$n" ] || [ -L "$rt/$n" ]; then echo "live-named entry present: $rt/$n"; return 1; fi
+  local e
+  for e in "$rt"/* "$rt"/.[!.]*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    case "${e##*/}" in
+      wayland-*|pipewire-*|pulse|bus|dbus-*) echo "live-named entry present: $e"; return 1 ;;
+    esac
   done
 }
 
@@ -135,8 +149,8 @@ check_env_file() {
   if awk '/^(WAYLAND_DISPLAY|WAYLAND_SOCKET|PIPEWIRE_REMOTE|PULSE_SERVER|XDG_SESSION_ID|XDG_SESSION_TYPE)=/ { f = 1 } END { exit !f }' "$f"; then
     echo "forbidden variable set"; bad=1
   fi
-  if awk '!/^PATH=/ && (index($0, "/run/user/") || index($0, "/home/hk")) { f = 1 } END { exit !f }' "$f"; then
-    echo "live runtime path or /home/hk in environment"; bad=1
+  if awk '!/^(PATH|MLP_CALLER_PATH)=/ && (index($0, "/run/user/") || index($0, "/home/")) { f = 1 } END { exit !f }' "$f"; then
+    echo "live runtime path or a /home/ path in environment"; bad=1
   fi
   grep -Fxq "XDG_RUNTIME_DIR=$rt" "$f" || { echo "XDG_RUNTIME_DIR is not the private dir"; bad=1; }
   grep -Fxq "XAUTHORITY=$priv/xauth" "$f" || { echo "XAUTHORITY is not the private cookie"; bad=1; }
@@ -157,7 +171,8 @@ check_env_file() {
 
 # The one environment every child gets. An allow-list only: nothing from the owner's session is inherited.
 build_session_env() {
-  SENV=(PATH="$CALLER_PATH" LANG=C.UTF-8 HOME="$PRIV/home" TMPDIR="$PRIV/tmp"
+  # MLP_CALLER_PATH carries the caller's PATH across the inner modes, which set their own PATH (SR-CD-7).
+  SENV=(PATH="$CALLER_PATH" MLP_CALLER_PATH="$CALLER_PATH" LANG=C.UTF-8 HOME="$PRIV/home" TMPDIR="$PRIV/tmp"
     XDG_RUNTIME_DIR="$RT" XDG_CONFIG_HOME="$PRIV/config" XDG_CACHE_HOME="$PRIV/cache" XDG_DATA_HOME="$PRIV/data"
     GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb XAUTHORITY="$PRIV/xauth" MLP_BASE="$BASE"
     DBUS_SYSTEM_BUS_ADDRESS="unix:path=$RT/no-system-bus")
@@ -213,6 +228,7 @@ cleanup_groups() {
 selftest() {
   set -m
   FAILS=0
+  validate_inputs
   make_priv
   X_TMP="$PRIV/xt"
   mkdir -m 700 "$X_TMP" "$X_TMP/.X11-unix"
@@ -307,7 +323,8 @@ start_xvfb() {
   for n in $(seq 600 699); do
     display_free "$n" && check_display_number "$n" || continue
     rm -f -- "$PRIV/xauth"
-    xauth -f "$PRIV/xauth" add ":$n" . "$cookie" || return 1
+    # The cookie goes in on stdin, not in argv, so it does not show in the process list.
+    printf 'add :%s . %s\n' "$n" "$cookie" | xauth -f "$PRIV/xauth" source - 2> /dev/null || return 1
     /usr/bin/env -i PATH=/usr/bin:/bin HOME="$PRIV/home" TMPDIR="$PRIV/tmp" XDG_RUNTIME_DIR="$RT" \
       /usr/bin/Xvfb ":$n" -auth "$PRIV/xauth" -nolisten tcp -extension GLX -screen 0 1280x1024x24 > "$PRIV/xvfb.$n.log" 2>&1 &
     XPID=$!
@@ -321,23 +338,23 @@ start_xvfb() {
       say PASS "Xvfb on :$n (pid $XPID, reserved range 600-699)"
       return 0
     fi
+    # A server that is alive but does not answer is killed, not waited for.
+    kill -TERM "$XPID" 2>/dev/null || true
     wait "$XPID" 2>/dev/null || true
   done
   return 1
 }
 
-# Inside the sandbox: kill every other process of this pid namespace.
-kill_ns_others() {
-  local d pid
-  for d in /proc/[0-9]*; do
-    pid="${d#/proc/}"
-    if [ "$pid" = "$$" ] || [ "$pid" = 1 ]; then continue; fi
-    kill -KILL "$pid" 2>/dev/null || true
-  done
+# Internal modes only run as the children of `run`: pid 1 of their pid namespace is the bwrap reaper. Outside it
+# (a manual call on the host) they would act on the owner's processes, so they refuse before anything else.
+# Nothing is killed here: when the session exits, the reaper exits and the kernel removes the whole namespace.
+require_private_pid_ns() {
+  [ "$(cat /proc/1/comm 2> /dev/null || true)" = bwrap ] || { say FAIL "not in the harness pid namespace (pid 1 is not bwrap); refused"; exit 1; }
 }
 
 # Runs inside bwrap. Args: PRIV RT -- [cmd...]
 session() {
+  require_private_pid_ns
   PRIV="$1"; RT="$2"; shift 2
   [ "${1:-}" = -- ] && shift
   ulimit -c 0 2> /dev/null || true
@@ -356,12 +373,12 @@ session() {
   else
     say FAIL "Xvfb socket or lock left behind"; rc=1
   fi
-  kill_ns_others
   exit "$rc"
 }
 
 # Runs inside dbus-run-session. Args: PRIV RT DISPLAY -- [cmd...]
 client() {
+  require_private_pid_ns
   PRIV="$1"; RT="$2"; XDISPLAY="$3"; shift 3
   [ "${1:-}" = -- ] && shift
   close_extra_fds
@@ -378,7 +395,10 @@ client() {
   if printf '%s' "$owners" | grep -q 'boolean false'; then say PASS "D-Bus NameHasOwner portal: false"; else say FAIL "D-Bus NameHasOwner portal: $owners"; bad=1; fi
   activatable="$(as_probe dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListActivatableNames 2>&1 || true)"
   # The bus lists its own name (org.freedesktop.DBus) as activatable; every other name is a service it could start.
-  if printf '%s\n' "$activatable" | grep 'string "' | grep -qv 'string "org.freedesktop.DBus"'; then say FAIL "private bus lists activatable services"; bad=1; else say PASS "private bus has no activatable services"; fi
+  # A failed call is not a pass: the reply must be an array.
+  if ! printf '%s\n' "$activatable" | grep -q 'array \['; then say FAIL "ListActivatableNames gave no reply: $activatable"; bad=1
+  elif printf '%s\n' "$activatable" | grep 'string "' | grep -qv 'string "org.freedesktop.DBus"'; then say FAIL "private bus lists activatable services"; bad=1
+  else say PASS "private bus has no activatable services"; fi
   if as_probe xdpyinfo -display "$XDISPLAY" > /dev/null 2>&1; then say PASS "private X display $XDISPLAY answers"; else say FAIL "private X display $XDISPLAY does not answer"; bad=1; fi
   [ "$bad" = 0 ] || exit 1
   if [ $# -gt 0 ]; then
@@ -390,11 +410,14 @@ client() {
 
 on_exit() {
   local rc=$? g left
+  # A second signal during cleanup must not cut it short (review 13, N-CD-3).
+  trap '' INT TERM HUP
   trap - EXIT
   for g in ${PGIDS[@]+"${PGIDS[@]}"}; do kill -TERM -- "-$g" 2>/dev/null || true; done
   sleep 0.5
   for g in ${PGIDS[@]+"${PGIDS[@]}"}; do kill -KILL -- "-$g" 2>/dev/null || true; done
   for g in ${PGIDS[@]+"${PGIDS[@]}"}; do wait "$g" 2>/dev/null || true; done
+  PGIDS=()
   left="$(token_pids "$RUN_TOKEN" | tr '\n' ' ')"
   if [ -n "$left" ]; then
     say FAIL "leftover processes with the run token, killed: $left"
@@ -403,7 +426,7 @@ on_exit() {
   else
     say PASS "no leftover process with the run token"
   fi
-  if [ -n "$PRIV" ] && [ -d "$PRIV" ] && [ -z "${MLP_KEEP:-}" ]; then rm -rf -- "$PRIV"; fi
+  if [ -n "$PRIV" ] && [ -d "$PRIV" ] && [ -z "${MLP_KEEP:-}" ]; then rm -rf -- "$PRIV" || true; fi
   if [ -n "$PRIV" ] && [ -e "$PRIV" ] && [ -z "${MLP_KEEP:-}" ]; then
     say FAIL "temp dir not removed: $PRIV"; rc=1
   elif [ -n "$PRIV" ] && [ -z "${MLP_KEEP:-}" ]; then
@@ -432,8 +455,13 @@ run_session() {
   XDISPLAY=""
   BUS_ADDR=""
   build_session_env
-  local bw=(bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run)
+  local bw=(bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --tmpfs /home)
   local p
+  [ -d /root ] && bw+=(--tmpfs /root)
+  [ -d /var/snap ] && bw+=(--tmpfs /var/snap)
+  if [ -n "${MLP_TEST_EXTRA_BIND:-}" ]; then
+    echo "WARNING test binds active (MLP_TEST_EXTRA_BIND=$MLP_TEST_EXTRA_BIND): not a production run"
+  fi
   for p in ${MLP_TEST_EXTRA_BIND:-}; do bw+=(--bind "$p" "$p"); done
   if [ -n "$CALLER_HOME" ] && [ -d "$CALLER_HOME" ]; then bw+=(--tmpfs "$CALLER_HOME"); fi
   bw+=(--bind "$PRIV" "$PRIV" --unshare-pid --unshare-net --unshare-ipc --unshare-uts --die-with-parent --new-session)
