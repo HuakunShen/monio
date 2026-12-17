@@ -1,3 +1,4 @@
+use crate::options::HostOptions;
 use monio_native_core::capture::{Hub, Provider};
 use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_core::permissions::{PermissionProbe, SyntheticProbe};
@@ -210,7 +211,18 @@ fn bind_private(
     Ok(listener)
 }
 
+/// Starts a host with default [`HostOptions`].
 pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<RunningHost> {
+    start_with(cfg, provider, HostOptions::default())
+}
+
+/// Starts a host. `opts` is checked before any file, socket or thread is created.
+pub fn start_with(
+    cfg: HostConfig,
+    provider: Arc<dyn Provider>,
+    opts: HostOptions,
+) -> std::io::Result<RunningHost> {
+    let HostOptions {} = opts; // exhaustive: a new field does not compile until it is handled here
     secure_dir(&cfg.runtime_dir)?;
     let socket = cfg.runtime_dir.join("host.sock");
     if socket.as_os_str().len() > MAX_SOCKET_PATH {
