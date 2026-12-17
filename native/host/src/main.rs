@@ -5,6 +5,8 @@
 //!   [--input-helper PATH]   group `input-control`: REAL background input via swift `monio-input-helper`
 //!   [--token-fd N] [--no-parent-watch]: with --token-fd the host exits cleanly when its parent (the embedder)
 //!   dies (unix, polled every 500 ms); --no-parent-watch disables that for debugging.
+//!   [--exit-when-parent-dies]: the same parent watch WITHOUT a token fd (tests and wrapper scripts); default off.
+//!   SIGTERM and SIGINT run the graceful shutdown (recordings finalized, locks, socket and token removed), exit 0.
 //!   group `record` (cargo feature `record`): [--record-provider synthetic] [--recordings-dir ABS_DIR]
 //!   [--record-max-seconds N] [--record-max-bytes N] [--record-min-free-bytes N] [--record-indicator stderr|none].
 //!   [--record-helper ABS_PATH]: REAL recorder process (swift `monio-record-helper`, spawned only at `record.start`);
@@ -19,14 +21,31 @@
 //! A desktop-control flag for a group this build lacks exits with an error (never ignored).
 use monio_native_core::capture::SyntheticProvider;
 use monio_native_host::{Approve, HostConfig};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// Set by the SIGTERM/SIGINT handler (async-signal-safe: one atomic store); the main loop does the real work.
+static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_stop_signal(_: libc::c_int) {
+    STOP_SIGNAL.store(true, Ordering::SeqCst);
+}
+
+fn install_stop_handlers() {
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: the handler only stores to an atomic.
+        unsafe { libc::signal(sig, on_stop_signal as *const () as libc::sighandler_t) };
+    }
+}
+
 fn main() {
+    install_stop_handlers();
     // Recorded first: the parent may die while the token is still being read.
     let start_ppid = monio_native_host::parent_watch::current_ppid();
     let (mut dir, mut synthetic, mut approve, mut grant) = (None, false, Approve::None, vec![]);
     let mut token_from_fd = false;
     let mut no_parent_watch = false;
+    let mut exit_when_parent_dies = false;
     let mut require_challenge = false;
     let mut peer_requirement: Option<String> = None;
     let mut approval_cmd: Option<String> = None;
@@ -81,6 +100,7 @@ fn main() {
                 token_from_fd = true;
             }
             "--no-parent-watch" => no_parent_watch = true,
+            "--exit-when-parent-dies" => exit_when_parent_dies = true,
             "--require-challenge" => require_challenge = true,
             "--approval-cmd" => {
                 approval_cmd = a.next().filter(|c| c.starts_with('/'));
@@ -177,7 +197,7 @@ fn main() {
     };
     let runtime_dir = std::path::PathBuf::from(&dir);
     // Parent watch only for an embedder-owned host (--token-fd); a launchd or hand-started host is unchanged.
-    let watch_parent = token_from_fd && !no_parent_watch;
+    let watch_parent = (token_from_fd && !no_parent_watch) || exit_when_parent_dies;
     let provider: std::sync::Arc<dyn monio_native_core::capture::Provider> = if synthetic {
         SyntheticProvider::lab(Duration::from_millis(10))
     } else if let Some(h) = helper {
@@ -294,21 +314,32 @@ fn main() {
                 "monio-host ready socket={} (synthetic, simulated)",
                 h.socket.display()
             );
+            let (tx, rx) = std::sync::mpsc::channel();
             if watch_parent {
-                let (tx, rx) = std::sync::mpsc::channel();
-                monio_native_host::parent_watch::spawn(start_ppid, tx);
-                // Blocks until the embedder is gone (the watcher sends once, then returns).
-                let _ = rx.recv();
-                eprintln!("monio-host: parent process exited; shutting down");
-                // Same path as a normal stop: socket and token file removed while we still hold the lock.
-                h.shutdown();
-                let _ = std::fs::remove_file(runtime_dir.join("host.lock"));
-                let _ = std::fs::remove_dir(&runtime_dir); // only if empty: never deletes an embedder's files
-                std::process::exit(0);
+                monio_native_host::parent_watch::spawn(start_ppid, tx.clone());
             }
-            loop {
-                std::thread::sleep(Duration::from_secs(3600));
-            }
+            // Wait for the embedder to die (watcher sends once) or for SIGTERM/SIGINT.
+            let why = loop {
+                if STOP_SIGNAL.load(Ordering::SeqCst) {
+                    break "signal";
+                }
+                if rx.try_recv().is_ok() {
+                    break "parent";
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            eprintln!("monio-host: {why} received; shutting down");
+            // A second signal only re-sets the flag. A shutdown that cannot finish must still end the process.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(2500));
+                eprintln!("monio-host: shutdown timed out; exiting");
+                std::process::exit(1);
+            });
+            // Same path as a normal stop: recordings finalized, socket and token removed while we hold the lock.
+            h.shutdown();
+            let _ = std::fs::remove_file(runtime_dir.join("host.lock"));
+            let _ = std::fs::remove_dir(&runtime_dir); // only if empty: never deletes an embedder's files
+            std::process::exit(0);
         }
         Err(e) => {
             eprintln!("start failed: {e}");

@@ -2,6 +2,10 @@
 //! Group `ui-tree`: `ui.snapshot`, `ui.element` and `monio_get_window_state`. All runs use the SIMULATED providers
 //! (`--synthetic`: fixture trees for windows A, B, C). The REAL macOS provider (`monio-ui-tree-helper`, AX) is NOT
 //! RUN here: it needs the owner's Accessibility grant.
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use monio_native_client::{Client, ClientError};
 use monio_native_core::capture::SyntheticProvider;
 use monio_native_core::error::ErrorCode;
@@ -9,7 +13,7 @@ use monio_native_host::{Approve, HostConfig, start};
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 fn tmp(tag: &str) -> std::path::PathBuf {
@@ -22,7 +26,7 @@ fn tmp(tag: &str) -> std::path::PathBuf {
     d
 }
 
-fn start_host(approve: &str, grant: &str) -> (Child, std::path::PathBuf, std::path::PathBuf) {
+fn start_host(approve: &str, grant: &str) -> (HostChild, std::path::PathBuf, std::path::PathBuf) {
     let dir = tmp("uit");
     let rt = dir.join("rt");
     let mut host = Command::new(env!("CARGO_BIN_EXE_monio-host"))
@@ -30,7 +34,7 @@ fn start_host(approve: &str, grant: &str) -> (Child, std::path::PathBuf, std::pa
         .args(["--approve", approve, "--grant", grant])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(host.stderr.take().unwrap());
     let mut line = String::new();
@@ -42,7 +46,7 @@ fn start_host(approve: &str, grant: &str) -> (Child, std::path::PathBuf, std::pa
     (host, dir, rt)
 }
 
-fn stop(mut host: Child, dir: std::path::PathBuf) {
+fn stop(mut host: HostChild, dir: std::path::PathBuf) {
     let _ = host.kill();
     let _ = host.wait();
     let _ = std::fs::remove_dir_all(dir);

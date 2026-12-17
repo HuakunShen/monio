@@ -655,7 +655,11 @@ read l"#,
             let e = r.start(spec(&out)).unwrap_err();
             assert_eq!(e, RecordError::ConsentNeeded(want));
             assert_eq!(e.reason(), "consentNeeded");
-            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "no .partial/.rec");
+            assert_eq!(
+                std::fs::read_dir(&out).unwrap().count(),
+                0,
+                "no .partial/.rec"
+            );
             // An unknown code stays SourceFailed.
             let (p2, _) = script(&d, r#"read l; echo '{"id":1,"error":"weird","msg":"x"}'"#);
             let mut r2 = HelperRecorder::new(p2).with_timeouts(quick());

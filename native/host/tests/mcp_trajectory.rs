@@ -2,6 +2,10 @@
 //! MCP trajectory tools (group `trajectory`, slice R8) over a real `monio-host` child (SIMULATED providers, `--synthetic`)
 //! and the `monio` CLI, on stdio and on Streamable HTTP. The tools only forward to the host's `trajectory.*` RPCs.
 //! `trajectory.export` and `trajectory.discard` are not MCP tools, and no tool takes a path.
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use rmcp::{
     RoleClient, ServiceExt,
     model::CallToolRequestParams,
@@ -14,7 +18,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -63,7 +67,7 @@ fn monio_cli() -> PathBuf {
 }
 
 struct Host {
-    child: Child,
+    child: HostChild,
     rt: PathBuf,
     dir: PathBuf,
     base: PathBuf,
@@ -96,7 +100,7 @@ fn host(tag: &str, grant: &str) -> Host {
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
@@ -145,7 +149,7 @@ async fn stdio_mcp(h: &Host, tools: Option<&str>) -> Mcp {
     }
 }
 
-struct KillOnDrop(Child);
+struct KillOnDrop(HostChild);
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -166,7 +170,7 @@ async fn http_mcp(h: &Host, tools: &str) -> Mcp {
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut e = BufReader::new(child.stderr.take().unwrap());
     let mut ready = String::new();
@@ -483,7 +487,7 @@ async fn trajectory_without_a_host_folder_is_not_granted_and_writes_nothing() {
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();

@@ -1,12 +1,16 @@
 //! Native MCP server (`monio mcp`, built on the official rmcp SDK) against a synthetic host (SIMULATED provider).
 //! Happy paths are driven by the official rmcp *client*; rejections before the SDK (token, Origin, Host) use raw TCP.
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
-fn start_host() -> (Child, std::path::PathBuf, std::path::PathBuf) {
+fn start_host() -> (HostChild, std::path::PathBuf, std::path::PathBuf) {
     let host_bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_monio-host"));
     let cli = host_bin.with_file_name("monio");
     assert!(cli.exists(), "monio not built next to monio-host: {cli:?}");
@@ -27,7 +31,7 @@ fn start_host() -> (Child, std::path::PathBuf, std::path::PathBuf) {
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(host.stderr.take().unwrap());
     let mut line = String::new();
@@ -163,7 +167,7 @@ async fn mcp_http_needs_token_and_refuses_browsers() {
         .args(["--runtime-dir", rt.to_str().unwrap(), "mcp", "--http"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut e = BufReader::new(mcp.stderr.take().unwrap());
     let mut ready = String::new();

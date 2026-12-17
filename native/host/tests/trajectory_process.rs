@@ -5,19 +5,23 @@
 #[path = "trajectory_support/mod.rs"]
 mod support;
 
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use monio_native_client::Client;
 use monio_native_core::error::ErrorCode;
 use rmcp::ServiceExt;
 use serde_json::json;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use support::*;
 
 const CAPS: &str =
     "metadata.list,target.select,screen.read,window.list,trajectory.record,artifact.export";
 
-fn spawn(rt: &Path, dir: &Path, extra: &[&str]) -> Child {
+fn spawn(rt: &Path, dir: &Path, extra: &[&str]) -> HostChild {
     let mut child = Command::new(env!("CARGO_BIN_EXE_monio-host"))
         .args([
             "--runtime-dir",
@@ -30,7 +34,7 @@ fn spawn(rt: &Path, dir: &Path, extra: &[&str]) -> Child {
         .args(extra)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();

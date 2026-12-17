@@ -3,6 +3,10 @@
 //! capture sources, fixture trees, `SyntheticInput`: window B stands for an app that ignores background pixel
 //! events). The REAL macOS provider (`monio-input-helper`) is NOT RUN here (see native/README.md for the manual
 //! fixture run).
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use monio_native_client::{Client, ClientError};
 use monio_native_core::capture::SyntheticProvider;
 use monio_native_core::error::ErrorCode;
@@ -14,7 +18,7 @@ use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -324,7 +328,7 @@ fn not_granted_and_no_provider_are_denied_simulated() {
     let _ = std::fs::remove_dir_all(d);
 }
 
-fn start_bin(grant: &str) -> (Child, PathBuf, PathBuf) {
+fn start_bin(grant: &str) -> (HostChild, PathBuf, PathBuf) {
     let dir = tmp("inpb");
     let rt = dir.join("rt");
     let mut host = Command::new(env!("CARGO_BIN_EXE_monio-host"))
@@ -332,7 +336,7 @@ fn start_bin(grant: &str) -> (Child, PathBuf, PathBuf) {
         .args(["--approve", "FixtureOne", "--grant", grant])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(host.stderr.take().unwrap());
     let mut line = String::new();

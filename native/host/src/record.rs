@@ -634,7 +634,11 @@ impl RecordHost {
         }
         let spec = RecordSpec {
             target_id,
-            target_kind: if video { "window".into() } else { String::new() },
+            target_kind: if video {
+                "window".into()
+            } else {
+                String::new()
+            },
             video,
             system_audio,
             mic,
