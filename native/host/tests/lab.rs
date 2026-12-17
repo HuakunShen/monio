@@ -24,6 +24,7 @@ fn host(tag: &str, approve: Approve) -> (RunningHost, Arc<SyntheticProvider>, Pa
             granted_capabilities: vec!["screen.read".into(), "ui.act".into()],
             token: None,
             preauth_ms: 0,
+            lease_ms: 0,
         },
         p.clone(),
     )
@@ -265,6 +266,7 @@ fn second_host_refused_and_dead_socket_reclaimed() {
             granted_capabilities: vec![],
             token: None,
             preauth_ms: 0,
+            lease_ms: 0,
         },
         p.clone(),
     )
@@ -282,6 +284,7 @@ fn second_host_refused_and_dead_socket_reclaimed() {
             granted_capabilities: vec![],
             token: None,
             preauth_ms: 0,
+            lease_ms: 0,
         },
         p,
     )

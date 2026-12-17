@@ -35,6 +35,8 @@ pub struct HostConfig {
     pub token: Option<String>,
     /// Total time allowed for hello (ms); 0 = default 10 000.
     pub preauth_ms: u64,
+    /// Session lease in ms, renewed by every authenticated call; 0 = default 15 minutes.
+    pub lease_ms: u64,
 }
 
 pub struct RunningHost {
@@ -101,6 +103,8 @@ struct Session {
     caps: HashSet<String>,
     released: std::sync::atomic::AtomicUsize,
     ops: Mutex<HashMap<String, (u64, Value)>>, // opId -> (params hash, result); bounded
+    lease_until: Mutex<std::time::Instant>,
+    hard_until: std::time::Instant, // a lease can be renewed, never past this
 }
 
 struct Shared {
@@ -111,6 +115,7 @@ struct Shared {
     approve: Approve,
     host_caps: Vec<String>,
     preauth: Duration,
+    lease: Duration,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     probe: Box<dyn PermissionProbe>,
     conns: AtomicU64,
@@ -201,6 +206,11 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
         token,
         approve: cfg.approve,
         host_caps: cfg.granted_capabilities.clone(),
+        lease: Duration::from_millis(if cfg.lease_ms == 0 {
+            15 * 60_000
+        } else {
+            cfg.lease_ms
+        }),
         preauth: Duration::from_millis(if cfg.preauth_ms == 0 {
             10_000
         } else {
@@ -216,6 +226,23 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
     let shared_for_host = shared.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
+    // Lease reaper: an idle client holding a capture must lose it without sending anything.
+    {
+        let (sh, stop) = (shared.clone(), stop.clone());
+        let tick = (sh.lease / 4).clamp(Duration::from_millis(10), Duration::from_millis(500));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(tick);
+                let now = std::time::Instant::now();
+                let all: Vec<_> = sh.sessions.lock().unwrap().values().cloned().collect();
+                for s in all {
+                    if now > *s.lease_until.lock().unwrap() && s.writable.load(Ordering::SeqCst) {
+                        stop_now(&sh, &s);
+                    }
+                }
+            }
+        });
+    }
     let thread = std::thread::spawn(move || {
         for conn in listener.incoming() {
             if stop2.load(Ordering::SeqCst) {
@@ -374,6 +401,17 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
     let mut authed = false;
     let mut session: Option<Arc<Session>> = None;
     while let Ok(req) = rx.recv() {
+        if let Some(s) = &session {
+            // Lease: expired sessions are stopped (same path as EOF); live calls renew it.
+            let now = std::time::Instant::now();
+            let mut l = s.lease_until.lock().unwrap();
+            if now > *l && s.writable.load(Ordering::SeqCst) {
+                drop(l);
+                stop_now(sh, s);
+            } else if req.method != "host.hello" && req.method != "host.health" {
+                *l = (now + sh.lease).min(s.hard_until);
+            }
+        }
         let res = if !authed && req.method != "host.hello" {
             Err(RpcError::new(
                 ErrorCode::NotAuthorized,
@@ -523,6 +561,8 @@ fn dispatch(
                 caps: granted.iter().cloned().collect(),
                 released: std::sync::atomic::AtomicUsize::new(0),
                 ops: Mutex::new(HashMap::new()),
+                lease_until: Mutex::new(std::time::Instant::now() + sh.lease),
+                hard_until: std::time::Instant::now() + sh.lease * 32,
             });
             let out =
                 json!({"session": s.id, "generation": 1, "granted": granted, "denied": denied});

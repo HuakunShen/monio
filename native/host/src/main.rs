@@ -79,6 +79,7 @@ fn main() {
             granted_capabilities: grant,
             token,
             preauth_ms: 0,
+            lease_ms: 0,
         },
         provider,
     ) {

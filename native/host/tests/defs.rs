@@ -21,6 +21,7 @@ fn cfg(d: &std::path::Path) -> HostConfig {
         granted_capabilities: vec!["screen.read".into(), "ui.act".into()],
         token: None,
         preauth_ms: 0,
+        lease_ms: 0,
     }
 }
 fn host(tag: &str, p: Arc<dyn Provider>) -> (RunningHost, PathBuf) {
@@ -536,4 +537,38 @@ fn stopped_session_cannot_be_closed_and_reopened() {
         ErrorCode::Busy,
         "still the same (stopped) session; no fresh gate"
     );
+}
+
+#[test]
+fn idle_lease_expiry_releases_captures_and_busy_calls_renew() {
+    let d = dir("lease");
+    let mut cf = cfg(&d);
+    cf.lease_ms = 400;
+    let h = start(cf, lab()).unwrap();
+    let mut busy = Client::connect(&d, "busy").unwrap();
+    busy.open_session().unwrap();
+    let tb = first_target(&mut busy);
+    let sb = busy.subscribe(&tb, 30).unwrap();
+    let mut idle = Client::connect(&d, "idle").unwrap();
+    idle.open_session().unwrap();
+    let ti = first_target(&mut idle);
+    let si = idle.subscribe(&ti, 30).unwrap();
+    // `busy` keeps calling past two lease periods; `idle` says nothing.
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(100));
+        busy.next_frame(&sb, 1000)
+            .expect("renewed lease keeps streaming");
+    }
+    assert_eq!(
+        h.hub.physical_captures_running(),
+        1,
+        "idle session's capture was reaped"
+    );
+    let e = idle.next_frame(&si, 500).unwrap_err();
+    // Subscriptions are released on expiry: stopped or unknown, no pixels either way.
+    assert!(matches!(
+        code(e),
+        ErrorCode::Stopped | ErrorCode::NotAuthorized
+    ));
+    drop(h);
 }
