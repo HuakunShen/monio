@@ -16,6 +16,8 @@ pub mod permissions;
 pub mod protocol;
 pub mod queue;
 pub mod registry;
+#[cfg(feature = "window")]
+pub mod window;
 pub mod wire;
 
 pub use error::{ErrorCode, RpcError};

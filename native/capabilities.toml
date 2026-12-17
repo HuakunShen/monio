@@ -2,18 +2,23 @@
 # fails when they differ. A group is what a build trims (cargo feature), what a host refuses (NOT_COMPILED_IN is derived
 # from it) and what `host.describe` reports. Profiles list groups, not capabilities.
 # risk: read | observe | act | export | none
+# rpc_methods: methods that exist only with the group (others answer `unsupported` + reason `notCompiledIn`).
+# mcp_tools: MCP tools owned by the group; client/src/mcp.rs TOOLS must match (test `tools_match_registry`).
 
 [group.core]
 capabilities = ["target.select", "metadata.list"]
+mcp_tools = ["monio_describe"]
 risk = "read"
 
 [group.screen]
 capabilities = ["screen.read"]
+mcp_tools = ["monio_list_targets", "monio_read_frame"]
 risk = "read"
 
 [group.audio-system]
 capabilities = ["audio.system"]
 cargo_feature = "audio"
+rpc_methods = ["audio.subscribe", "audio.unsubscribe", "audio.dataChannel"]
 risk = "observe"
 
 [group.audio-mic]
@@ -45,7 +50,11 @@ capabilities = ["ui.act"]
 risk = "act"
 
 [group.window]
-capabilities = ["window.manage"]
+# window.list is read-only (no titles for unapproved windows); window.manage (frame, raise) is the act part.
+capabilities = ["window.list", "window.manage"]
+cargo_feature = "window"
+rpc_methods = ["window.list"]
+mcp_tools = ["monio_list_windows"]
 risk = "act"
 
 [group.trajectory]

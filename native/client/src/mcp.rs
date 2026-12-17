@@ -3,9 +3,10 @@
 //! Streamable HTTP transport are the SDK's, not ours. No JavaScript runtime. Cargo feature `mcp` (default);
 //! `--no-default-features` builds the small CLI without tokio/rmcp.
 //!
-//! Read-only by construction: the only tools are `monio_list_targets` and `monio_read_frame`. There is no input
-//! injection, camera, microphone, recording or OBS tool here, and the session only asks for the read-only
-//! capabilities; whatever the host refuses stays refused. The HTTP transport binds 127.0.0.1, requires a random
+//! Read-only by construction: the tools are `monio_describe`, `monio_list_targets`, `monio_read_frame` and, per
+//! compiled group, `monio_list_windows` (`window`). There is no input injection, camera, microphone, recording or
+//! OBS tool here, and the session only asks for the capabilities of the selected tools; whatever the host refuses
+//! stays refused (a host without a group answers `unsupported` + reason `notCompiledIn`). The HTTP transport binds 127.0.0.1, requires a random
 //! bearer token (printed once on stderr), rejects any request that carries an `Origin` header (the SDK's origin
 //! validation with an empty allow-list) or a non-loopback `Host`, and caps the body at 1 MiB.
 use crate::Client;
@@ -30,6 +31,8 @@ const MAX_BODY: usize = 1 << 20;
 struct Inner {
     dir: PathBuf,
     client: Mutex<Option<Client>>,
+    /// Capabilities the MCP session asks for: those of the selected tools only.
+    caps: Vec<&'static str>,
 }
 
 #[derive(Clone)]
@@ -56,7 +59,7 @@ impl Inner {
         let mut g = self.client.lock().map_err(|_| "poisoned".to_string())?;
         if g.is_none() {
             let mut c = Client::connect(&self.dir, "monio-mcp").map_err(|e| e.to_string())?;
-            c.open_session().map_err(|e| e.to_string())?;
+            c.open_session_with(&self.caps).map_err(|e| e.to_string())?;
             *g = Some(c);
         }
         let r = f(g.as_mut().unwrap());
@@ -70,12 +73,20 @@ impl Inner {
 #[tool_router]
 impl Server {
     pub fn new(dir: &Path) -> Self {
+        let all: Vec<&str> = tools().map(|t| t.0).collect();
+        #[allow(unused_mut)]
+        let mut router = Self::tool_router();
+        #[cfg(feature = "window")]
+        {
+            router += Self::window_router();
+        }
         Self {
             inner: Arc::new(Inner {
                 dir: dir.to_path_buf(),
                 client: Mutex::new(None),
+                caps: caps_for(&all),
             }),
-            tool_router: Self::tool_router(),
+            tool_router: router,
         }
     }
 
@@ -147,6 +158,35 @@ impl Server {
     }
 }
 
+/// Run one blocking host call and return its JSON as text (or the host's refusal as a tool error).
+async fn json_tool(
+    inner: Arc<Inner>,
+    f: impl FnOnce(&mut Client) -> Result<serde_json::Value, String> + Send + 'static,
+) -> Result<CallToolResult, ErrorData> {
+    let r = tokio::task::spawn_blocking(move || inner.with_client(f))
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+    Ok(match r {
+        Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
+        Err(e) => err_result(e),
+    })
+}
+
+#[cfg(feature = "window")]
+#[tool_router(router = window_router)]
+impl Server {
+    #[tool(
+        description = "List desktop windows: app, pid, window id, on-screen flag and frame. A window that is also a capture target carries a `target` id; titles appear only for windows approved for this session."
+    )]
+    async fn monio_list_windows(&self) -> Result<CallToolResult, ErrorData> {
+        json_tool(self.inner.clone(), |c| {
+            c.call("window.list", serde_json::json!({}))
+                .map_err(|e| e.to_string())
+        })
+        .await
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
@@ -166,31 +206,70 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-/// Every tool this build can serve, with the capability group that owns it (design doc 19, section 5.2).
-pub const TOOLS: &[(&str, &str)] = &[
-    ("monio_describe", "core"),
-    ("monio_list_targets", "screen"),
-    ("monio_read_frame", "screen"),
+/// One MCP tool: (name, owning registry group, capabilities its session needs beyond the base two).
+pub type ToolEntry = (&'static str, &'static str, &'static [&'static str]);
+
+/// Every tool this build can serve, with the capability group that owns it (design doc 19, section 5.2). Must match
+/// the registry's `mcp_tools` for each group compiled into this crate (test `tools_match_registry`).
+const BASE_TOOLS: &[ToolEntry] = &[
+    ("monio_describe", "core", &[]),
+    ("monio_list_targets", "screen", &[]),
+    ("monio_read_frame", "screen", &["screen.read"]),
 ];
+#[cfg(feature = "window")]
+const WINDOW_TOOLS: &[ToolEntry] = &[("monio_list_windows", "window", &["window.list"])];
+#[cfg(not(feature = "window"))]
+const WINDOW_TOOLS: &[ToolEntry] = &[];
+
+/// Groups whose tools are compiled into this build.
+pub const COMPILED_GROUPS: &[&str] = &[
+    "core",
+    "screen",
+    #[cfg(feature = "window")]
+    "window",
+];
+
+pub fn tools() -> impl Iterator<Item = &'static ToolEntry> {
+    BASE_TOOLS.iter().chain(WINDOW_TOOLS)
+}
+
+/// Session request for a tool selection: listing and choosing targets, plus each selected tool's capabilities.
+fn caps_for(names: &[&str]) -> Vec<&'static str> {
+    let mut caps = vec!["metadata.list", "target.select"];
+    for t in tools().filter(|t| names.contains(&t.0)) {
+        for c in t.2 {
+            if !caps.contains(c) {
+                caps.push(c);
+            }
+        }
+    }
+    caps
+}
 
 impl Server {
     /// Narrow the served tools to `names` (a launch-time selection; a selection can only remove tools, never add).
     /// An unknown name is an error so a typo cannot silently expose or hide something.
     pub fn select_tools(mut self, names: &[String]) -> Result<Self, String> {
         for n in names {
-            if !TOOLS.iter().any(|(t, _)| t == n) {
-                let known: Vec<&str> = TOOLS.iter().map(|(t, _)| *t).collect();
+            if !tools().any(|t| t.0 == n) {
+                let known: Vec<&str> = tools().map(|t| t.0).collect();
                 return Err(format!(
                     "unknown tool {n}; this build has: {}",
                     known.join(", ")
                 ));
             }
         }
-        for (t, _) in TOOLS {
-            if !names.iter().any(|n| n == t) {
-                self.tool_router.remove_route(t);
+        for t in tools() {
+            if !names.iter().any(|n| n == t.0) {
+                self.tool_router.remove_route(t.0);
             }
         }
+        let keep: Vec<&str> = names.iter().map(String::as_str).collect();
+        self.inner = Arc::new(Inner {
+            dir: self.inner.dir.clone(),
+            client: Mutex::new(None),
+            caps: caps_for(&keep),
+        });
         Ok(self)
     }
 
@@ -257,5 +336,47 @@ impl Server {
             eprintln!("monio-mcp http ready url=http://{addr}/mcp token={token}");
             axum::serve(l, app).await.map_err(|e| e.to_string())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monio_native_core::permissions::CAPABILITIES;
+    use monio_native_core::registry::GROUPS;
+
+    #[test]
+    fn tools_match_registry() {
+        for g in GROUPS {
+            let mine: Vec<&str> = tools().filter(|t| t.1 == g.id).map(|t| t.0).collect();
+            if COMPILED_GROUPS.contains(&g.id) {
+                assert_eq!(mine, g.mcp_tools, "group {} tools", g.id);
+            } else {
+                assert!(
+                    mine.is_empty(),
+                    "group {} is not compiled but has tools",
+                    g.id
+                );
+            }
+        }
+        for t in tools() {
+            assert!(
+                GROUPS.iter().any(|g| g.id == t.1),
+                "{} has unknown group",
+                t.0
+            );
+            for c in t.2 {
+                assert!(CAPABILITIES.contains(c), "{} asks unknown {c}", t.0);
+            }
+        }
+    }
+
+    #[test]
+    fn selection_narrows_the_session_request() {
+        assert_eq!(
+            caps_for(&["monio_list_targets"]),
+            ["metadata.list", "target.select"]
+        );
+        assert!(caps_for(&["monio_read_frame"]).contains(&"screen.read"));
     }
 }

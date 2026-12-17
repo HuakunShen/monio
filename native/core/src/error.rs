@@ -38,6 +38,10 @@ pub struct RpcError {
     pub correlation_id: String,
     /// "none" when nothing was dispatched; "unknown" after an ambiguous write.
     pub effect: String,
+    /// Additive refinement of `code` (the code set stays closed), e.g. `notCompiledIn`, `backendUnavailable`
+    /// (on `unsupported`), `staleElementToken` (on `staleTarget`), `unknownElementToken` (on `notFound`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl RpcError {
@@ -50,7 +54,12 @@ impl RpcError {
             next_action: None,
             correlation_id: crate::protocol::random_hex(6),
             effect: "none".into(),
+            reason: None,
         }
+    }
+    pub fn reason(mut self, r: &str) -> Self {
+        self.reason = Some(r.into());
+        self
     }
     pub fn retryable(mut self) -> Self {
         self.retryable = true;

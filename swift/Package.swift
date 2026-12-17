@@ -41,6 +41,9 @@ let package = Package(
     .executable(name: "monio-consent-probe", targets: ["MonioConsentProbe"]),
     .executable(name: "monio-fixture-window", targets: ["MonioFixtureWindow"]),
     .executable(name: "monio-capture-helper", targets: ["MonioCaptureHelper"]),
+    // Desktop-control group providers for monio-host, one product per group so a build without the group lacks
+    // its OS symbols: `window` (CGWindowList) and `ui-tree` (AX).
+    .executable(name: "monio-window-helper", targets: ["MonioWindowHelper"]),
     // Permission guide (open the Privacy pane, drag this app into the list) and a demo app using it.
     .library(name: "MonioPermissionGuide", targets: ["MonioPermissionGuide"]),
     .executable(name: "monio-demo-app", targets: ["MonioDemoApp"]),
@@ -72,6 +75,7 @@ let package = Package(
     .executableTarget(name: "MonioDemoApp", dependencies: ["MonioPermissionGuide"]),
     .executableTarget(name: "MonioApprover", dependencies: ["MonioPermissionGuide"]),
     .executableTarget(name: "MonioCaptureHelper", dependencies: ["MonioConsent", "MonioCapture"]),
+    .executableTarget(name: "MonioWindowHelper"),
     .testTarget(name: "MonioInputTests", dependencies: ["MonioInput"]),
     .testTarget(name: "MonioHostClientTests", dependencies: ["MonioHostClient", "MonioHostSource", "MonioMediaCore"]),
     .testTarget(name: "MonioConsentTests", dependencies: ["MonioConsent"]),

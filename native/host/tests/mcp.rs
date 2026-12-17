@@ -85,8 +85,13 @@ async fn mcp_stdio_lists_reads_and_refuses() {
         .collect();
     assert_eq!(
         names,
-        ["monio_describe", "monio_list_targets", "monio_read_frame"],
-        "no write/camera/mic/OBS tools exist"
+        [
+            "monio_describe",
+            "monio_list_targets",
+            "monio_list_windows",
+            "monio_read_frame"
+        ],
+        "no write/camera/mic/OBS tools exist (default build: groups core, screen, window)"
     );
     let t = c
         .call_tool(params("monio_list_targets", json!({})))
@@ -242,7 +247,12 @@ async fn mcp_http_needs_token_and_refuses_browsers() {
         .collect();
     assert_eq!(
         names,
-        ["monio_describe", "monio_list_targets", "monio_read_frame"]
+        [
+            "monio_describe",
+            "monio_list_targets",
+            "monio_list_windows",
+            "monio_read_frame"
+        ]
     );
     let t = c
         .call_tool(params("monio_list_targets", json!({})))

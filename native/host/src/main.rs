@@ -1,9 +1,10 @@
 //! monio-host: sidecar. Usage:
 //!   monio-host --runtime-dir DIR [--synthetic] [--approve none|all|App1,App2] [--grant cap,cap] [--require-challenge]
-//! Only the synthetic (SIMULATED) provider exists in this slice; a real provider
-//! request exits with `unsupported`.
+//!   [--window-helper PATH]  group `window`: REAL window list via swift `monio-window-helper` (with `--helper`)
+//! `--synthetic` uses SIMULATED providers for capture and for every compiled desktop-control group.
+//! A desktop-control flag for a group this build lacks exits with an error (never ignored).
 use monio_native_core::capture::SyntheticProvider;
-use monio_native_host::{Approve, HostConfig, start};
+use monio_native_host::{Approve, HostConfig};
 use std::time::Duration;
 
 fn main() {
@@ -16,6 +17,7 @@ fn main() {
     let mut helper_jpeg = false; // JPEG frames instead of PNG (much cheaper to encode and ship for live media)
     let mut helper_full = false; // full-resolution frames: readable only over the data channel
     let mut token: Option<String> = None;
+    let mut window_helper: Option<String> = None;
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
         match x.as_str() {
@@ -75,6 +77,13 @@ fn main() {
             }
             "--allow-weak-peer-requirement" => allow_weak_peer = true,
             "--helper" => helper = a.next(),
+            "--window-helper" => {
+                if !cfg!(feature = "window") {
+                    eprintln!("--window-helper: group window is not compiled into this host");
+                    std::process::exit(2);
+                }
+                window_helper = a.next();
+            }
             "--helper-full" => helper_full = true,
             "--helper-jpeg" => helper_jpeg = true,
             "--grant" => {
@@ -130,7 +139,27 @@ fn main() {
         eprintln!("--peer-requirement rejected: {e}");
         std::process::exit(2);
     }
-    match start(
+    #[allow(unused_mut)]
+    let mut desktop = monio_native_host::DesktopBackends::default();
+    #[cfg(feature = "window")]
+    {
+        use monio_native_core::window::{SyntheticWindows, WindowProvider};
+        desktop.windows = if synthetic {
+            Some(std::sync::Arc::new(SyntheticWindows::lab()) as std::sync::Arc<dyn WindowProvider>)
+        } else if let Some(p) = &window_helper {
+            match monio_native_host::line_helper::HelperWindows::spawn(std::path::Path::new(p)) {
+                Ok(w) => Some(std::sync::Arc::new(w)),
+                Err(e) => {
+                    eprintln!("cannot start window helper {p}: {e}");
+                    std::process::exit(3);
+                }
+            }
+        } else {
+            None
+        };
+    }
+    let _ = &window_helper;
+    match monio_native_host::start_with(
         HostConfig {
             runtime_dir: dir.into(),
             approve,
@@ -148,6 +177,7 @@ fn main() {
             peer_requirement,
         },
         provider,
+        desktop,
     ) {
         Ok(h) => {
             // Credentials live in a 0600 file, never argv/env/logs.

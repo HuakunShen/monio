@@ -14,8 +14,10 @@ name = "monio-host"
 path = "src/main.rs"
 
 [features]
-default = ["audio"]
+default = ["audio", "window"]
 audio = ["monio-native-core/audio"]
+# Group `window`: window list with pid/geometry (real provider: swift `monio-window-helper`, CGWindowList).
+window = ["monio-native-core/window"]
 
 [dependencies]
 monio-native-core.workspace = true

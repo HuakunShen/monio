@@ -1,0 +1,213 @@
+//! Request/response client for the small desktop-control helpers (Swift `monio-window-helper`,
+//! `monio-ui-tree-helper` on macOS). Protocol: one JSON object per line each way, matched by `id`:
+//!   -> {"id": 7, "cmd": "windows"}          <- {"id": 7, "windows": [...]}
+//!   <- {"id": 7, "error": "consentNeeded", "msg": "..."} on refusal.
+//! A helper never prompts for a permission; a missing grant comes back as `consentNeeded`. A dead or
+//! desynchronised helper fails closed (`unsupported` + reason `backendUnavailable`), never "empty".
+use monio_native_core::error::{ErrorCode, RpcError};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Largest reply line accepted from a helper (a 2000-element tree is well below this).
+const MAX_LINE: usize = 8 * 1024 * 1024;
+
+struct Inner {
+    stdin: Mutex<ChildStdin>,
+    replies: Mutex<HashMap<u64, Value>>,
+    cv: Condvar,
+    dead: AtomicBool,
+}
+
+pub struct LineHelper {
+    inner: Arc<Inner>,
+    next: AtomicU64,
+    child: Mutex<Child>,
+    stage: &'static str,
+}
+
+impl LineHelper {
+    pub fn spawn(path: &Path, stage: &'static str) -> std::io::Result<Self> {
+        let mut child = Command::new(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("no stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("no stdout"))?;
+        let inner = Arc::new(Inner {
+            stdin: Mutex::new(stdin),
+            replies: Mutex::new(HashMap::new()),
+            cv: Condvar::new(),
+            dead: AtomicBool::new(false),
+        });
+        let i2 = inner.clone();
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match r.by_ref().take(MAX_LINE as u64).read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                if !line.ends_with('\n') {
+                    break; // over the cap: cannot resync
+                }
+                let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                    break;
+                };
+                let Some(id) = v.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let mut m = i2.replies.lock().unwrap();
+                if m.len() < 64 {
+                    m.insert(id, v);
+                }
+                i2.cv.notify_all();
+            }
+            i2.dead.store(true, Ordering::SeqCst);
+            i2.cv.notify_all();
+        });
+        Ok(Self {
+            inner,
+            next: AtomicU64::new(1),
+            child: Mutex::new(child),
+            stage,
+        })
+    }
+
+    fn unavailable(&self, m: &str) -> RpcError {
+        RpcError::new(ErrorCode::Unsupported, self.stage, m).reason("backendUnavailable")
+    }
+
+    /// Send `cmd` with `args` and wait up to `timeout` for the matching reply. Helper refusals map to typed errors.
+    pub fn call(&self, cmd: &str, mut args: Value, timeout: Duration) -> Result<Value, RpcError> {
+        if self.inner.dead.load(Ordering::SeqCst) {
+            return Err(self.unavailable("helper is not running"));
+        }
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        args["id"] = json!(id);
+        args["cmd"] = json!(cmd);
+        let mut line = serde_json::to_vec(&args).unwrap();
+        line.push(b'\n');
+        let sent = self
+            .inner
+            .stdin
+            .lock()
+            .map(|mut s| s.write_all(&line).is_ok() && s.flush().is_ok())
+            .unwrap_or(false);
+        if !sent {
+            return Err(self.unavailable("helper is not running"));
+        }
+        let deadline = Instant::now() + timeout;
+        let mut m = self.inner.replies.lock().unwrap();
+        let v = loop {
+            if let Some(v) = m.remove(&id) {
+                break v;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.inner.dead.load(Ordering::SeqCst) {
+                return Err(self.unavailable("helper did not answer"));
+            }
+            m = self.inner.cv.wait_timeout(m, left).unwrap().0;
+        };
+        drop(m);
+        if let Some(e) = v.get("error").and_then(Value::as_str) {
+            let msg: String = v
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or(e)
+                .chars()
+                .take(200)
+                .collect();
+            return Err(match e {
+                "consentNeeded" => {
+                    RpcError::new(ErrorCode::ConsentNeeded, self.stage, msg).next("openSettings")
+                }
+                "notFound" => {
+                    RpcError::new(ErrorCode::StaleTarget, self.stage, msg).next("targets.list")
+                }
+                _ => RpcError::new(ErrorCode::Unsupported, self.stage, msg),
+            });
+        }
+        Ok(v)
+    }
+}
+
+impl Drop for LineHelper {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+#[cfg(feature = "window")]
+pub use window::HelperWindows;
+
+#[cfg(feature = "window")]
+mod window {
+    use super::LineHelper;
+    use monio_native_core::error::RpcError;
+    use monio_native_core::window::{WindowInfo, WindowProvider};
+    use serde_json::{Value, json};
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// REAL macOS window list through `monio-window-helper` (CGWindowListCopyWindowInfo; no permission prompt).
+    pub struct HelperWindows(LineHelper);
+    impl HelperWindows {
+        pub fn spawn(path: &Path) -> std::io::Result<Self> {
+            LineHelper::spawn(path, "window.list").map(Self)
+        }
+    }
+    impl WindowProvider for HelperWindows {
+        fn name(&self) -> &'static str {
+            "cgwindowlist"
+        }
+        fn is_simulated(&self) -> bool {
+            false
+        }
+        fn windows(&self) -> Result<Vec<WindowInfo>, RpcError> {
+            let v = self.0.call("windows", json!({}), Duration::from_secs(3))?;
+            let s = |w: &Value, k: &str, n: usize| -> String {
+                w[k].as_str().unwrap_or_default().chars().take(n).collect()
+            };
+            Ok(v["windows"]
+                .as_array()
+                .map(|a| a.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .take(4096)
+                .filter_map(|w| {
+                    Some(WindowInfo {
+                        id: w["id"].as_str()?.chars().take(32).collect(),
+                        pid: w["pid"].as_i64()? as i32,
+                        app: s(w, "app", 128),
+                        title: s(w, "title", 256),
+                        on_screen: w["onScreen"].as_bool().unwrap_or(false),
+                        frame: [
+                            w["x"].as_f64().unwrap_or(0.0),
+                            w["y"].as_f64().unwrap_or(0.0),
+                            w["w"].as_f64().unwrap_or(0.0),
+                            w["h"].as_f64().unwrap_or(0.0),
+                        ],
+                    })
+                })
+                .collect())
+        }
+    }
+}

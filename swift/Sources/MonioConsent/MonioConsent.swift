@@ -39,7 +39,7 @@ public enum MonioConsent {
   public static let capabilities = [
     "target.select", "metadata.list", "screen.read", "screen.record", "audio.mic",
     "audio.playback", "camera.read", "input.observe", "input.grab", "input.control",
-    "ui.read", "ui.act", "window.manage", "artifact.export",
+    "ui.read", "ui.act", "window.list", "window.manage", "artifact.export",
   ]
 
   static var owner: String {
@@ -55,8 +55,8 @@ public enum MonioConsent {
         evidence: e, owner: owner, canRequest: request, nextActions: actions)
     }
     switch capability {
-    case "target.select", "metadata.list":
-      // Host-policy capabilities: no OS permission involved.
+    case "target.select", "metadata.list", "window.list":
+      // Host-policy capabilities: no OS permission involved (window titles stay hidden until a window is approved).
       return status(.granted, .inferred, request: false)
     case "screen.read", "screen.record":
       if CGPreflightScreenCaptureAccess() {

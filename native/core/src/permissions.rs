@@ -15,6 +15,7 @@ pub const CAPABILITIES: &[&str] = &[
     "input.control",
     "ui.read",
     "ui.act",
+    "window.list",
     "window.manage",
     "artifact.export",
 ];

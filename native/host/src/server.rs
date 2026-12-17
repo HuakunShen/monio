@@ -31,16 +31,45 @@ pub enum Approve {
     Apps(Vec<String>),
 }
 
-/// Whether this build serves a capability group. Derived from the group registry (`capabilities.toml`): a group is
-/// compiled in only when this host implements it and its cargo feature (if any) is on. Anything else is refused at
-/// `session.open` even when the operator passed `--grant` or a policy would allow it (a cut build must not
-/// advertise or grant what it lacks). `ui-act` is the SIMULATED fixture action only.
-fn group_compiled(id: &str) -> bool {
-    matches!(id, "core" | "screen" | "ui-act") || (id == "audio-system" && cfg!(feature = "audio"))
+/// Desktop-control providers (one per group). A group whose cargo feature is on but whose provider is absent is
+/// reported `backendUnavailable` and never granted.
+#[derive(Default, Clone)]
+pub struct DesktopBackends {
+    #[cfg(feature = "window")]
+    pub windows: Option<Arc<dyn monio_native_core::window::WindowProvider>>,
 }
 
-fn not_compiled_in(capability: &str) -> bool {
-    monio_native_core::registry::group_of(capability).is_none_or(|g| !group_compiled(g.id))
+/// State of a capability group in this running host, derived from the group registry (`capabilities.toml`):
+/// `available` only when this host implements the group, its cargo feature (if any) is on AND its provider exists;
+/// `backendUnavailable` when compiled in but no provider was configured; otherwise `notCompiledIn`. Anything not
+/// `available` is refused at `session.open` even when the operator passed `--grant` or a policy would allow it
+/// (a cut build must not advertise or grant what it lacks). `ui-act` is the SIMULATED fixture action only.
+fn group_state(sh: &Shared, id: &str) -> &'static str {
+    let _ = sh;
+    match id {
+        "core" | "screen" | "ui-act" => "available",
+        "audio-system" if cfg!(feature = "audio") => "available",
+        #[cfg(feature = "window")]
+        "window" => {
+            if sh.desktop.windows.is_some() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        _ => "notCompiledIn",
+    }
+}
+
+/// Why a capability cannot be granted by this build (None: the build can grant it).
+fn missing_reason(sh: &Shared, capability: &str) -> Option<&'static str> {
+    match monio_native_core::registry::group_of(capability) {
+        None => Some("notCompiledIn"),
+        Some(g) => match group_state(sh, g.id) {
+            "available" => None,
+            r => Some(r),
+        },
+    }
 }
 
 /// `host.describe`: what this exact build can and cannot do, so a client feature-detects instead of guessing.
@@ -49,32 +78,46 @@ fn describe(sh: &Shared) -> Value {
     let groups: Vec<Value> = GROUPS
         .iter()
         .map(|g| {
-            if group_compiled(g.id) {
-                let mut v = json!({"id": g.id, "state": "available", "risk": g.risk});
-                if g.id == "ui-act" {
-                    v["detail"] = json!("SIMULATED fixture action only");
-                }
-                v
-            } else {
-                json!({"id": g.id, "state": "notCompiledIn", "risk": g.risk})
+            let state = group_state(sh, g.id);
+            let mut v = json!({"id": g.id, "state": state, "risk": g.risk});
+            if g.id == "ui-act" {
+                v["detail"] = json!("SIMULATED fixture action only");
             }
+            #[cfg(feature = "window")]
+            if g.id == "window" {
+                if let Some(w) = &sh.desktop.windows {
+                    v["provider"] = json!(w.name());
+                    v["simulated"] = json!(w.is_simulated());
+                }
+                v["detail"] = json!("window.list only; window.manage is not built yet");
+            }
+            v
         })
         .collect();
     let caps: Vec<Value> = GROUPS
         .iter()
         .flat_map(|g| {
-            g.capabilities
-                .iter()
-                .map(move |c| json!({"id": c, "group": g.id, "compiled": group_compiled(g.id)}))
+            let state = group_state(sh, g.id);
+            g.capabilities.iter().map(move |c| {
+                json!({"id": c, "group": g.id, "compiled": state != "notCompiledIn", "available": state == "available"})
+            })
         })
         .collect();
+    // Group-specific methods are listed when their group is compiled in (a compiled group without a provider
+    // still answers them, with `unsupported` + reason `backendUnavailable`).
+    let mut methods: Vec<&str> = SERVED_METHODS.to_vec();
+    for g in GROUPS {
+        if group_state(sh, g.id) != "notCompiledIn" {
+            methods.extend(g.rpc_methods.iter().copied());
+        }
+    }
     json!({
         "protocol": {"major": PROTOCOL_MAJOR, "minor": PROTOCOL_MINOR},
         "build": {"version": env!("CARGO_PKG_VERSION"), "registry": 1},
         "hostEpoch": sh.hub.host_epoch,
         "groups": groups,
         "capabilities": caps,
-        "methods": SERVED_METHODS.iter().chain(AUDIO_METHODS).collect::<Vec<_>>(),
+        "methods": methods,
         "mcpTools": [],
     })
 }
@@ -95,10 +138,6 @@ const SERVED_METHODS: &[&str] = &[
     "capture.unsubscribe",
     "action.commit",
 ];
-#[cfg(feature = "audio")]
-const AUDIO_METHODS: &[&str] = &["audio.subscribe", "audio.unsubscribe"];
-#[cfg(not(feature = "audio"))]
-const AUDIO_METHODS: &[&str] = &[];
 
 /// Decides which of the requested capabilities a session may have: `(client label, requested) -> allowed`.
 /// The label is self-declared and untrusted. A panic denies everything (fail closed).
@@ -215,6 +254,8 @@ struct Shared {
     probe: Box<dyn PermissionProbe>,
     conns: AtomicU64,
     counters: Mutex<HashMap<(String, String), u64>>, // simulated fixture state
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    desktop: DesktopBackends,
 }
 
 fn secure_dir(p: &Path) -> std::io::Result<()> {
@@ -241,6 +282,15 @@ fn secure_dir(p: &Path) -> std::io::Result<()> {
 }
 
 pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<RunningHost> {
+    start_with(cfg, provider, DesktopBackends::default())
+}
+
+/// `start` plus desktop-control providers (groups `window`, ...). Groups without a provider are `backendUnavailable`.
+pub fn start_with(
+    cfg: HostConfig,
+    provider: Arc<dyn Provider>,
+    desktop: DesktopBackends,
+) -> std::io::Result<RunningHost> {
     secure_dir(&cfg.runtime_dir)?;
     let socket = cfg.runtime_dir.join("host.sock");
     if socket.as_os_str().len() > MAX_SOCKET_PATH {
@@ -322,6 +372,7 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
         }),
         conns: AtomicU64::new(0),
         counters: Mutex::new(HashMap::new()),
+        desktop,
     });
     let shared_for_host = shared.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -1013,9 +1064,16 @@ fn dispatch(
                     "unknown capability",
                 ));
             }
-            let (mut granted, mut denied): (Vec<String>, Vec<String>) = requested
-                .into_iter()
-                .partition(|c| !not_compiled_in(c) && allowed(c));
+            // Additive: why each denied capability was denied (notCompiledIn, backendUnavailable, notGranted, policy).
+            let mut reasons = serde_json::Map::new();
+            let (mut granted, mut denied): (Vec<String>, Vec<String>) =
+                requested.into_iter().partition(|c| {
+                    let why = missing_reason(sh, c).or((!allowed(c)).then_some("notGranted"));
+                    if let Some(r) = why {
+                        reasons.insert(c.clone(), json!(r));
+                    }
+                    why.is_none()
+                });
             if let Some(pol) = sh.policy.as_ref().filter(|_| !granted.is_empty()) {
                 let label = p.get("client").and_then(Value::as_str).unwrap_or("unknown");
                 let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
@@ -1028,6 +1086,9 @@ fn dispatch(
                 let (keep, drop): (Vec<String>, Vec<String>) =
                     granted.drain(..).partition(|c| ok.contains(c));
                 granted = keep;
+                for c in &drop {
+                    reasons.insert(c.clone(), json!("policy"));
+                }
                 denied.extend(drop);
             }
             let s = Arc::new(Session {
@@ -1042,8 +1103,8 @@ fn dispatch(
                 lease_until: Mutex::new(std::time::Instant::now() + sh.lease),
                 hard_until: std::time::Instant::now() + sh.lease * 32,
             });
-            let out =
-                json!({"session": s.id, "generation": 1, "granted": granted, "denied": denied});
+            let out = json!({"session": s.id, "generation": 1, "granted": granted, "denied": denied,
+                "deniedReasons": reasons});
             sh.sessions.lock().unwrap().insert(s.id.clone(), s.clone());
             *session = Some(s);
             Ok(out)
@@ -1391,11 +1452,69 @@ fn dispatch(
             s.ops.lock().unwrap().insert(op, (fp, res.clone()));
             Ok(res)
         }
-        _ => Err(RpcError::new(
-            ErrorCode::Unsupported,
-            "rpc",
-            "unknown method",
-        )),
+        #[cfg(feature = "window")]
+        "window.list" => {
+            let s = need_session(session)?;
+            require(&s, "window.list", "window.list")?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(RpcError::new(
+                    ErrorCode::Stopped,
+                    "window.list",
+                    "session stopped",
+                ));
+            }
+            let wp = sh.desktop.windows.as_ref().ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::Unsupported,
+                    "window.list",
+                    "no window provider in this host",
+                )
+                .reason("backendUnavailable")
+            })?;
+            let wins = wp.windows()?;
+            // Capture targets of this session by native id: a window that is also a capture target gets its
+            // session-bound target ref (approve it with targets.pick); only an approved one shows its title.
+            let targets: HashMap<String, TargetRef> = sh
+                .hub
+                .list(&s.id)
+                .into_iter()
+                .map(|(r, d)| (d.id, r))
+                .collect();
+            let approved = s.approved.lock().unwrap().clone();
+            let v: Vec<Value> = wins
+                .into_iter()
+                .map(|w| {
+                    let t = targets.get(&w.id);
+                    let ok = t.is_some_and(|t| approved.contains(t));
+                    let mut o = json!({
+                        "windowId": w.id, "pid": w.pid, "app": w.app, "onScreen": w.on_screen,
+                        "frame": {"x": w.frame[0], "y": w.frame[1], "w": w.frame[2], "h": w.frame[3]},
+                        "target": t.map(|t| t.0.clone()), "approved": ok,
+                    });
+                    if ok {
+                        o["title"] = json!(w.title);
+                    }
+                    o
+                })
+                .collect();
+            Ok(json!({"windows": v, "provider": wp.name(), "simulated": wp.is_simulated()}))
+        }
+        _ => Err(match monio_native_core::registry::group_of_method(method) {
+            // A known method of a group this build lacks: say which kind of "missing" it is.
+            Some(g) => RpcError::new(
+                ErrorCode::Unsupported,
+                "rpc",
+                format!(
+                    "method belongs to group {} which this host does not serve",
+                    g.id
+                ),
+            )
+            .reason(match group_state(sh, g.id) {
+                "available" => "backendUnavailable",
+                r => r,
+            }),
+            None => RpcError::new(ErrorCode::Unsupported, "rpc", "unknown method"),
+        }),
     }
 }
 

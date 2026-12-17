@@ -7,12 +7,20 @@ pub struct Group {
     /// Cargo feature that compiles the group in (None: always part of the host or not implemented yet).
     pub cargo_feature: Option<&'static str>,
     pub risk: &'static str,
+    /// RPC methods that exist only when the group is compiled in.
+    pub rpc_methods: &'static [&'static str],
+    /// MCP tools owned by the group (the client's `TOOLS` table must match).
+    pub mcp_tools: &'static [&'static str],
 }
 
 pub const GROUPS: &[Group] = &[
-    g("core", &["target.select", "metadata.list"], None, "read"),
-    g("screen", &["screen.read"], None, "read"),
-    g("audio-system", &["audio.system"], Some("audio"), "observe"),
+    g("core", &["target.select", "metadata.list"], None, "read").tools(&["monio_describe"]),
+    g("screen", &["screen.read"], None, "read").tools(&["monio_list_targets", "monio_read_frame"]),
+    g("audio-system", &["audio.system"], Some("audio"), "observe").methods(&[
+        "audio.subscribe",
+        "audio.unsubscribe",
+        "audio.dataChannel",
+    ]),
     g("audio-mic", &["audio.mic"], None, "observe"),
     g("audio-playback", &["audio.playback"], None, "act"),
     g("camera", &["camera.read"], None, "observe"),
@@ -25,7 +33,14 @@ pub const GROUPS: &[Group] = &[
     g("input-control", &["input.control"], None, "act"),
     g("ui-tree", &["ui.read"], None, "read"),
     g("ui-act", &["ui.act"], None, "act"),
-    g("window", &["window.manage"], None, "act"),
+    g(
+        "window",
+        &["window.list", "window.manage"],
+        Some("window"),
+        "act",
+    )
+    .methods(&["window.list"])
+    .tools(&["monio_list_windows"]),
     g("trajectory", &["artifact.export"], None, "export"),
     g("record", &["screen.record"], None, "export"),
     g("obs", &[], None, "export"),
@@ -44,7 +59,25 @@ const fn g(
         capabilities,
         cargo_feature,
         risk,
+        rpc_methods: &[],
+        mcp_tools: &[],
     }
+}
+
+impl Group {
+    const fn methods(mut self, m: &'static [&'static str]) -> Self {
+        self.rpc_methods = m;
+        self
+    }
+    const fn tools(mut self, t: &'static [&'static str]) -> Self {
+        self.mcp_tools = t;
+        self
+    }
+}
+
+/// The group that owns an RPC method, when the method is group-specific.
+pub fn group_of_method(method: &str) -> Option<&'static Group> {
+    GROUPS.iter().find(|g| g.rpc_methods.contains(&method))
 }
 
 pub fn group_of(capability: &str) -> Option<&'static Group> {
@@ -99,6 +132,14 @@ mod tests {
                 "{} cargo_feature",
                 g.id
             );
+            let list = |k: &str| -> Vec<String> {
+                t.get(k)
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().map(|v| v.as_str().unwrap().to_string()).collect())
+                    .unwrap_or_default()
+            };
+            assert_eq!(list("rpc_methods"), g.rpc_methods, "{} rpc_methods", g.id);
+            assert_eq!(list("mcp_tools"), g.mcp_tools, "{} mcp_tools", g.id);
         }
     }
 }

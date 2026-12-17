@@ -4,7 +4,11 @@
 #![allow(clippy::result_large_err)]
 pub mod approval;
 pub mod helper;
+#[cfg(feature = "window")]
+pub mod line_helper;
 pub mod peer;
 pub mod server;
 pub use peer::PeerInfo;
-pub use server::{Approve, HostConfig, RunningHost, SessionPolicy, start};
+pub use server::{
+    Approve, DesktopBackends, HostConfig, RunningHost, SessionPolicy, start, start_with,
+};

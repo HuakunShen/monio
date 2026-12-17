@@ -32,7 +32,7 @@ What CUA calls "recording" is two different things; do not mix them: (1) traject
 
 | # | CUA feature | monio today | Xross needs it? | Plan (group) |
 |---|---|---|---|---|
-| G1 | List apps and windows (pid, window id, geometry, on-screen) | `targets.list` lists only approved capture targets | yes: XRS-25 single-window control, FC-39 | `desktop.list` |
+| G1 | List apps and windows (pid, window id, geometry, on-screen) | macOS: `window.list` RPC + `monio_list_windows` (group `window`, capability `window.list`); titles only for approved windows. SIMULATED tests pass; REAL `monio-window-helper` (CGWindowList) built, NOT RUN. Windows/Linux: none | yes: XRS-25 single-window control, FC-39 | `window` |
 | G2 | Accessibility tree of a window with element tokens, snapshots, stale-token refusal (`get_window_state`) | none | yes: XRS-48, FC-74 computer use | `desktop.ax` per OS: macOS AX, Windows UIA, Linux AT-SPI |
 | G3 | Click, double/right click, drag, scroll by element or pixel, background (no raise, no real pointer) | none in the host (the Rust library has global foreground simulate only) | yes: XRS-5 remote input, XRS-25, FC-40 | `desktop.input` background first, foreground fallback, refusal when an OS cannot (Wayland) |
 | G4 | Type text, key, hotkey, set value | none in the host | yes: same as G3 | `desktop.input` |

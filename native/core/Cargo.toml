@@ -9,6 +9,8 @@ description = "Monio native host core: protocol, errors, sessions, capture hub (
 [features]
 default = ["audio"]
 audio = []
+# Desktop-control groups (registry ids): compiled only when named.
+window = []
 
 [dependencies]
 serde.workspace = true
