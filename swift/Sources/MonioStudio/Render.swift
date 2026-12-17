@@ -11,13 +11,19 @@ enum StudioRender {
   static func renderPNG(_ options: StudioOptions, to path: String) -> Bool {
     _ = NSApplication.shared
     let state = StudioState(page: options.page, recordLaunch: false)
+    return renderPNG(state: state, dark: options.dark, to: path)
+  }
+
+  /// Renders `state`'s current page. Used by tests that want a page in a specific state.
+  static func renderPNG(state: StudioState, dark: Bool, to path: String) -> Bool {
+    _ = NSApplication.shared
     // A render shows real, free state only. The sources page registers devices lazily, so keep the page cheap.
     let size = NSSize(width: 1100, height: 760)
     let window = NSWindow(
       contentRect: NSRect(origin: .zero, size: size),
       styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
-    window.appearance = NSAppearance(named: options.dark ? .darkAqua : .aqua)
-    let root = RootView(state: state).preferredColorScheme(options.dark ? .dark : .light)
+    window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    let root = RootView(state: state).preferredColorScheme(dark ? .dark : .light)
     let hosting = NSHostingView(rootView: root)
     hosting.frame = NSRect(origin: .zero, size: size)
     window.contentView = hosting

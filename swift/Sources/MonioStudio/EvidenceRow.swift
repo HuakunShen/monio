@@ -39,8 +39,12 @@ struct EvidenceRow: Equatable, Identifiable {
           : EvidenceRow(name: "Host", status: .real, note: "Connected and host.describe answered (monio-host \(summary.version))."))
     case .stopped(let reason):
       rows.append(EvidenceRow(name: "Host", status: .notRun, note: "Not connected: \(reason)"))
-    case .notChecked, .checking:
-      rows.append(EvidenceRow(name: "Host", status: .notRun, note: "Not checked yet. Pick a runtime directory on Overview."))
+    case .notChecked, .checking, .starting:
+      rows.append(EvidenceRow(name: "Host", status: .notRun, note: "Not started yet. Start it on Overview."))
+    case .binaryNotFound:
+      rows.append(EvidenceRow(name: "Host", status: .notRun, note: "No monio-host binary: set MONIO_HOST_BIN or bundle it in Contents/Helpers."))
+    case .dropped(let reason):
+      rows.append(EvidenceRow(name: "Host", status: .notRun, note: "Connection dropped: \(reason)"))
     }
     rows.append(
       obsPublishing

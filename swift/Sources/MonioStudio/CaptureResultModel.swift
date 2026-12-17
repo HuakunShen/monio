@@ -40,6 +40,8 @@ enum PNGEncoder {
 final class CaptureModel: ObservableObject {
   @Published private(set) var latest: CaptureResult?
   @Published private(set) var phase: CapturePhase = .idle
+  /// The user's choice of frames: synthetic always works; real needs Screen Recording granted.
+  @Published var forceSynthetic = false
   private var controller: PickerOverlayController?
 
   /// Store a committed shot. The previous result is replaced only by a successful new one.
@@ -102,7 +104,7 @@ final class CaptureModel: ObservableObject {
   }
 
   func savePNG() {
-    guard let latest else { return }
+    guard let latest, !StudioLaunch.options.automated else { return }
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.png]
     panel.nameFieldStringValue = "monio-shot-\(latest.pixelWidth)x\(latest.pixelHeight).png"
