@@ -18,11 +18,22 @@ let package = Package(
     // what the OS actually does.
     .executable(name: "monio-capture-demo", targets: ["MonioCaptureDemo"]),
     .executable(name: "monio-selftest", targets: ["MonioSelfTest"]),
+    // Native-host SDK pieces (see ../native): read-only permission checks, and
+    // single-window ScreenCaptureKit capture that never falls back to a display crop.
+    .library(name: "MonioConsent", targets: ["MonioConsent"]),
+    .library(name: "MonioCapture", targets: ["MonioCapture"]),
+    .executable(name: "monio-consent-probe", targets: ["MonioConsentProbe"]),
+    .executable(name: "monio-fixture-window", targets: ["MonioFixtureWindow"]),
   ],
   targets: [
     .target(name: "MonioInput"),
     .executableTarget(name: "MonioCaptureDemo", dependencies: ["MonioInput"]),
     .executableTarget(name: "MonioSelfTest", dependencies: ["MonioInput"]),
+    .target(name: "MonioConsent"),
+    .target(name: "MonioCapture", dependencies: ["MonioConsent"]),
+    .executableTarget(name: "MonioConsentProbe", dependencies: ["MonioConsent", "MonioCapture"]),
+    .executableTarget(name: "MonioFixtureWindow"),
     .testTarget(name: "MonioInputTests", dependencies: ["MonioInput"]),
+    .testTarget(name: "MonioConsentTests", dependencies: ["MonioConsent"]),
   ]
 )
