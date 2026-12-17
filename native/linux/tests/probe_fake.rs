@@ -1,15 +1,18 @@
-//! Session probe with fake inputs only (LS-C, review 28). No X connection, no D-Bus, no device,
-//! no service start: every answer comes from the fake `Source`, which records each D-Bus call so
-//! the tests can check what the probe asked for.
+//! Session probe with fake inputs only (LS-C). No X connection, no D-Bus, no device, no service
+//! start: every answer comes from the fake `Source`, which records each D-Bus call so the tests can
+//! check what the probe asked for.
 //!
-//! The X fakes use the values a real server reports: vendor "The X.Org Foundation" for both plain
-//! X11 and XWayland (review 28, MF-1). XWayland is recognized by its markers only: the extension
-//! `XWAYLAND` and the output name prefix `XWAYLAND`. Portal fakes give a real `AvailableSourceTypes`
-//! bit set (monitor 1, window 2).
+//! The X fakes use the values a real server reports: vendor "The X.Org Foundation" for both plain X11
+//! and XWayland. XWayland is recognized by its markers only (the extension `XWAYLAND` or an output
+//! name starting with `XWAYLAND`). A vendor string that names XWayland, with no marker, blocks X11 and
+//! marks nothing (review 30, MF-3b). Portal fakes give a real `AvailableSourceTypes` bit set (monitor
+//! 1, window 2, virtual 4).
 #![cfg(target_os = "linux")]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 
 use monio_native_linux::probe::{
     DbusCall, DbusReply, Decision, EnvSource, Fact, NameOwner, PORTAL_NAME, PortalFacts, Source,
@@ -18,20 +21,21 @@ use monio_native_linux::probe::{
 
 const MONITOR: u32 = 1;
 const WINDOW: u32 = 2;
+const VIRTUAL: u32 = 4;
 const ORG_X: &str = "The X.Org Foundation";
 
 type DbusAnswer = Box<dyn Fn(&DbusCall) -> Option<Result<DbusReply, &'static str>>>;
 
 #[derive(Default)]
 struct Fake {
-    env: HashMap<String, String>,
+    env: HashMap<String, OsString>,
     x: Option<XOutcome>,
     dbus: Option<DbusAnswer>,
     calls: RefCell<Vec<DbusCall>>,
 }
 
 impl Source for Fake {
-    fn env(&self, name: &str) -> Option<String> {
+    fn env_os(&self, name: &str) -> Option<OsString> {
         self.env.get(name).cloned()
     }
     fn x_probe(&self) -> Option<XOutcome> {
@@ -43,10 +47,10 @@ impl Source for Fake {
     }
 }
 
-fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+fn env(pairs: &[(&str, &str)]) -> HashMap<String, OsString> {
     pairs
         .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .map(|(k, v)| (k.to_string(), OsString::from(v)))
         .collect()
 }
 
@@ -101,15 +105,19 @@ fn portal_absent() -> DbusAnswer {
     portal(Ok(DbusReply::Bool(false)), Ok(DbusReply::U32(0)))
 }
 
-fn wayland_env() -> HashMap<String, String> {
+fn wayland_env() -> HashMap<String, OsString> {
     env(&[
         ("XDG_SESSION_TYPE", "wayland"),
         ("WAYLAND_DISPLAY", "wayland-0"),
     ])
 }
 
-fn x11_env() -> HashMap<String, String> {
+fn x11_env() -> HashMap<String, OsString> {
     env(&[("XDG_SESSION_TYPE", "x11"), ("DISPLAY", ":0")])
+}
+
+fn is_not_determined(d: &Decision) -> bool {
+    matches!(d, Decision::NotDetermined(_))
 }
 
 // ---- plain X11: measured facts decide
@@ -190,7 +198,7 @@ fn window_portal_with_failed_x_chooses_portal_and_records_types() {
     }
 }
 
-// ---- MF-1: XWayland is recognized by its markers, never by the vendor string
+// ---- MF-1: XWayland is recognized by its markers only
 
 #[test]
 fn xwayland_with_window_portal_is_portal_not_x11() {
@@ -222,7 +230,7 @@ fn xwayland_with_unknown_portal_is_not_determined_not_x11() {
         dbus: Some(portal(Err("bus unreachable"), Ok(DbusReply::U32(0)))),
         ..Default::default()
     };
-    assert!(matches!(decide(&probe(&fake)), Decision::NotDetermined(_)));
+    assert!(is_not_determined(&decide(&probe(&fake))));
 }
 
 #[test]
@@ -240,10 +248,7 @@ fn older_xwayland_without_marker_and_wayland_env_is_not_determined() {
         ..Default::default()
     };
     let decision = decide(&probe(&fake));
-    assert!(
-        matches!(decision, Decision::NotDetermined(_)),
-        "got {decision:?}"
-    );
+    assert!(is_not_determined(&decision), "got {decision:?}");
     assert_ne!(decision, Decision::X11);
 }
 
@@ -255,7 +260,7 @@ fn wayland_hint_with_plain_looking_outputs_is_not_x11() {
         dbus: Some(portal_absent()),
         ..Default::default()
     };
-    assert!(matches!(decide(&probe(&fake)), Decision::NotDetermined(_)));
+    assert!(is_not_determined(&decide(&probe(&fake))));
 }
 
 #[test]
@@ -266,25 +271,48 @@ fn plain_x11_without_output_names_is_not_determined() {
         dbus: Some(portal_absent()),
         ..Default::default()
     };
-    assert!(matches!(decide(&probe(&fake)), Decision::NotDetermined(_)));
+    assert!(is_not_determined(&decide(&probe(&fake))));
 }
 
 #[test]
 fn vendor_string_alone_never_marks_xwayland() {
-    // The vendor text "XWayland" is not a marker. With no other marker and plain outputs, the
-    // result follows the other facts and never the vendor.
+    // The vendor text "XWayland" with no marker is a conflict (review 30, MF-3b): it blocks X11, and
+    // it never selects XWaylandOnly or the portal, whatever the portal answers.
+    for dbus in [
+        portal_absent(),
+        portal_types(WINDOW),
+        portal(Err("no bus"), Ok(DbusReply::U32(0))),
+    ] {
+        let fake = Fake {
+            env: x11_env(),
+            x: Some(XOutcome::Opened {
+                vendor: "XWayland".into(),
+                extensions: names(&["Composite"]),
+                outputs: Fact::Measured(names(&["HDMI-1"])),
+                untrusted: false,
+            }),
+            dbus: Some(dbus),
+            ..Default::default()
+        };
+        let decision = decide(&probe(&fake));
+        assert!(is_not_determined(&decision), "got {decision:?}");
+    }
+}
+
+#[test]
+fn vendor_naming_xwayland_does_not_block_a_real_marker() {
     let fake = Fake {
-        env: x11_env(),
+        env: wayland_env(),
         x: Some(XOutcome::Opened {
             vendor: "XWayland".into(),
-            extensions: names(&["Composite"]),
-            outputs: Fact::Measured(names(&["HDMI-1"])),
+            extensions: names(&["Composite", "XWAYLAND"]),
+            outputs: Fact::Measured(names(&["XWAYLAND0"])),
             untrusted: false,
         }),
-        dbus: Some(portal_absent()),
+        dbus: Some(portal_types(MONITOR | WINDOW)),
         ..Default::default()
     };
-    assert_eq!(decide(&probe(&fake)), Decision::X11);
+    assert_eq!(decide(&probe(&fake)), Decision::Portal);
 }
 
 #[test]
@@ -295,6 +323,23 @@ fn output_name_marker_alone_marks_xwayland() {
             vendor: ORG_X.into(),
             extensions: names(&["Composite"]),
             outputs: Fact::Measured(names(&["XWAYLAND0"])),
+            untrusted: false,
+        }),
+        dbus: Some(portal_absent()),
+        ..Default::default()
+    };
+    assert_eq!(decide(&probe(&fake)), Decision::XWaylandOnly);
+}
+
+#[test]
+fn second_output_name_marker_is_enough() {
+    // R4: the marker is checked on every output, not only the first.
+    let fake = Fake {
+        env: x11_env(),
+        x: Some(XOutcome::Opened {
+            vendor: ORG_X.into(),
+            extensions: names(&["Composite"]),
+            outputs: Fact::Measured(names(&["HDMI-1", "XWAYLAND1"])),
             untrusted: false,
         }),
         dbus: Some(portal_absent()),
@@ -318,7 +363,164 @@ fn extension_marker_alone_marks_xwayland_without_output_names() {
     assert_eq!(decide(&probe(&fake)), Decision::XWaylandOnly);
 }
 
-// ---- MF-2: the portal provides window capture only when its types say so
+// ---- MF-3a: RandR answers that say nothing about the display are not plain X11
+
+#[test]
+fn empty_output_list_is_not_determined() {
+    let fake = Fake {
+        env: x11_env(),
+        x: Some(x_plain(Fact::Measured(Vec::new()))),
+        dbus: Some(portal_absent()),
+        ..Default::default()
+    };
+    assert!(is_not_determined(&decide(&probe(&fake))));
+}
+
+#[test]
+fn output_list_with_an_empty_name_is_not_determined() {
+    for list in [names(&[""]), names(&["HDMI-1", ""])] {
+        let fake = Fake {
+            env: x11_env(),
+            x: Some(x_plain(Fact::Measured(list.clone()))),
+            dbus: Some(portal_absent()),
+            ..Default::default()
+        };
+        assert!(is_not_determined(&decide(&probe(&fake))), "{list:?}");
+    }
+}
+
+#[test]
+fn unknown_output_answer_is_not_determined_with_an_x11_environment() {
+    let fake = Fake {
+        env: x11_env(),
+        x: Some(x_plain(Fact::Unknown("RandR query failed"))),
+        dbus: Some(portal_absent()),
+        ..Default::default()
+    };
+    assert!(is_not_determined(&decide(&probe(&fake))));
+}
+
+// ---- MF-3 environment: each Wayland clue alone blocks X11, and a non-UTF-8 value still counts
+
+#[test]
+fn wayland_display_alone_blocks_x11() {
+    let fake = Fake {
+        env: env(&[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-0")]),
+        x: Some(x_plain(Fact::Measured(names(&["HDMI-1"])))),
+        dbus: Some(portal_absent()),
+        ..Default::default()
+    };
+    assert!(is_not_determined(&decide(&probe(&fake))));
+}
+
+#[test]
+fn xdg_session_type_wayland_alone_blocks_x11() {
+    let fake = Fake {
+        env: env(&[("DISPLAY", ":0"), ("XDG_SESSION_TYPE", "wayland")]),
+        x: Some(x_plain(Fact::Measured(names(&["HDMI-1"])))),
+        dbus: Some(portal_absent()),
+        ..Default::default()
+    };
+    assert!(is_not_determined(&decide(&probe(&fake))));
+}
+
+#[test]
+fn xdg_session_type_is_compared_without_regard_to_case() {
+    let fake = Fake {
+        env: env(&[("DISPLAY", ":0"), ("XDG_SESSION_TYPE", "Wayland")]),
+        x: Some(x_plain(Fact::Measured(names(&["HDMI-1"])))),
+        dbus: Some(portal_absent()),
+        ..Default::default()
+    };
+    assert!(is_not_determined(&decide(&probe(&fake))));
+}
+
+#[test]
+fn non_utf8_wayland_display_still_counts_as_set() {
+    let mut fake_env = env(&[("DISPLAY", ":0"), ("XDG_SESSION_TYPE", "x11")]);
+    fake_env.insert(
+        "WAYLAND_DISPLAY".into(),
+        OsString::from_vec(vec![0xff, 0xfe]),
+    );
+    let fake = Fake {
+        env: fake_env,
+        x: Some(x_plain(Fact::Measured(names(&["HDMI-1"])))),
+        dbus: Some(portal_absent()),
+        ..Default::default()
+    };
+    let facts = probe(&fake);
+    assert!(facts.env.wayland_display_set);
+    assert!(is_not_determined(&decide(&facts)));
+}
+
+#[test]
+fn environment_clues_alone_decide_nothing() {
+    let fake = Fake {
+        env: env(&[
+            ("DISPLAY", ":0"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("XDG_SESSION_TYPE", "x11"),
+        ]),
+        ..Default::default()
+    };
+    let facts = probe(&fake);
+    assert!(facts.env.display_set && facts.env.wayland_display_set);
+    assert_eq!(facts.x, Fact::NotTested);
+    assert_eq!(facts.portal, Fact::NotTested);
+    assert!(is_not_determined(&decide(&facts)));
+}
+
+#[test]
+fn empty_display_variables_count_as_unset() {
+    let fake = Fake {
+        env: env(&[("DISPLAY", ""), ("WAYLAND_DISPLAY", "")]),
+        ..Default::default()
+    };
+    let facts = probe(&fake);
+    assert!(!facts.env.display_set);
+    assert!(!facts.env.wayland_display_set);
+}
+
+#[test]
+fn unknown_session_type_is_recorded_and_claims_nothing() {
+    let fake = Fake {
+        env: env(&[("XDG_SESSION_TYPE", "tty")]),
+        ..Default::default()
+    };
+    let facts = probe(&fake);
+    assert_eq!(facts.env.xdg_session_type.as_deref(), Some("tty"));
+    assert!(is_not_determined(&decide(&facts)));
+}
+
+// ---- MF-2 and its boundaries: the portal provides windows only when the bit says so
+
+#[test]
+fn portal_source_type_bits_decide_window_support() {
+    // R8, R9: only bit 2 (window) gives Portal. 0, 1, 4 and their combinations without 2 do not.
+    for types in 0u32..8 {
+        let expect_window = types & WINDOW != 0;
+        let fake = Fake {
+            x: Some(XOutcome::Failed("refused".into())),
+            dbus: Some(portal_types(types)),
+            ..Default::default()
+        };
+        let decision = decide(&probe(&fake));
+        if expect_window {
+            assert_eq!(decision, Decision::Portal, "types {types}");
+        } else {
+            assert_eq!(decision, Decision::PortalWithoutWindows, "types {types}");
+        }
+    }
+    let virtual_only = Fake {
+        x: Some(XOutcome::Failed("refused".into())),
+        dbus: Some(portal_types(VIRTUAL)),
+        ..Default::default()
+    };
+    assert_eq!(
+        decide(&probe(&virtual_only)),
+        Decision::PortalWithoutWindows
+    );
+}
 
 #[test]
 fn portal_monitor_only_is_without_windows_not_portal() {
@@ -352,18 +554,19 @@ fn xwayland_with_monitor_only_portal_is_without_windows() {
 }
 
 #[test]
-fn portal_source_types_error_is_unknown_not_zero_and_not_portal() {
+fn portal_source_types_not_measured_is_not_window_support() {
+    // R10: an owned portal whose source types never arrived must not count as window support.
     let fake = Fake {
         x: Some(XOutcome::Failed("refused".into())),
         dbus: Some(portal(Ok(DbusReply::Bool(true)), Err("property error"))),
         ..Default::default()
     };
     let facts = probe(&fake);
+    assert!(is_not_determined(&decide(&facts)));
     match &facts.portal {
         Fact::Measured(p) => assert_eq!(p.source_types, Fact::Unknown("property error")),
         other => panic!("portal not measured: {other:?}"),
     }
-    assert!(matches!(decide(&facts), Decision::NotDetermined(_)));
 }
 
 #[test]
@@ -380,7 +583,7 @@ fn portal_source_types_wrong_reply_type_is_not_determined() {
         }
         other => panic!("portal not measured: {other:?}"),
     }
-    assert!(matches!(decide(&facts), Decision::NotDetermined(_)));
+    assert!(is_not_determined(&decide(&facts)));
 }
 
 #[test]
@@ -398,7 +601,7 @@ fn portal_owner_number_reply_is_unknown_and_reads_nothing_more() {
         }
         other => panic!("portal not measured: {other:?}"),
     }
-    assert!(matches!(decide(&facts), Decision::NotDetermined(_)));
+    assert!(is_not_determined(&decide(&facts)));
     assert_eq!(
         fake.calls.borrow().len(),
         1,
@@ -409,45 +612,6 @@ fn portal_owner_number_reply_is_unknown_and_reads_nothing_more() {
 // ---- unknown and not tested: never None
 
 #[test]
-fn environment_clues_alone_decide_nothing() {
-    let fake = Fake {
-        env: env(&[
-            ("DISPLAY", ":0"),
-            ("WAYLAND_DISPLAY", "wayland-0"),
-            ("XDG_SESSION_TYPE", "x11"),
-        ]),
-        ..Default::default()
-    };
-    let facts = probe(&fake);
-    assert!(facts.env.display_set && facts.env.wayland_display_set);
-    assert_eq!(facts.x, Fact::NotTested);
-    assert_eq!(facts.portal, Fact::NotTested);
-    assert!(matches!(decide(&facts), Decision::NotDetermined(_)));
-}
-
-#[test]
-fn empty_display_variables_count_as_unset() {
-    let fake = Fake {
-        env: env(&[("DISPLAY", ""), ("WAYLAND_DISPLAY", "")]),
-        ..Default::default()
-    };
-    let facts = probe(&fake);
-    assert!(!facts.env.display_set);
-    assert!(!facts.env.wayland_display_set);
-}
-
-#[test]
-fn unknown_session_type_is_recorded_and_claims_nothing() {
-    let fake = Fake {
-        env: env(&[("XDG_SESSION_TYPE", "tty")]),
-        ..Default::default()
-    };
-    let facts = probe(&fake);
-    assert_eq!(facts.env.xdg_session_type.as_deref(), Some("tty"));
-    assert!(matches!(decide(&facts), Decision::NotDetermined(_)));
-}
-
-#[test]
 fn unmeasured_x_is_not_determined_not_none() {
     let fake = Fake {
         dbus: Some(portal_absent()),
@@ -455,7 +619,7 @@ fn unmeasured_x_is_not_determined_not_none() {
     };
     let facts = probe(&fake);
     assert_eq!(facts.x, Fact::NotTested);
-    assert!(matches!(decide(&facts), Decision::NotDetermined(_)));
+    assert!(is_not_determined(&decide(&facts)));
     assert_ne!(decide(&facts), Decision::None);
 }
 
@@ -468,7 +632,7 @@ fn dbus_error_on_name_owner_is_unknown_not_absent() {
     };
     let facts = probe(&fake);
     assert_eq!(facts.portal, Fact::Unknown("no bus"));
-    assert!(matches!(decide(&facts), Decision::NotDetermined(_)));
+    assert!(is_not_determined(&decide(&facts)));
     assert_ne!(decide(&facts), Decision::None);
 }
 
@@ -546,7 +710,7 @@ fn source_without_dbus_answer_gives_portal_not_tested() {
     let facts = probe(&fake);
     assert_eq!(facts.portal, Fact::NotTested);
     assert!(fake.calls.borrow().iter().all(DbusCall::no_auto_start));
-    assert!(matches!(decide(&facts), Decision::NotDetermined(_)));
+    assert!(is_not_determined(&decide(&facts)));
 }
 
 #[test]
@@ -564,4 +728,30 @@ fn env_source_measures_only_environment_variables() {
     let facts = probe(&EnvSource);
     assert_eq!(facts.x, Fact::NotTested);
     assert_eq!(facts.portal, Fact::NotTested);
+}
+
+#[test]
+fn owned_portal_whose_property_reads_are_not_answered_is_not_window_support() {
+    // R10: the owner is measured, but the source never answers the property reads (NotTested).
+    // An unmeasured source type set must not count as window support.
+    let fake = Fake {
+        x: Some(XOutcome::Failed("refused".into())),
+        dbus: Some(Box::new(|call: &DbusCall| {
+            if call.member() == "NameHasOwner" {
+                Some(Ok(DbusReply::Bool(true)))
+            } else {
+                None
+            }
+        })),
+        ..Default::default()
+    };
+    let facts = probe(&fake);
+    match &facts.portal {
+        Fact::Measured(p) => {
+            assert_eq!(p.owner, NameOwner::Owned);
+            assert_eq!(p.source_types, Fact::NotTested);
+        }
+        other => panic!("portal not measured: {other:?}"),
+    }
+    assert!(is_not_determined(&decide(&facts)));
 }

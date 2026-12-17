@@ -14,73 +14,36 @@ Linux-only crate. `probe` (LS-C) and `fixtures` (LS-D) are in place; `x11` is st
    is cfg'd out. The sample binary `monio-linux-sample` (feature `test-bins`) shows the rule and is
    tested on every OS by `tests/sample_bin.rs` (run with `--features test-bins`).
 
-## Session probe (LS-C, design 01 5.1, fixed per review 28)
+## Session probe (LS-C, design 01 5.1, review 30)
 
 `probe::probe(&dyn Source)` returns `SessionFacts` (env clues, X outcome, portal facts). It makes
 no connection itself. `Source` is the only way in: `EnvSource` (real) reads environment variables
-only; X and D-Bus return `None` ("not tested"). `DbusCall` always carries the no-auto-start flag
-and has no constructor that clears it.
+only, with `var_os`, so a value that is not UTF-8 still counts as set; X and D-Bus return `None`
+("not tested"). `DbusCall` always carries the no-auto-start flag and has no constructor that clears it.
 
 Decision rules:
 
-- Environment clues never grant a provider. A Wayland hint only blocks an X11 claim.
-- XWayland is recognized only by markers: the extension `XWAYLAND`, or a RandR output name starting
-  with `XWAYLAND`. The vendor string is never read (a real XWayland reports "The X.Org Foundation").
-- Plain X11 needs measured output names and no Wayland hint. Without them the answer is
-  `NotDetermined`, because XWayland cannot be ruled out.
+- Environment clues never grant a provider. A Wayland clue (`WAYLAND_DISPLAY` set, or
+  `XDG_SESSION_TYPE` equal to `wayland` ignoring case) only blocks an X11 claim.
+- XWayland is recognized only by markers: the extension `XWAYLAND`, or any RandR output name starting
+  with `XWAYLAND`. The vendor string never marks XWayland. A vendor that names XWayland with no marker
+  gives `NotDetermined`, and never X11 or the portal.
+- Plain X11 needs RandR outputs that are non-empty, with no empty name, and no Wayland clue. An empty,
+  partly empty or unknown answer gives `NotDetermined`.
 - The portal provides window capture only when `AvailableSourceTypes` was measured and has bit 2
-  (window). Measured without it gives `PortalWithoutWindows`. Unknown gives `NotDetermined`.
-- `None` only when X failed and the portal is measured absent. Unmeasured or unknown facts never give
-  `None`.
-- Property reads happen only when `org.freedesktop.portal.Desktop` has an owner. Only
-  `version` and `AvailableSourceTypes` are read, on `org.freedesktop.portal.ScreenCast`.
+  (window). Measured without it gives `PortalWithoutWindows`. Unknown or not measured gives `NotDetermined`.
+- `None` only when X failed and the portal is measured absent. Unmeasured or unknown facts never give `None`.
+- Property reads happen only when `org.freedesktop.portal.Desktop` has an owner. Only `version` and
+  `AvailableSourceTypes` are read, on `org.freedesktop.portal.ScreenCast`.
 
-Tests (`tests/probe_fake.rs`, 31 cases) use fake sources only, with real-looking values. Not tested
-here, and BLOCKED until the private-harness GO (R-03): a real X connection (XWayland or X11), a real
-D-Bus session, any portal call, PipeWire, `/dev`, and any autostart. The host CLI does not use the
-probe.
+Tests (`tests/probe_fake.rs`, 42 cases) use fake sources only. They are not measurements of a real
+server or portal. Not tested here, and BLOCKED until the private-harness GO (R-03) or a VM run: a real
+X connection (XWayland or X11), a real D-Bus session, any portal call, PipeWire, `/dev`, and any
+autostart. The host CLI does not use the probe.
 
-### Reproducible mutants
-
-Each mutant is applied to a disposable copy of the crate (never the worktree). Apply it, run
-`cargo test -p monio-native-linux --test probe_fake`, and expect at least one failure. Results on
-this commit: all 12 fail. The seven mutants mentioned in an earlier note were not kept as a list,
-so they are not claimed here.
-
-| ID | Change (file) | Failing test(s) |
-|---|---|---|
-| M1 | drop extension marker (`decide.rs`) | `extension_marker_alone_marks_xwayland_without_output_names` |
-| M2 | restore vendor check (`decide.rs`) | `vendor_string_alone_never_marks_xwayland` |
-| M3 | outputs not measured treated as plain (`decide.rs`) | `plain_x11_without_output_names_is_not_determined` |
-| M4 | Wayland hint ignored (`decide.rs`) | `wayland_hint_with_plain_looking_outputs_is_not_x11` |
-| M5 | portal types ignored (`decide.rs`) | `portal_monitor_only_is_without_windows_not_portal`, and 2 more |
-| M6 | no-window types counted as window (`decide.rs`) | same 3 as M5 |
-| M7 | XWayland with absent portal gives X11 (`decide.rs`) | `xwayland_with_absent_portal_is_x_windows_only_not_x11`, and 2 more |
-| M8 | property error read as 0 (`mod.rs`) | `portal_source_types_error_is_unknown_not_zero_and_not_portal` |
-| M9 | NameHasOwner number counted as owned (`mod.rs`) | `portal_owner_number_reply_is_unknown_and_reads_nothing_more` |
-| M10 | property sent to wrong interface (`source.rs`) | `owned_portal_reads_exactly_the_two_screencast_properties` |
-| M11 | wrong portal path (`source.rs`) | `owned_portal_reads_exactly_the_two_screencast_properties` |
-| M12 | no-auto-start cleared (`source.rs`) | `every_dbus_call_carries_no_auto_start`, and 1 more |
-
-### Differential, `abe158e` against the fix
-
-Same 90 input combinations (2 env × 9 X outcomes × 5 portal outcomes), decided by the old and the
-new `decide` (each in a fresh target directory). 67 rows changed. Of these, the XWayland and portal
-rows changed as review 28 asked:
-
-- XWayland real markers with window portal: `X11` → `Portal`.
-- XWayland real markers with absent portal: `X11` → `XWaylandOnly`.
-- XWayland real markers with monitor-only portal: `X11` → `PortalWithoutWindows`.
-- XWayland real markers with unknown portal: `X11` → `NotDetermined`.
-- XWayland vendor-only fake (vendor "XWayland", no marker): old gave `Portal` / `XWaylandOnly`;
-  new gives `X11` (no marker, measured plain outputs, env X11). See the open point below.
-- Plain X11 with unmeasured output names: `X11` → `NotDetermined`.
-- Monitor-only portal with failed or not tested X: `Portal` → `PortalWithoutWindows`.
-- Portal types error: `Portal` → `NotDetermined`.
-
-Open point: with the vendor string "XWayland" and no other marker, the new code gives `X11`. Real
-XWayland never reports this vendor, so this input is an invented conflict. Whether a conflict should
-also fail safe is for the reviewer.
+Still open for a VM run (not done here): the XWayland extension list and RandR output names from real
+XWayland 22.1 and 23.x (a 23.x build without the extension, with connector names, is the known gap),
+and a real portal's `AvailableSourceTypes`.
 
 ## Fixtures (LS-D, review 09 LS-D, R-04, R-06)
 

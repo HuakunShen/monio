@@ -71,19 +71,19 @@ impl DbusCall {
 /// does not test that"; the probe then reports `NotTested`.
 pub trait Source {
     /// An environment variable (read only).
-    fn env(&self, name: &str) -> Option<String>;
+    fn env_os(&self, name: &str) -> Option<std::ffi::OsString>;
     /// An X connection outcome, or `None` when this source makes no X connection.
     fn x_probe(&self) -> Option<crate::probe::facts::XOutcome>;
     /// A D-Bus call with the no-auto-start flag, or `None` when this source makes no D-Bus call.
     fn dbus_call(&self, call: &DbusCall) -> Option<Result<DbusReply, &'static str>>;
 }
 
-/// The only real source in LS-C: environment variables, read with `std::env::var`.
+/// The only real source in LS-C: environment variables, read with `std::env::var_os`, so a value that is not UTF-8 still counts as set.
 pub struct EnvSource;
 
 impl Source for EnvSource {
-    fn env(&self, name: &str) -> Option<String> {
-        std::env::var(name).ok()
+    fn env_os(&self, name: &str) -> Option<std::ffi::OsString> {
+        std::env::var_os(name)
     }
     fn x_probe(&self) -> Option<crate::probe::facts::XOutcome> {
         None

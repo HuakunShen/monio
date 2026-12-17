@@ -73,7 +73,31 @@ fn portal_windows(facts: &SessionFacts) -> PortalWindows {
 
 /// A Wayland session hint from the environment. It only blocks an X11 claim.
 fn wayland_hint(facts: &SessionFacts) -> bool {
-    facts.env.wayland_display_set || facts.env.xdg_session_type.as_deref() == Some("wayland")
+    facts.env.wayland_display_set
+        || facts
+            .env
+            .xdg_session_type
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("wayland"))
+}
+
+/// The vendor text is never a marker. It blocks an X11 claim when it names XWayland but no marker
+/// confirms it (review 30, MF-3b). A real XWayland does not report this vendor.
+fn vendor_names_xwayland(vendor: &str) -> bool {
+    vendor.to_ascii_lowercase().contains("xwayland")
+}
+
+/// RandR outputs can show plain X11 only when the list is non-empty and every name is non-empty
+/// (review 30, MF-3a). An empty answer says nothing about XWayland.
+fn outputs_confirm_plain(outputs: &Fact<Vec<String>>) -> Result<(), &'static str> {
+    match outputs {
+        Fact::Measured(names) if names.is_empty() => Err("RandR reported no outputs"),
+        Fact::Measured(names) if names.iter().any(String::is_empty) => {
+            Err("RandR reported an empty output name")
+        }
+        Fact::Measured(_) => Ok(()),
+        _ => Err("X output names not measured; XWayland cannot be ruled out"),
+    }
 }
 
 /// The XWayland markers, taken from the extension list and the RandR output names.
@@ -87,10 +111,10 @@ pub fn decide(facts: &SessionFacts) -> Decision {
     let portal = portal_windows(facts);
 
     if let Fact::Measured(XOutcome::Opened {
+        vendor,
         extensions,
         outputs,
         untrusted,
-        ..
     }) = &facts.x
     {
         if xwayland_marked(extensions, outputs) {
@@ -103,10 +127,13 @@ pub fn decide(facts: &SessionFacts) -> Decision {
                 }
             };
         }
-        if !matches!(outputs, Fact::Measured(_)) {
+        if vendor_names_xwayland(vendor) {
             return Decision::NotDetermined(
-                "X output names not measured; XWayland cannot be ruled out",
+                "vendor names XWayland without a marker; not classified either way",
             );
+        }
+        if let Err(reason) = outputs_confirm_plain(outputs) {
+            return Decision::NotDetermined(reason);
         }
         if wayland_hint(facts) {
             return Decision::NotDetermined(

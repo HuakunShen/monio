@@ -18,9 +18,11 @@ pub use source::{DbusCall, DbusReply, EnvSource, PORTAL_NAME, Source};
 /// Gather the facts from `source`. Calls only the source's read methods.
 pub fn probe(source: &dyn Source) -> SessionFacts {
     let env = EnvFacts {
-        xdg_session_type: source.env("XDG_SESSION_TYPE"),
-        wayland_display_set: source.env("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
-        display_set: source.env("DISPLAY").is_some_and(|v| !v.is_empty()),
+        xdg_session_type: source
+            .env_os("XDG_SESSION_TYPE")
+            .map(|v| v.to_string_lossy().into_owned()),
+        wayland_display_set: is_set(source.env_os("WAYLAND_DISPLAY")),
+        display_set: is_set(source.env_os("DISPLAY")),
     };
     let x = match source.x_probe() {
         Some(outcome) => Fact::Measured(outcome),
@@ -64,4 +66,9 @@ fn read_u32(source: &dyn Source, call: DbusCall) -> Fact<u32> {
         Some(Ok(DbusReply::U32(v))) => Fact::Measured(v),
         Some(Ok(_)) => Fact::Unknown("unexpected property type"),
     }
+}
+
+/// A variable counts as set when it exists and is not empty, whatever its bytes are (review 30, CD-5).
+fn is_set(value: Option<std::ffi::OsString>) -> bool {
+    value.is_some_and(|v| !v.is_empty())
 }
