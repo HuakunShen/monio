@@ -205,3 +205,32 @@ NOT done: Swift and TS bindings, the `--token-fd` path (the handle starts the ho
 - MCP narrowing (`s04_mcp_narrowing.rs`): an unknown `--tools` name fails at launch, an unselected tool cannot run, and a selected tool without its grant is a tool error, not data.
 - Trimming evidence: `scripts/s04-trim-check.sh` calls `scripts/group-markers-check.sh` for the desktop groups and adds the audio check (`data.readAudio` absent from the `--no-default-features` host, present in the default host).
 - Run: `cargo build --workspace --bins` first (the `monio` CLI is a separate binary that the MCP tests start), then `cargo test -p monio-native-host --test s04_layers --test s04_forged_grants --test s04_malformed_frames --test s04_no_prompt_without_grant --test s04_mcp_narrowing`.
+
+## Screen recording group `record` (slice R2, 2026-12-18) — SIMULATED provider only
+
+Cargo feature `record` (host, off by default; `cargo build -p monio-native-host --features record`). Design:
+Drive `monio/2026-12-18-xross-kunkun-explore/05-record-trajectory-design.md`. The only provider wired so far is
+core's `SyntheticRecorder` (placeholder bytes, valid manifest); the REAL helper recorder is slice R4.
+
+- Host owner setup: `DesktopBackends.record = Some(RecordConfig { dir, limits, indicator, provider, .. })`, or CLI
+  `--record-provider synthetic --recordings-dir ABS_DIR [--record-max-seconds N] [--record-max-bytes N]
+  [--record-min-free-bytes N] [--record-indicator stderr|none]` (`stderr` is refused in release builds). No setting
+  starts a recording: only the `record.start` RPC does (one call site, test `record_one_call_site.rs`).
+- `host.describe` reports the group `available` only with a provider, a private (0700, own uid, not a symlink)
+  recordings directory that this host locks (`owner.lock`), and an indicator. Otherwise `backendUnavailable` with a
+  `detail`; `session.open` denies `screen.record` with `backendUnavailable`, `storageUnavailable` or
+  `indicatorMissing`.
+- Methods: `record.start {target, video?, systemAudio?, mic?, maxDurationS?, maxBytes?, minFreeBytes?}`,
+  `record.pause|resume|stop|state|release|discard {recordingId}`, `record.list`. Needs `screen.record` (+
+  `audio.system`/`audio.mic` for audio) and a target approved with `targets.pick`. One recording per host
+  (`busy/alreadyRecording`); limits only lower (`badRequest/limitAboveCeiling`, zero refused); wrong state is
+  `conflict/wrongState`; another session's recording is `notFound`.
+- Lifecycle: `session.stop`, lease expiry, disconnect and host shutdown finalize the owner's recording; a
+  panicking indicator stops it (`internal/indicatorFailed`); a recording whose wall time passes 2 x its max duration
+  ends `done/limitReached`. `record.release` returns `{dir, manifest}` of `<id>.rec` to the owner and forgets it.
+  `record.discard` DELETES the owner's finished recording (Trash, owner decision D3, is not implemented).
+- After a crash, leftover `<id>.partial` directories are listed by `record.list` as `recoverable`; they are never
+  deleted or renamed. Adopting one (`adoptPartial`) answers `unsupported/notSupported` until an owner hook exists.
+- Tests: `cargo test -p monio-native-host --features record` after
+  `cargo build -p monio-native-client --features record --bin monio` (the MCP test needs the record tools in the
+  CLI). The MCP record tools still answer `notCompiledIn` until slice R6 wires them.

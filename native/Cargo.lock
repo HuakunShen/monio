@@ -722,6 +722,7 @@ dependencies = [
  "libc",
  "monio-native-client",
  "monio-native-core",
+ "monio-record-manifest",
  "rmcp",
  "serde",
  "serde_json",

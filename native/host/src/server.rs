@@ -41,6 +41,10 @@ pub struct DesktopBackends {
     pub ui: Option<Arc<dyn monio_native_core::uitree::UiTreeProvider>>,
     #[cfg(feature = "input-control")]
     pub input: Option<Arc<dyn monio_native_core::input::InputProvider>>,
+    /// Group `record`: provider, recordings directory, limits and indicator (host-owner settings). Nothing here can
+    /// start a recording; only the `record.start` RPC does.
+    #[cfg(feature = "record")]
+    pub record: Option<crate::record::RecordConfig>,
 }
 
 /// State of a capability group in this running host, derived from the group registry (`capabilities.toml`):
@@ -77,6 +81,15 @@ fn group_state(sh: &Shared, id: &str) -> &'static str {
                 "backendUnavailable"
             }
         }
+        // Available only with a provider, a private locked recordings directory and an indicator hook.
+        #[cfg(feature = "record")]
+        "record" => {
+            if sh.record.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
         _ => "notCompiledIn",
     }
 }
@@ -95,6 +108,9 @@ fn missing_reason(sh: &Shared, capability: &str) -> Option<&'static str> {
                 Some("consentNeeded")
             }
             "available" => None,
+            // Say which part is missing: indicatorMissing, storageUnavailable or backendUnavailable.
+            #[cfg(feature = "record")]
+            "backendUnavailable" if g.id == "record" => Some(sh.record.denied_reason()),
             r => Some(r),
         },
     }
@@ -133,6 +149,10 @@ fn describe(sh: &Shared) -> Value {
             {
                 v["provider"] = json!(u.name());
                 v["simulated"] = json!(u.is_simulated());
+            }
+            #[cfg(feature = "record")]
+            if g.id == "record" {
+                sh.record.describe(&mut v);
             }
             v
         })
@@ -239,6 +259,9 @@ impl RunningHost {
         self.stop_inner();
     }
     fn stop_inner(&mut self) {
+        // Recordings end before their sessions do: nothing keeps recording without its host.
+        #[cfg(feature = "record")]
+        self.shared.record.host_exit();
         self.stop.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&self.socket); // unblock accept
         if let Some(t) = self.thread.take() {
@@ -255,6 +278,8 @@ impl RunningHost {
         // We still hold the flock, so these paths are ours.
         let _ = std::fs::remove_file(&self.socket);
         let _ = std::fs::remove_file(&self.token_path);
+        #[cfg(feature = "record")]
+        self.shared.record.release_dir_lock();
     }
 }
 impl Drop for RunningHost {
@@ -304,6 +329,8 @@ struct Shared {
     desktop: DesktopBackends,
     #[cfg(feature = "ui-tree")]
     snapshots: monio_native_core::uitree::SnapshotStore,
+    #[cfg(feature = "record")]
+    record: crate::record::RecordHost,
 }
 
 fn secure_dir(p: &Path) -> std::io::Result<()> {
@@ -392,6 +419,8 @@ pub fn start_with(
         std::fs::rename(&tmp, &token_path)?;
     }
     let hub = Hub::new(provider);
+    #[cfg(feature = "record")]
+    let record = crate::record::RecordHost::new(desktop.record.clone());
     let shared = Arc::new(Shared {
         streams: Mutex::new(HashMap::new()),
         next_conn: AtomicU64::new(1),
@@ -423,6 +452,8 @@ pub fn start_with(
         desktop,
         #[cfg(feature = "ui-tree")]
         snapshots: Default::default(),
+        #[cfg(feature = "record")]
+        record,
     });
     let shared_for_host = shared.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -462,6 +493,9 @@ pub fn start_with(
                         stop_now(&sh, &s);
                     }
                 }
+                // Recording limits (provider limits, paused wall-time limit) are enforced without a client call.
+                #[cfg(feature = "record")]
+                sh.record.tick();
             }
         });
     }
@@ -562,6 +596,9 @@ fn stop_now(sh: &Arc<Shared>, s: &Arc<Session>) {
     for (_, d) in s.data_streams.lock().unwrap().drain(..) {
         let _ = d.shutdown(std::net::Shutdown::Both);
     }
+    // The gate is closed first, so a racing record.start sees it (see RecordHost::start_recording).
+    #[cfg(feature = "record")]
+    sh.record.session_ended(&s.id);
 }
 
 /// A session ended: drop it and everything bound to it (snapshots and their element tokens).
@@ -569,6 +606,8 @@ fn forget_session(sh: &Shared, id: &str) {
     sh.sessions.lock().unwrap().remove(id);
     #[cfg(feature = "ui-tree")]
     sh.snapshots.forget_session(id);
+    #[cfg(feature = "record")]
+    sh.record.forget_owner(id);
 }
 
 struct Req {
@@ -1650,6 +1689,31 @@ fn dispatch(
         }
         #[cfg(feature = "input-control")]
         "input.act" => input_act(sh, session, &p),
+        // The ONLY path that starts a recording (test record_one_call_site.rs).
+        #[cfg(feature = "record")]
+        "record.start" => {
+            let s = need_session(session)?;
+            let resolve = |t: &str| -> Result<String, RpcError> {
+                let r = TargetRef(t.into());
+                if !s.approved.lock().unwrap().contains(&r) {
+                    return Err(RpcError::new(
+                        ErrorCode::NotAuthorized,
+                        "record.start",
+                        "target not approved for this session",
+                    )
+                    .reason("targetNotApproved")
+                    .next("targets.pick"));
+                }
+                Ok(sh.hub.resolve(&s.id, &r)?.id)
+            };
+            sh.record.start_recording(&record_caller(&s), &p, &resolve)
+        }
+        #[cfg(feature = "record")]
+        "record.pause" | "record.resume" | "record.stop" | "record.state" | "record.list"
+        | "record.release" | "record.discard" => {
+            let s = need_session(session)?;
+            sh.record.call(method, &record_caller(&s), &p)
+        }
         _ => Err(match monio_native_core::registry::group_of_method(method) {
             // A known method of a group this build lacks: say which kind of "missing" it is.
             Some(g) => RpcError::new(
@@ -1666,6 +1730,15 @@ fn dispatch(
             }),
             None => RpcError::new(ErrorCode::Unsupported, "rpc", "unknown method"),
         }),
+    }
+}
+
+#[cfg(feature = "record")]
+fn record_caller(s: &Session) -> crate::record::Caller<'_> {
+    crate::record::Caller {
+        session: &s.id,
+        caps: &s.caps,
+        writable: &s.writable,
     }
 }
 

@@ -3,6 +3,7 @@ use monio_native_client::Client;
 use monio_native_core::registry::GROUPS;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
+#[cfg(not(feature = "record"))]
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
@@ -125,6 +126,7 @@ fn describe_lists_every_group_and_refuses_what_is_not_compiled_in() {
 
 /// R0: `record` and `trajectory` are registered but not implemented. `host.describe` says `notCompiledIn`, and a
 /// session that names their capabilities is refused with `notCompiledIn` even though the operator granted them.
+#[cfg(not(feature = "record"))] // with the feature, record_*.rs covers the group
 #[test]
 fn record_and_trajectory_are_refused_even_when_granted() {
     let (mut host, rt) = start_with(
@@ -179,6 +181,7 @@ fn record_and_trajectory_are_refused_even_when_granted() {
 
 /// R0: the MCP tool table is the registry's: a record tool this build does not serve fails at launch with a clear
 /// error, while a real tool named the same way starts. Uses the `monio` CLI built next to `monio-host`.
+#[cfg(not(feature = "record"))] // with the feature the `monio` CLI is built with the record tools
 #[test]
 fn mcp_launch_refuses_a_record_tool_this_build_lacks() {
     let cli = PathBuf::from(env!("CARGO_BIN_EXE_monio-host")).with_file_name("monio");

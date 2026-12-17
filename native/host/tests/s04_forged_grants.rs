@@ -15,6 +15,7 @@ const NEVER_COMPILED: &[&str] = &[
     "audio.playback",
     "input.observe",
     "input.grab",
+    #[cfg(not(feature = "record"))]
     "screen.record",
     "artifact.export",
 ];
