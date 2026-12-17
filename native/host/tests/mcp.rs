@@ -1,5 +1,6 @@
 //! Native MCP server (`monio mcp`, built on the official rmcp SDK) against a synthetic host (SIMULATED provider).
 //! Happy paths are driven by the official rmcp *client*; rejections before the SDK (token, Origin, Host) use raw TCP.
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #[path = "hostguard/mod.rs"]
 mod hostguard;
 #[allow(unused_imports)]

@@ -2,6 +2,7 @@
 //! cannot be called even when the client names it, and a selected tool whose group the session was not granted
 //! returns a tool error, never data. Positive controls: the same calls return data when the grant is present.
 //! SIMULATED providers.
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #[path = "s04_support/mod.rs"]
 mod support;
 

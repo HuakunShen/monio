@@ -1,0 +1,15 @@
+[package]
+name = "monio-native-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Windows backends, approval dialog, cursor overlay, and probe binaries for monio-native (skeleton)"
+
+[features]
+default = []
+wgc = []
+approver = []
+cursor = []
+media-probe = []
+test-bins = []

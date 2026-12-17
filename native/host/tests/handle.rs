@@ -1,4 +1,5 @@
 //! `HostHandle` lifecycle against a real `monio-host` child process (SIMULATED provider).
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 use monio_native_client::handle::{HostError, HostHandle, HostOptions};
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};

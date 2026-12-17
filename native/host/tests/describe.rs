@@ -1,4 +1,5 @@
 //! `host.describe` and the generated refusals: a host says what it lacks, and never grants it (SIMULATED provider).
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #[path = "hostguard/mod.rs"]
 mod hostguard;
 #[allow(unused_imports)]

@@ -1,6 +1,7 @@
 //! Explicit-token connect (S03b): a host started with `--token-fd` (no token file) is reachable from the Rust
 //! client via `Client::connect_with_token` and from the `monio` CLI via `--token-env NAME`.
 //! Results: SIMULATED provider, real `monio-host` and `monio` binaries.
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #[path = "hostguard/mod.rs"]
 mod hostguard;
 #[allow(unused_imports)]

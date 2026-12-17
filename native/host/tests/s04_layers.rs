@@ -3,6 +3,7 @@
 //! the RPC method (a typed refusal), and the MCP tool list. The table is one row per registry group, in registry
 //! order: a group added to `capabilities.toml` without a row fails `every_registry_group_has_a_row`.
 //! SIMULATED providers only (`--synthetic`). Positive control: each compiled group is granted and served when allowed.
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #[path = "s04_support/mod.rs"]
 mod support;
 

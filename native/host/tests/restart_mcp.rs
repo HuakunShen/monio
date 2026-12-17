@@ -1,6 +1,7 @@
 //! `monio mcp` (stdio, official rmcp client) bound to host #1: after host #1 dies and host #2 starts on the SAME
 //! runtime dir, every tool call is a tool error `stopped` + `hostRestarted` (never data from host #2, never a
 //! silent re-bind with the old grants) until the MCP process itself is restarted. REAL processes, SIMULATED provider.
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #[path = "restart_support/mod.rs"]
 mod support;
 

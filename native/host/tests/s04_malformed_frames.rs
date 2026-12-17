@@ -2,6 +2,7 @@
 //! and binary garbage: the host stays alive, a bad call gets a typed error, and a valid call still works afterwards.
 //! A frame that is not a JSON-RPC request has no id to answer, so the host closes that connection with no reply (this
 //! test asserts the close, not a typed error). SIMULATED providers.
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #[path = "s04_support/mod.rs"]
 mod support;
 

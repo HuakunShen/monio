@@ -1,3 +1,4 @@
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #![cfg(not(any(feature = "input-hook", feature = "input-inject")))]
 //! G14 trim check: a host built WITHOUT `input-hook`/`input-inject` (the default) reports both groups
 //! `notCompiledIn`, never grants a forged `--grant`, answers their methods `unsupported` + `notCompiledIn`, and

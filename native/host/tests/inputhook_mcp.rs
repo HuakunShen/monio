@@ -1,6 +1,7 @@
 //! G14: the MCP surface never carries a global hook or injection tool. `tools/list` with every compiled tool named
 //! contains no hook/inject tool, and naming one at launch is an error (the server does not start). Runs in every
 //! build (also the featured one). SIMULATED host child.
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #[path = "s04_support/mod.rs"]
 mod support;
 

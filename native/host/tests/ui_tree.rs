@@ -1,3 +1,4 @@
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #![cfg(feature = "ui-tree")]
 //! Group `ui-tree`: `ui.snapshot`, `ui.element` and `monio_get_window_state`. All runs use the SIMULATED providers
 //! (`--synthetic`: fixture trees for windows A, B, C). The REAL macOS provider (`monio-ui-tree-helper`, AX) is NOT

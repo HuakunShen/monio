@@ -4,7 +4,7 @@ Rule: a capability counts as done on an OS only with its own test on that OS (SI
 
 | # | macOS today (verified on `feat/native-host`) | Windows (`feat/native-windows`) | Linux (`feat/native-linux`) |
 |---|---|---|---|
-| P1 | Host: JSON-RPC over a unix socket, sessions, grants, approver, `kill -9` leaves no listener | transport abstraction W-S0 and 48-instance named-pipe pool W-S1a in progress; no host yet | unix socket host published by bind+rename (done); session probe LS-C and fixtures LS-D done |
+| P1 | Host: JSON-RPC over a unix socket, sessions, grants, approver, `kill -9` leaves no listener | merged onto native-host (I-1, 2026-12-18): transport seam W-S0, named-pipe security W-S1a (48-instance pool, admission, SDDL/WRITE_DAC controls) and isolated test transport W-S1b are in tree, `cargo check`/`clippy -D warnings` for `x86_64-pc-windows-msvc` pass on the Mac (compile-only; Windows tests NOT RUN here). `monio-host.exe` still refuses to serve (exit 1 after the C-04 privilege check); the data channel is refused on Windows until W-S5b; no host yet | unix socket host published by bind+rename (done); session probe LS-C and fixtures LS-D done |
 | P2 | One window capture (ScreenCaptureKit), frames to many consumers | needs Windows.Graphics.Capture helper | needs X11 (XComposite/XShm) first; Wayland via portal + PipeWire; `x11` is still a placeholder |
 | P3 | System audio capture, bounded FIFO per subscriber | needs WASAPI loopback | needs PipeWire/Pulse monitor source |
 | P4 | Camera and microphone | needs Media Foundation + WASAPI capture | needs V4L2 or PipeWire + ALSA/Pulse |

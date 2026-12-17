@@ -124,3 +124,7 @@ Not run: cargo test --workspace, swift test, bindings/ts node tests (baseline te
 - Known weakness: host tests run whichever `monio` CLI sits beside `monio-host`; default and featured builds must use separate CARGO_TARGET_DIRs (monio-native-target vs monio-native-feat) or the describe/s04 tests fail spuriously.
 - Hygiene: 20 orphan test hosts were found and killed (by pid); fixed by the HostChild guard and SIGTERM handler.
 - Owner-only, still open: grant Screen Recording (T1 + MONIO_REAL_SCK runs for picker, display, record helper), Accessibility and Input Monitoring (real window, input, hook checks). Owner-run commands: swift/Sources/MonioRecordHelper/README.md, swift/Sources/MonioDisplayHelper/README.md, native/README.md (Input hook and inject), samples/embedded-host-macos/EVIDENCE.md.
+
+## 4. Windows merge I-1 (2026-12-18)
+
+Branch `feat/win-merge` (worktree `/Volumes/Portable2TB/ExtDev/monio-worktrees/win-merge`) merges `origin/feat/native-windows` (27 commits) onto `feat/native-host`. macOS gates: default and featured cargo workspace, clippy, Swift and TS results are in the merge commit. Windows: only `cargo check` and `cargo clippy -D warnings` for `x86_64-pc-windows-msvc` (host, client, windows crates, all targets) passed; NO Windows test was run. Judgments and the owner's rog16 commands: `native/WINDOWS-MERGE-NOTES.md`. Not pushed; not merged into `feat/native-host` yet.

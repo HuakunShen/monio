@@ -1,3 +1,4 @@
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #![cfg(not(feature = "trajectory"))]
 //! Trim check for group `trajectory`: a host built WITHOUT the feature reports `notCompiledIn`, never grants a forged
 //! `--grant trajectory.record,artifact.export`, answers `trajectory.*` with `unsupported` + `notCompiledIn`, and

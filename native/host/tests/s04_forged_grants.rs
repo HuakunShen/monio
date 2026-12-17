@@ -1,6 +1,7 @@
 //! S04 forged grants. A `--grant` the build cannot honour never enables a capability; a client cannot ask for more than
 //! the host granted; and a second session cannot use another session's targets, snapshots, element tokens or
 //! subscriptions. SIMULATED providers. Every refusal is a typed error and carries no data.
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #[path = "s04_support/mod.rs"]
 mod support;
 
