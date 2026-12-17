@@ -10,6 +10,14 @@ Separate Cargo workspace; the root `monio` crate and `swift/MonioInput` are unto
 | `host` | `monio-host` sidecar: UDS (0700 dir / 0600 socket / 0600 token file, peer-uid check), JSON-RPC 2.0, sessions bound to the control connection |
 | `client` | Rust client (one connection = one session; drop releases everything) |
 
+## How to use it (expected usage)
+
+See the `monio-native` skill (`skills/monio-native/SKILL.md`) for the design intent, the client APIs, the wire
+protocol, the agent cursor and what to keep when you embed or change this code. In short: start `monio-host`
+(headless, owns the permission and the approval policy), connect with the Rust client, the TS client or the `monio`
+CLI, open a session, pick an approved window, subscribe, read frames. One session per control connection; the host
+never trusts client identity claims.
+
 ## Status (honest)
 
 | Area (task) | Result |
