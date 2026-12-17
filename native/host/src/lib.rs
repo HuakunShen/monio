@@ -10,10 +10,14 @@ pub mod parent_watch;
 pub mod peer;
 #[cfg(feature = "record")]
 pub mod record;
+#[cfg(feature = "record")]
+pub mod record_helper;
 pub mod server;
 pub use peer::PeerInfo;
 #[cfg(feature = "record")]
 pub use record::{RecordConfig, SharedRecorder};
+#[cfg(feature = "record")]
+pub use record_helper::{HelperRecorder, Timeouts as HelperTimeouts};
 pub use server::{
     Approve, DesktopBackends, HostConfig, RunningHost, SessionPolicy, start, start_with,
 };
