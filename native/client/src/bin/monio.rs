@@ -5,6 +5,8 @@
 //!   monio --runtime-dir DIR targets
 //!   monio --runtime-dir DIR mcp [--http [PORT]] [--tools a,b]      (native MCP server, read-only; see src/mcp.rs)
 //!   monio --runtime-dir DIR read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]
+//!   monio --runtime-dir DIR --token-env NAME <status|targets|...>   (host started with --token-fd: the hex token
+//!                                                                   is read from environment variable NAME)
 //!
 //! It is only a client: it can read what the host and its approval policy allow, nothing more. Frames go to
 //! `--out` (raw bytes of the first frame; with `--count N` the files are `FILE.0`, `FILE.1`, ...), never to the
@@ -15,7 +17,7 @@ use std::path::PathBuf;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: monio --runtime-dir DIR <mcp [--http [PORT]] [--tools a,b]|status|permissions [capability]|targets|read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]>"
+        "usage: monio --runtime-dir DIR [--token-env NAME] <mcp [--http [PORT]] [--tools a,b]|status|permissions [capability]|targets|read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]>"
     );
     std::process::exit(2)
 }
@@ -27,11 +29,17 @@ fn fail(what: &str, e: impl std::fmt::Display) -> ! {
 
 fn main() {
     let mut dir: Option<PathBuf> = None;
+    let mut token_env: Option<String> = None;
     let mut rest: Vec<String> = vec![];
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
         if x == "--runtime-dir" {
             dir = a.next().map(PathBuf::from);
+        } else if x == "--token-env" {
+            token_env = a.next().filter(|n| !n.is_empty());
+            if token_env.is_none() {
+                usage()
+            }
         } else if x == "--help" || x == "-h" {
             usage()
         } else {
@@ -42,6 +50,10 @@ fn main() {
     let Some(cmd) = rest.first().cloned() else {
         usage()
     };
+    #[cfg(feature = "mcp")]
+    if cmd == "mcp" && token_env.is_some() {
+        fail("--token-env", "mcp connects with the token file only");
+    }
     #[cfg(feature = "mcp")]
     if cmd == "mcp" {
         // Native MCP server (stdio by default; `--http [PORT]` for loopback HTTP). Connects lazily on the first tool call.
@@ -67,7 +79,17 @@ fn main() {
         }
         return;
     }
-    let mut c = Client::connect(&dir, "monio-cli").unwrap_or_else(|e| fail("connect", e));
+    let connected = match &token_env {
+        Some(name) => {
+            // The token never goes in argv; the value is not echoed anywhere.
+            let token = std::env::var(name).unwrap_or_else(|_| {
+                fail("token", format!("environment variable {name} is not set"))
+            });
+            Client::connect_with_token(&dir, "monio-cli", &token)
+        }
+        None => Client::connect(&dir, "monio-cli"),
+    };
+    let mut c = connected.unwrap_or_else(|e| fail("connect", e));
     match cmd.as_str() {
         "status" => {
             let h = c

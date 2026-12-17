@@ -3,6 +3,8 @@
 //!   [--window-helper PATH]  group `window`: REAL window list via swift `monio-window-helper` (with `--helper`)
 //!   [--ui-tree-helper PATH] group `ui-tree`: REAL accessibility snapshots via swift `monio-ui-tree-helper`
 //!   [--input-helper PATH]   group `input-control`: REAL background input via swift `monio-input-helper`
+//!   [--token-fd N] [--no-parent-watch]: with --token-fd the host exits cleanly when its parent (the embedder)
+//!   dies (unix, polled every 500 ms); --no-parent-watch disables that for debugging.
 //! `--synthetic` uses SIMULATED providers for capture and for every compiled desktop-control group.
 //! A desktop-control flag for a group this build lacks exits with an error (never ignored).
 use monio_native_core::capture::SyntheticProvider;
@@ -10,7 +12,11 @@ use monio_native_host::{Approve, HostConfig};
 use std::time::Duration;
 
 fn main() {
+    // Recorded first: the parent may die while the token is still being read.
+    let start_ppid = monio_native_host::parent_watch::current_ppid();
     let (mut dir, mut synthetic, mut approve, mut grant) = (None, false, Approve::None, vec![]);
+    let mut token_from_fd = false;
+    let mut no_parent_watch = false;
     let mut require_challenge = false;
     let mut peer_requirement: Option<String> = None;
     let mut approval_cmd: Option<String> = None;
@@ -58,7 +64,9 @@ fn main() {
                     eprintln!("token from fd is missing or shorter than 32 bytes");
                     std::process::exit(2);
                 }
+                token_from_fd = true;
             }
+            "--no-parent-watch" => no_parent_watch = true,
             "--require-challenge" => require_challenge = true,
             "--approval-cmd" => {
                 approval_cmd = a.next().filter(|c| c.starts_with('/'));
@@ -129,6 +137,9 @@ fn main() {
         eprintln!("--runtime-dir is required");
         std::process::exit(2)
     };
+    let runtime_dir = std::path::PathBuf::from(&dir);
+    // Parent watch only for an embedder-owned host (--token-fd); a launchd or hand-started host is unchanged.
+    let watch_parent = token_from_fd && !no_parent_watch;
     let provider: std::sync::Arc<dyn monio_native_core::capture::Provider> = if synthetic {
         SyntheticProvider::lab(Duration::from_millis(10))
     } else if let Some(h) = helper {
@@ -213,7 +224,7 @@ fn main() {
     let _ = (&window_helper, &ui_tree_helper, &input_helper);
     match monio_native_host::start_with(
         HostConfig {
-            runtime_dir: dir.into(),
+            runtime_dir: runtime_dir.clone(),
             approve,
             granted_capabilities: grant,
             token,
@@ -237,6 +248,18 @@ fn main() {
                 "monio-host ready socket={} (synthetic, simulated)",
                 h.socket.display()
             );
+            if watch_parent {
+                let (tx, rx) = std::sync::mpsc::channel();
+                monio_native_host::parent_watch::spawn(start_ppid, tx);
+                // Blocks until the embedder is gone (the watcher sends once, then returns).
+                let _ = rx.recv();
+                eprintln!("monio-host: parent process exited; shutting down");
+                // Same path as a normal stop: socket and token file removed while we still hold the lock.
+                h.shutdown();
+                let _ = std::fs::remove_file(runtime_dir.join("host.lock"));
+                let _ = std::fs::remove_dir(&runtime_dir); // only if empty: never deletes an embedder's files
+                std::process::exit(0);
+            }
             loop {
                 std::thread::sleep(Duration::from_secs(3600));
             }
