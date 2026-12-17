@@ -148,3 +148,6 @@ The Sample has a "monio-host runtime dir (optional)" field + "Use host" button (
 Launched with `MONIO_HOST_DIR` pre-filling the new field (host runtime dir on the internal volume): the video picker listed 17 "Host: <app>" windows: PASS.
 Not confirmed: typing the path into the field with cua-driver (AX set_value does not update the SwiftUI binding, and synthetic keystrokes did not reach the field), so the typed path "Use host" still needs one human check. A connect failure now shows as `host: <error>` in the Sample.
 Found on the way: with the runtime dir on the external volume `/Volumes/Portable2TB`, macOS shows "MonioSample would like to access files on a removable volume" and the Sample's AX tree stays unresolved until the owner answers; use a runtime dir on the internal volume for hosts the Sample connects to, or answer the prompt once.
+
+## Stable signing: grants survive a rebuild (2026-12-17)
+Sample signed with the Apple Development identity (designated requirement = identifier + certificate CN, not the cdhash). Owner granted Camera + Microphone once; after rebuilding and relaunching the Sample, it still shows "Camera: granted" / "Microphone: granted" without asking again. PASS.
