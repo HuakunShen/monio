@@ -22,3 +22,9 @@ Deferred: map the peer port to a pid and check OBS's signature (DEF-obs-peer-1).
 
 Known gaps: no real devices yet (synthetic sources only), no CSP nonce hardening, `unsafe-inline` script in the page, audio sync not yet measured
 against a recording, listener-lifetime assertion (lsof) not yet automated.
+
+## DEMO0 result (2026-12-17, macOS 27.2, OBS 33.0.2) — SIMULATED sources, real OBS
+`monio-obs-demo` (synthetic bars + 1 kHz click) → OBS Browser Source (URL with token in fragment, 1280x720, "Control audio via OBS") → OBS Start/Stop Recording, driven by computer use.
+PASS: recording 30.28 s, h264 1920x1080 + AAC; mixer showed Browser strip levels; ffmpeg volumedetect mean -16.8 dB / max -2.8 dB (audio present);
+blackdetect hits 0. Not measured yet: flash-to-beep A/V offset, frame drops, listener-lifetime (lsof) after unpublish.
+No real camera/mic/system audio tested (BLOCKED on TCC grants + not yet built).
