@@ -120,3 +120,7 @@ Sample (no host) with MacBook Pro Camera + MacBook Pro Microphone, 8 s viewer: 2
 Both streams carry the shared host-monotonic clock; arrival lag relative to capture pts: video 22.8 ms, audio 16.2 ms (6.6 ms apart), so the page's 120 ms play-out delay absorbs it.
 NOT measured: physical device latency (camera glass-to-pts, mic buffer) needs an external stimulus (flash + click) and is not claimed.
 Rebuilding did not drop the grants this time (they were re-granted by the owner before the run).
+
+## CUA-only cut, full-product view (2026-12-17)
+Swift: `slim-check.sh` builds the three CUA products (capture helper, demo app, approver) and scans nm+strings: 0 markers of MonioMediaCore/Mic/Camera/SystemAudio/OBSBridge/ScreenTrack, AVCaptureDevice*, AVAudioEngine, NWListener, camera/mic usage strings; the Sample is the positive control (2834 markers). Re-run: PASS x3.
+Rust: `monio-native-core::audio` (hub, FIFO, tickets) and the `audio.*` RPC methods are always compiled into `monio-host`, but contain no OS code and no capture: `audio.system` is only advertised when the helper reports it, and the only audio capture code lives in the Swift helper (`AudioCapture.swift`), a separate product. A Cargo feature to drop the ~protocol-only audio module is possible but not done; no camera, microphone, recorder or OBS code exists on the Rust side at all.
