@@ -63,6 +63,8 @@ let package = Package(
     // Glass and material design kit for Studio and demo apps (UI-1), and its gallery window.
     .library(name: "MonioDesignKit", targets: ["MonioDesignKit"]),
     .executable(name: "monio-design-gallery", targets: ["MonioDesignGallery"]),
+    // Monio Studio: the full reference app on DesignKit and PermissionKit (J-1). MonioSampleApp stays as it was.
+    .executable(name: "monio-studio", targets: ["MonioStudio"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -110,5 +112,7 @@ let package = Package(
     .target(name: "MonioDesignKit", exclude: ["README.md"]),
     .executableTarget(name: "MonioDesignGallery", dependencies: ["MonioDesignKit"]),
     .testTarget(name: "MonioDesignKitTests", dependencies: ["MonioDesignKit"]),
+    .executableTarget(name: "MonioStudio", dependencies: ["MonioDesignKit", "MonioPermissionKit", "MonioPermissionGuide", "MonioPicker", "MonioPickerUI", "MonioHostClient", "MonioHostSource", "MonioMediaCore", "MonioOBSBridge", "MonioOBSControl", "MonioMic", "MonioCamera", "MonioScreenTrack", "MonioSystemAudio", "MonioCapture"], exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(name: "MonioStudioTests", dependencies: ["MonioStudio"], swiftSettings: [.swiftLanguageMode(.v5)]),
   ]
 )
