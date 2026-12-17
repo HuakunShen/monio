@@ -1,57 +1,63 @@
 import XCTest
+import Foundation
 @testable import MonioRecordManifest
 
+/// Unit tests for the Swift decoder. The vectors come from the shared fixtures (see SharedFixturesTests).
 final class ManifestTests: XCTestCase {
   private func fixture(_ name: String) throws -> Data {
-    let url = try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: "json", subdirectory: "Fixtures"), "missing fixture \(name)")
-    return try Data(contentsOf: url)
+    try SharedFixtureLocation.data(name)
   }
 
-  func testGoldenDecodesEveryField() throws {
-    let m = try ManifestCodec.decode(fixture("golden-v1"))
-    XCTAssertEqual(m.recordingId, "9f2c4a1be07d3c55")
+  func testCompleteDecodesEveryField() throws {
+    let m = try ManifestCodec.decode(fixture("complete"))
+    XCTAssertEqual(m.recordingId, "9f2c0a11b3d4e5f6")
+    XCTAssertTrue(m.complete)
+    XCTAssertFalse(m.recovered)
     XCTAssertEqual(m.completeness, .complete)
     XCTAssertTrue(m.isComplete)
     XCTAssertEqual(m.state, .done)
-    XCTAssertEqual(m.clock.t0HostNs, "123456789")
-    XCTAssertEqual(m.clock.helperOffsetNs, "-42")
+    XCTAssertEqual(m.clock?.t0HostNs, "123456789")
+    XCTAssertEqual(m.clock?.helperOffsetNs, "-42")
     XCTAssertEqual(m.durationSec, 61.2, accuracy: 1e-9)
     XCTAssertEqual(m.segments.count, 2)
-    XCTAssertEqual(m.pauses.first?.atMediaSec, 30.1)
     XCTAssertEqual(m.tracks.map(\.id), ["video", "system-audio", "mic"])
     XCTAssertEqual(m.tracks[0].framesDropped, 3)
     XCTAssertEqual(m.tracks[1].lastHostFrame, 2_937_600)
     XCTAssertEqual(m.tracks[1].driftPpm, 12)
-    XCTAssertEqual(m.droppedFrames, 3)
-    XCTAssertEqual(m.limits.maxBytes, 4_294_967_296)
+    XCTAssertEqual(m.tracks[0].source, .object(["type": .string("window"), "app": .string("Safari")]))
+    XCTAssertEqual(m.limits?.maxBytes, 4_294_967_296)
     XCTAssertNil(m.releasedAt)
-    XCTAssertEqual(m.extensions["note"], "kept as is")
+    XCTAssertEqual(m.extensions["note"], .string("kept as is"))
   }
 
-  func testGoldenRoundTripIsStable() throws {
-    let a = try ManifestCodec.decode(fixture("golden-v1"))
+  func testCompleteRoundTripIsStable() throws {
+    let a = try ManifestCodec.decode(fixture("complete"))
     let b = try ManifestCodec.decode(ManifestCodec.encode(a))
     XCTAssertEqual(a, b)
   }
 
   func testRoundTripBuiltInCode() throws {
-    let m = RecordManifest(recordingId: "r1", tracks: [ManifestTrack(id: "video", kind: .video, file: "video.mp4", width: 640, height: 360)], droppedFrames: 2)
+    let m = RecordManifest(recordingId: "r1", tracks: [ManifestTrack(id: "video", kind: .video, file: "video.mp4", width: 640, height: 360)], nonMonotonic: 2)
     XCTAssertEqual(try ManifestCodec.decode(ManifestCodec.encode(m)), m)
   }
 
   func testUnknownKeysAreIgnored() throws {
-    let m = try ManifestCodec.decode(fixture("tolerant-unknown"))
-    XCTAssertEqual(m.recordingId, "aaaa")
+    let m = try ManifestCodec.decode(fixture("unknown-fields"))
+    XCTAssertEqual(m.recordingId, "ffeeddccbbaa9988")
     XCTAssertEqual(m.tracks.count, 2)
-    XCTAssertEqual(m.tracks[1].codec, "h264")
+    XCTAssertEqual(m.tracks[0].id, "video")
+    let text = String(decoding: try ManifestCodec.encode(m), as: UTF8.self)
+    XCTAssertFalse(text.contains("futureTopLevel"), "unknown keys are not written back")
   }
 
-  func testUnknownEnumValuesDecodeToOther() throws {
-    let m = try ManifestCodec.decode(fixture("tolerant-unknown"))
-    XCTAssertEqual(m.completeness, .other)
-    XCTAssertEqual(m.state, .other)
-    XCTAssertEqual(m.tracks[0].kind, .other)
-    XCTAssertFalse(m.isComplete, "an unknown completeness must never read as complete")
+  func testUnknownEnumValuesRoundTripVerbatim() throws {
+    let m = try ManifestCodec.decode(fixture("unknown-fields"))
+    XCTAssertEqual(m.state, .other("hibernating"))
+    XCTAssertEqual(m.tracks[1].kind, .other("hologram"))
+    XCTAssertFalse(m.isComplete, "an unknown state must never read as complete")
+    let text = String(decoding: try ManifestCodec.encode(m), as: UTF8.self)
+    XCTAssertTrue(text.contains("\"hibernating\""))
+    XCTAssertTrue(text.contains("\"hologram\""))
   }
 
   func testMissingOptionalKeysAreDefaulted() throws {
@@ -60,21 +66,23 @@ final class ManifestTests: XCTestCase {
     XCTAssertEqual(m.tracks, [])
     XCTAssertEqual(m.segments, [])
     XCTAssertEqual(m.durationSec, 0)
-    XCTAssertEqual(m.droppedFrames, 0)
     XCTAssertFalse(m.driftWarning)
     XCTAssertNil(m.releasedAt)
-    XCTAssertEqual(m.clock.base, "hostMonotonicNs")
+    XCTAssertNil(m.clock)
   }
 
-  func testMissingCompletenessIsNeverComplete() throws {
+  func testMissingFlagsAreNeverComplete() throws {
     let m = try ManifestCodec.decode(fixture("minimal"))
+    XCTAssertFalse(m.complete)
+    XCTAssertFalse(m.recovered)
     XCTAssertEqual(m.completeness, .recoveredPartial)
     XCTAssertFalse(m.isComplete)
   }
 
   func testRecoveredPartialFixture() throws {
     let m = try ManifestCodec.decode(fixture("recovered-partial"))
-    XCTAssertEqual(m.completeness, .recoveredPartial)
+    XCTAssertTrue(m.recovered)
+    XCTAssertFalse(m.complete)
     XCTAssertEqual(m.state, .failed)
     XCTAssertEqual(try ManifestCodec.decode(ManifestCodec.encode(m)), m)
   }
