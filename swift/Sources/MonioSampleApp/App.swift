@@ -77,6 +77,7 @@ final class Model: ObservableObject {
       for t in (try? c.targets()) ?? [] {
         hub.register(HostWindowSource(id: "host:\(t.target)", label: "Host: \(t.app)", runtimeDir: dir, targetID: t.target))
       }
+      hub.register(HostAudioSource(runtimeDir: dir))  // appears in the audio picker as "Host system audio"
       c.close()
     }
     let all = hub.tracks()
