@@ -26,6 +26,7 @@ struct Inner {
     start_gen: AtomicU64,
     last_list: Mutex<Vec<SourceDesc>>,
     perms: Mutex<HashMap<String, Value>>,
+    dead: std::sync::atomic::AtomicBool, // read loop ended: helper gone or desynchronised
     perm_cv: Condvar,
     list: Mutex<Option<Vec<Value>>>,
     cv: Condvar,
@@ -60,6 +61,7 @@ impl HelperProvider {
             start_gen: AtomicU64::new(1),
             last_list: Mutex::new(vec![]),
             perms: Mutex::new(HashMap::new()),
+            dead: std::sync::atomic::AtomicBool::new(false),
             perm_cv: Condvar::new(),
             list: Mutex::new(None),
             cv: Condvar::new(),
@@ -73,6 +75,15 @@ impl HelperProvider {
             inner,
             child: Mutex::new(child),
         })
+    }
+}
+
+impl HelperProvider {
+    fn kill_child(&self) {
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }
 
@@ -105,7 +116,7 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
             break; // helper exited: no more frames
         }
         let Ok(h) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
+            break; // payload length unknown: the stream is desynchronised, give up on this helper
         };
         let len = h.get("len").and_then(Value::as_u64).unwrap_or(0) as usize;
         if len > MAX_PAYLOAD {
@@ -210,8 +221,10 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
             _ => {}
         }
     }
+    i.dead.store(true, Ordering::SeqCst);
     i.sinks.lock().unwrap().clear();
     i.cv.notify_all();
+    i.perm_cv.notify_all();
 }
 
 struct Guard {
@@ -272,6 +285,12 @@ impl Provider for HelperProvider {
         Some(st)
     }
     fn list(&self) -> Vec<SourceDesc> {
+        if self.inner.dead.load(Ordering::SeqCst) {
+            // Fail closed: a dead or desynchronised helper has no windows (captures get reaped); make sure it is gone.
+            self.kill_child();
+            self.inner.last_list.lock().unwrap().clear();
+            return vec![];
+        }
         let _g = self.inner.list_lock.lock().unwrap();
         *self.inner.list.lock().unwrap() = None;
         if !send(&self.inner, json!({"cmd": "list"})) {
@@ -330,6 +349,13 @@ impl Provider for HelperProvider {
         out
     }
     fn start(&self, id: &str, _inc: u64, sink: Sink) -> Result<Box<dyn Any + Send>, RpcError> {
+        if self.inner.dead.load(Ordering::SeqCst) {
+            return Err(RpcError::new(
+                ErrorCode::Unsupported,
+                "capture.start",
+                "capture helper is not running",
+            ));
+        }
         let start_gen = self.inner.start_gen.fetch_add(1, Ordering::SeqCst);
         self.inner
             .sinks

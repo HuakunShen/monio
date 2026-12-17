@@ -28,6 +28,8 @@ for line in sys.stdin:
         out({"t": "idle", "id": c["id"], "gen": g})   # static window: re-confirm the last picture
         out({"t": "error", "id": c["id"], "gen": g, "msg": "frame lost"})          # a lost frame invalidates the cache...
         out({"t": "idle", "id": c["id"], "gen": g})                                # ...so this idle must NOT re-sink old pixels
+    elif c["cmd"] == "permission" and c["capability"] == "garbage":
+        sys.stdout.buffer.write(b"this is not json\n"); sys.stdout.buffer.flush()
     elif c["cmd"] == "permission" and c["capability"] != "silent":
         out({"t": "permission", "capability": c["capability"], "status": {"capability": c["capability"], "supported": True, "state": "granted", "evidence": "osQuery", "owner": "fake", "canRequest": True, "nextActions": []}})
 "#;
@@ -102,4 +104,23 @@ fn permission_is_real_when_answered_and_none_on_timeout() {
         p.check_permission("silent").is_none(),
         "no reply within the deadline is None, not a guess"
     );
+}
+
+#[test]
+fn desynchronised_helper_is_dropped_and_fails_closed() {
+    let (p, log) = fake("c");
+    assert_eq!(p.list().len(), 1);
+    // The fake answers a command it does not know with a garbage header line, which desynchronises the stream.
+    let _ = p.check_permission("garbage");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        p.list().is_empty(),
+        "dead helper has no windows (captures are reaped), not the last known list"
+    );
+    let sink: Sink = Arc::new(|_| {});
+    assert!(
+        p.start("1", 1, sink).is_err(),
+        "cannot start on a dead helper"
+    );
+    let _ = std::fs::remove_dir_all(log.parent().unwrap());
 }
