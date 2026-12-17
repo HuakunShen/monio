@@ -15,6 +15,9 @@ guard args.count >= 2 else {
 }
 let label = String(args[0].prefix(80))
 let caps = Array(args.dropFirst())
+// Kernel-observed requester (set by monio-host, not by the client). Empty when the host could not tell.
+let peerPath = ProcessInfo.processInfo.environment["MONIO_PEER_PATH"] ?? ""
+let peerPid = ProcessInfo.processInfo.environment["MONIO_PEER_PID"] ?? ""
 
 func describe(_ c: String) -> (String, Bool) {  // (text, checked by default)
   switch c {
@@ -37,7 +40,7 @@ final class Approver: NSObject, NSWindowDelegate {
 
   override init() {
     let w: CGFloat = 520, rowH: CGFloat = 30
-    let h = 190 + rowH * CGFloat(caps.count)
+    let h = 230 + rowH * CGFloat(caps.count)
     window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: w, height: h), styleMask: [.titled, .closable], backing: .buffered, defer: false)
     super.init()
     window.title = GuideText.t("Allow access?", "允许访问？")
@@ -49,14 +52,17 @@ final class Approver: NSObject, NSWindowDelegate {
     head.font = .systemFont(ofSize: 16, weight: .semibold)
     head.frame = NSRect(x: 24, y: h - 62, width: w - 48, height: 40)
     root.addSubview(head)
-    let hint = NSTextField(wrappingLabelWithString: GuideText.t(
-      "This name is chosen by the program asking and is not verified. Allow only what you expect.",
-      "这个名称由请求方自己填写，未经验证。只允许你预期的内容。"))
+    let who = peerPath.isEmpty
+      ? GuideText.t("The program asking could not be identified.", "无法确认发起请求的程序。")
+      : GuideText.t("Program: \(peerPath) (pid \(peerPid)).", "程序：\(peerPath)（pid \(peerPid)）。")
+    let hint = NSTextField(wrappingLabelWithString: who + "\n" + GuideText.t(
+      "The name above is chosen by that program and is not verified. Allow only what you expect.",
+      "上面的名称由该程序自己填写，未经验证。只允许你预期的内容。"))
     hint.font = .systemFont(ofSize: 12)
     hint.textColor = .secondaryLabelColor
-    hint.frame = NSRect(x: 24, y: h - 100, width: w - 48, height: 34)
+    hint.frame = NSRect(x: 24, y: h - 124, width: w - 48, height: 58)
     root.addSubview(hint)
-    var y = h - 112 - rowH
+    var y = h - 136 - rowH
     for c in caps {
       let (text, on) = describe(c)
       let b = NSButton(checkboxWithTitle: text, target: nil, action: nil)

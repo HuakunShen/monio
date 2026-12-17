@@ -581,7 +581,7 @@ fn session_policy_can_only_narrow_and_panics_fail_closed() {
     let d = dir("policy");
     let mut cf = cfg(&d);
     cf.granted_capabilities = vec!["screen.read".into(), "ui.act".into()];
-    cf.session_policy = Some(Arc::new(|label, asked| {
+    cf.session_policy = Some(Arc::new(|_peer, label, asked| {
         if label == "boom" {
             panic!("policy bug");
         }

@@ -33,7 +33,9 @@ pub enum Approve {
 
 /// Decides which of the requested capabilities a session may have: `(client label, requested) -> allowed`.
 /// The label is self-declared and untrusted. A panic denies everything (fail closed).
-pub type SessionPolicy = Arc<dyn Fn(&str, &[String]) -> Vec<String> + Send + Sync>;
+/// (kernel-observed peer, self-declared client label, capabilities still requested) -> capabilities allowed.
+pub type SessionPolicy =
+    Arc<dyn Fn(&crate::peer::PeerInfo, &str, &[String]) -> Vec<String> + Send + Sync>;
 
 pub struct HostConfig {
     pub runtime_dir: PathBuf,
@@ -405,6 +407,7 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
     if !crate::peer::peer_allowed(&c, sh.peer_requirement.as_deref()) {
         return; // not the signed embedder we were told to serve
     }
+    let peer_info = crate::peer::peer_info(&c);
     let _ = c.set_write_timeout(Some(Duration::from_secs(5))); // a non-reader cannot pin us
     let slot: Arc<Mutex<Option<Arc<Session>>>> = Arc::new(Mutex::new(None));
     let authed_flag = Arc::new(AtomicBool::new(false));
@@ -483,6 +486,7 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
         } else {
             dispatch(
                 sh,
+                &peer_info,
                 &req.method,
                 req.params,
                 &mut authed,
@@ -718,6 +722,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
 
 fn dispatch(
     sh: &Arc<Shared>,
+    peer_info: &crate::peer::PeerInfo,
     method: &str,
     p: Value,
     authed: &mut bool,
@@ -832,9 +837,10 @@ fn dispatch(
                 let label = p.get("client").and_then(Value::as_str).unwrap_or("unknown");
                 let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
                 let asked = granted.clone();
-                let ok =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pol(&label, &asked)))
-                        .unwrap_or_default();
+                let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pol(peer_info, &label, &asked)
+                }))
+                .unwrap_or_default();
                 // The policy can only narrow, never widen.
                 let (keep, drop): (Vec<String>, Vec<String>) =
                     granted.drain(..).partition(|c| ok.contains(c));

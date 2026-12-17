@@ -144,3 +144,48 @@ pub fn peer_allowed(s: &UnixStream, requirement: Option<&str>) -> bool {
         }
     }
 }
+
+/// Who is on the other end of a connection, as seen by the kernel (not self-declared).
+/// `pid` comes from `LOCAL_PEERPID` and `path` from `proc_pidpath`, both read when the connection was accepted.
+/// Informational (shown to the user, used to key rate limits); the signing-identity gate is `peer_allowed`.
+#[derive(Clone, Debug, Default)]
+pub struct PeerInfo {
+    pub pid: Option<i32>,
+    pub path: Option<String>,
+}
+
+pub fn peer_info(s: &UnixStream) -> PeerInfo {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        const LOCAL_PEERPID: libc::c_int = 0x002;
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        // SAFETY: valid fd, out-pointer and length of the right size.
+        let rc = unsafe {
+            libc::getsockopt(
+                s.as_raw_fd(),
+                0,
+                LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 || pid <= 0 {
+            return PeerInfo::default();
+        }
+        let mut buf = vec![0u8; 4096];
+        // SAFETY: buf is writable for its length.
+        let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        let path = (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned());
+        PeerInfo {
+            pid: Some(pid),
+            path,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = s;
+        PeerInfo::default()
+    }
+}

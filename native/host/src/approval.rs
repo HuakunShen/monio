@@ -53,35 +53,40 @@ pub fn command_policy_with(
     let denied_at: Arc<Mutex<HashMap<String, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
     // A relative path would resolve through PATH; refuse it (deny everything).
     let absolute = approver.is_absolute();
-    Arc::new(move |label: &str, requested: &[String]| -> Vec<String> {
-        if !absolute {
-            return vec![];
-        }
-        let key = sanitize_label(label);
-        if let Some(t) = denied_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            && t.elapsed() < cooldown
-        {
-            return vec![];
-        }
-        if waiting.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING {
-            waiting.fetch_sub(1, Ordering::SeqCst);
-            return vec![];
-        }
-        let _one_at_a_time = gate.lock().unwrap_or_else(|e| e.into_inner());
-        let _slot = Slot(waiting.clone()); // released on every path, including a panic in run_once
-        let result = run_once(&approver, &key, requested, timeout);
-        if result.is_empty() {
-            let mut d = denied_at.lock().unwrap_or_else(|e| e.into_inner());
-            if d.len() > 256 {
-                d.retain(|_, t| t.elapsed() < cooldown);
+    Arc::new(
+        move |peer: &crate::peer::PeerInfo, label: &str, requested: &[String]| -> Vec<String> {
+            if !absolute {
+                return vec![];
             }
-            d.insert(key, Instant::now());
-        }
-        result
-    })
+            let key = match &peer.path {
+                Some(p) => format!("peer:{p}"), // kernel-observed: a client cannot pick another's key
+                None => format!("label:{}", sanitize_label(label)),
+            };
+            if let Some(t) = denied_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                && t.elapsed() < cooldown
+            {
+                return vec![];
+            }
+            if waiting.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING {
+                waiting.fetch_sub(1, Ordering::SeqCst);
+                return vec![];
+            }
+            let _one_at_a_time = gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _slot = Slot(waiting.clone()); // released on every path, including a panic in run_once
+            let result = run_once(&approver, &sanitize_label(label), peer, requested, timeout);
+            if result.is_empty() {
+                let mut d = denied_at.lock().unwrap_or_else(|e| e.into_inner());
+                if d.len() > 256 {
+                    d.retain(|_, t| t.elapsed() < cooldown);
+                }
+                d.insert(key, Instant::now());
+            }
+            result
+        },
+    )
 }
 
 /// Releases one waiting slot when dropped.
@@ -95,6 +100,7 @@ impl Drop for Slot {
 fn run_once(
     approver: &std::path::Path,
     label: &str,
+    peer: &crate::peer::PeerInfo,
     requested: &[String],
     timeout: Duration,
 ) -> Vec<String> {
@@ -102,6 +108,11 @@ fn run_once(
         let Ok(mut child) = Command::new(approver)
             .arg(label)
             .args(requested)
+            .env(
+                "MONIO_PEER_PID",
+                peer.pid.map(|p| p.to_string()).unwrap_or_default(),
+            )
+            .env("MONIO_PEER_PATH", peer.path.clone().unwrap_or_default())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

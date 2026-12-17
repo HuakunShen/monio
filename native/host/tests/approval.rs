@@ -201,9 +201,13 @@ fn denial_starts_a_cooldown_and_the_waiting_queue_is_capped() {
         "no dialog during the cooldown"
     );
     assert_eq!(calls(), 1);
-    // a different label still gets its dialog
+    // changing the self-declared label does not escape the cooldown: it is keyed by the kernel-observed peer
     assert!(granted(&open(&w, "other", &["screen.read"])).is_empty());
-    assert_eq!(calls(), 2);
+    assert_eq!(
+        calls(),
+        1,
+        "same peer process, new label: still cooling down"
+    );
     drop(h);
     // queue cap: 8 distinct labels at once; at most 1 running + 4 waiting are served, the rest denied unprompted
     let a = script(
@@ -226,6 +230,32 @@ fn denial_starts_a_cooldown_and_the_waiting_queue_is_capped() {
     let allowed: usize = ts.into_iter().map(|t| t.join().unwrap()).sum();
     assert!((1..=4).contains(&allowed), "served {allowed}");
     assert!(std::fs::read_to_string(&log).unwrap().lines().count() <= 4);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&w);
+}
+
+#[test]
+fn approver_sees_the_kernel_observed_peer_not_just_the_label() {
+    let w = work("peer");
+    let log = w.join("env.log");
+    let a = script(
+        &w,
+        &format!(
+            "echo \"$MONIO_PEER_PID|$MONIO_PEER_PATH\" > {}; echo '{{\"allow\":[\"screen.read\"]}}'",
+            log.display()
+        ),
+    );
+    let h = host(&w, &a, Duration::from_secs(5));
+    let _ = open(&w, "claims-to-be-safari", &["screen.read"]);
+    let text = std::fs::read_to_string(&log).unwrap();
+    let (pid, path) = text.trim().split_once('|').unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(pid, std::process::id().to_string());
+        assert_eq!(
+            std::fs::canonicalize(path).unwrap(),
+            std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap()
+        );
+    }
     drop(h);
     let _ = std::fs::remove_dir_all(&w);
 }

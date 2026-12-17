@@ -6,4 +6,5 @@ pub mod approval;
 pub mod helper;
 pub mod peer;
 pub mod server;
+pub use peer::PeerInfo;
 pub use server::{Approve, HostConfig, RunningHost, SessionPolicy, start};
