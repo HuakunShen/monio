@@ -43,11 +43,18 @@ Fitts range `min_ms..=max_ms` (280..=1100 by default). `Some(100.0)` gives 280 m
 
 ## Swift cross-check (Mac)
 
-v1 (18 cases): run on a Mac, `checks 918 failures 0` (MBP report task_191212ae3479).
+Evidence (Mac reports; the hashes of the vector file, the Swift tool and `CursorMotion.swift`
+match git):
 
-v2 (29 cases, fraction samples): NOT YET RUN. The Mac run is pending. `tools/swift/main.swift`
-reads the same vector file and recomputes every `plan` and `sample` line with the Swift code,
-including the 11 new cases. It compiles against the Swift sources without modifying them:
+- v1 (18 cases): `checks 918 failures 0` on a Mac (MBP report task_191212ae3479).
+- v2 (29 cases, fraction samples, 2,871 checks): `checks 2871 failures 0`, largest difference 0.0,
+  run on a Mac on the commit `f048f12`. Its source, vectors and Swift tool are identical to
+  `d2f00b6` (the crate changed only in its README and in removed scripts since then).
+  The Mac run did NOT use `d2f00b6` itself.
+
+The Swift check tool (`tools/swift/main.swift`) reads the same vector file and recomputes every
+`plan` and `sample` line with the Swift code. It compiles against the Swift sources without
+modifying them:
 
 ```sh
 swiftc swift/Sources/MonioAgentCursor/CursorMotion.swift \
@@ -66,5 +73,6 @@ generator.
 - Expected values come from the Rust port. Swift agreement is shown only by the Mac run.
 - NaN and infinite inputs are not covered by the parity claim. LC-2 must reject non-finite input.
 - No overlay, window, focus, grab or input code is in this crate. The overlay (LC-2) is not implemented.
-- The native workspace build on macOS (`cargo build --workspace --locked`, then
-  `cargo test --workspace --locked`) is not done; it needs a separate Mac run (MF-2 in review 19).
+- The macOS workspace build was reported as passing for `f048f12` (native: 67 tests pass; root:
+  74 pass, 1 ignored; `clippy` and `fmt` clean; MF-2 of review 19). It has not been run for
+  `d2f00b6`. Any change to the crate source, its tests or its Cargo files needs a new Mac run.
