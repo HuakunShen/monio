@@ -26,6 +26,8 @@ for line in sys.stdin:
         out({"t": "error", "id": c["id"], "msg": "one oversize frame"})                    # must not drop the sink
         out({"t": "frame", "id": c["id"], "gen": g, "seq": 3, "w": 1, "h": 1}, b"STILL")
         out({"t": "idle", "id": c["id"], "gen": g})   # static window: re-confirm the last picture
+        out({"t": "error", "id": c["id"], "gen": g, "msg": "frame lost"})          # a lost frame invalidates the cache...
+        out({"t": "idle", "id": c["id"], "gen": g})                                # ...so this idle must NOT re-sink old pixels
     elif c["cmd"] == "permission" and c["capability"] != "silent":
         out({"t": "permission", "capability": c["capability"], "status": {"capability": c["capability"], "supported": True, "state": "granted", "evidence": "osQuery", "owner": "fake", "canRequest": True, "nextActions": []}})
 "#;

@@ -85,7 +85,7 @@ func handle(_ line: String) async {
         onIdle: { emit(["t": "idle", "id": id, "gen": gen]) },
         onStop: { msg in emit(["t": "stopped", "id": id, "gen": gen, "msg": msg]) }
       ) { f in
-        guard let (d, w, h) = png(f.buffer) else { return emit(["t": "error", "id": id, "msg": "frame too large to encode"]) }
+        guard let (d, w, h) = png(f.buffer) else { return emit(["t": "error", "id": id, "gen": gen, "msg": "frame too large to encode"]) }
         emit(["t": "frame", "id": id, "gen": gen, "seq": f.seq, "w": w, "h": h], payload: d)
       }
       if let old = streams.set(id, gen, s) { await old.stop() }

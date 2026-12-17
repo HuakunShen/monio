@@ -147,7 +147,10 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                     .get(&id)
                     .filter(|(g, _)| *g == fgen)
                     .map(|(_, s)| s.clone());
-                let Some(sink) = sink else { continue };
+                let Some(sink) = sink else {
+                    last.remove(&id); // no live registration for this window: drop its cached picture
+                    continue;
+                };
                 let (size, body) = if is_idle {
                     // ScreenCaptureKit says nothing changed: re-confirm the last picture as current.
                     match last.get(&id).filter(|l| l.0 == fgen) {
@@ -174,6 +177,12 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                 });
             }
             Some("stopped") | Some("error") => {
+                // Any error for a window means its latest picture may be missing (e.g. one frame
+                // failed to encode): never let a later `idle` re-confirm the older cached picture.
+                // A `stopped` also ends the window's cache (it is pruned, not kept for the helper's lifetime).
+                if let Some(id) = h.get("id").and_then(Value::as_str) {
+                    last.remove(id);
+                }
                 // Only a `stopped` for the CURRENT generation ends delivery; an `error` (e.g. one
                 // oversize frame) leaves the stream and its sink alone. The guard still stops it.
                 if h.get("t").and_then(Value::as_str) == Some("stopped")

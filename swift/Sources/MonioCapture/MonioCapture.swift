@@ -51,6 +51,7 @@ public final class MonioWindowStream: NSObject, SCStreamOutput, SCStreamDelegate
   private let lock = NSLock()
   private var seq: UInt64 = 0
   private var starting = false
+  private var stopRequested = false
   // All mutable state below is guarded by `lock` (SCK calls back on its own queue).
   private var handler: (@Sendable (MonioFrame) -> Void)?
   private var idleHandler: (@Sendable () -> Void)?
@@ -69,7 +70,7 @@ public final class MonioWindowStream: NSObject, SCStreamOutput, SCStreamDelegate
   ) async throws {
     let busy = locked { () -> Bool in
       let b = stream != nil || starting
-      if !b { starting = true }
+      if !b { starting = true; stopRequested = false }
       return b
     }
     guard !busy else { throw MonioCaptureError.startFailed("stream already started") }
@@ -101,11 +102,22 @@ public final class MonioWindowStream: NSObject, SCStreamOutput, SCStreamDelegate
     } catch {
       throw MonioCaptureError.startFailed("\(error)")
     }
-    locked { stream = s }
+    // A stop() that arrived while we were starting must win: do not leave a running stream behind.
+    let cancelled = locked { () -> Bool in
+      if stopRequested { return true }
+      stream = s
+      return false
+    }
+    if cancelled {
+      try? await s.stopCapture()
+      locked { handler = nil; idleHandler = nil; stopHandler = nil }
+      throw MonioCaptureError.startFailed("stopped while starting")
+    }
   }
 
   public func stop() async {
     let s = locked { () -> SCStream? in
+      stopRequested = true
       handler = nil; idleHandler = nil; stopHandler = nil
       let s = stream
       stream = nil
