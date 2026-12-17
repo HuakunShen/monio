@@ -17,7 +17,7 @@ Separate Cargo workspace; the root `monio` crate and `swift/MonioInput` are unto
 | M07 private host, auth, session lifecycle, EOF release, out-of-band stop | PASS on SIMULATED capture (`host/tests/lab.rs`, `defs.rs`) |
 | M03/M04 windows A/B/C, independent subscriptions, one physical capture per source, slow reader | PASS, SIMULATED |
 | M05 stale refs, incarnation reuse, generation/opId dedupe, session-bound refs | PASS, SIMULATED |
-| M06 permission check/explain | Rust synthetic probe: SIMULATED. Swift `MonioConsent` (read-only; never prompts by API choice using preflight calls only — the tests cannot observe prompts): 4 unit tests PASS; real values on this Mac: all four probed capabilities `granted`, owner = the probe's own name |
+| M06 permission check/explain | Rust synthetic probe (with `--synthetic`): SIMULATED; with `--helper` the host answers from the helper's real `MonioConsent` check (REAL, see the bridge section). Swift `MonioConsent` (read-only; never prompts by API choice using preflight calls only — the tests cannot observe prompts): 4 unit tests PASS; real values on this Mac: all four probed capabilities `granted`, owner = the probe's own name |
 | M08 JS client (`bindings/ts`, pure TS) | PASS on node; bun ran the same tests once, not in the package script. SIMULATED host (3 smoke tests) |
 | M09 clean consumer (`scripts/embed-clean.sh`) | PASS, SIMULATED: Rust and TS samples built/run from an empty dir against the packaged host. Host about 0.75 MiB stripped; cold start to ready 106-287 ms over two runs; single machine, not a benchmark |
 | Real ScreenCaptureKit single-window capture (`MonioWindowStream`, `monio-consent-probe --window`) | PASS (real system, this Mac, debug build, probe launched from this session): fixture window A delivered 24 frames of 320x268 with a red centre pixel (246,40,32), fixture window B blue (49,15,251) as two separate runs; negative control (A expected blue) FAILs as it should. Pixel format is pinned to BGRA; exact RGB differs from the pure colour because of the display colour space, so the check uses a 60-per-channel tolerance. Only our own fixture windows were captured. Not covered: occlusion, minimize, resize, two simultaneous streams, long run |
@@ -36,19 +36,19 @@ cargo run -p monio-native-host -- --runtime-dir "$TMPDIR/mh" --synthetic --appro
 
 Fixed before merge: M1 capture keyed by incarnation and per-subscriber refs, M2 re-check after blocking read,
 M3 `host.lock` flock plus token published after bind, M4 shutdown ends sessions, M5 bounded ids/refs/op cache
-(refs are now session-bound). Fix round not re-reviewed yet.
+(refs are now session-bound). Re-reviewed by the same reviewer in later rounds (see the round notes below).
 
 Closed in the follow-up (tests in `host/tests/defs.rs`, all SIMULATED provider):
 DEF-stop-3 (out-of-band `session.stop` on a reader thread, plus host-side `stop_session`/`stop_all`),
 DEF-lock-4 (provider start outside the hub lock), DEF-barrier-5 (per-capture subscriber lists, monotonic seq on resubscribe),
 DEF-fresh-6 (`ageMs`, `status` live/stale, `maxAgeMs` -> `staleFrame`, real `streamEpoch`),
 DEF-limit-7 (oversize reply becomes `resourceLimit`), DEF-conn-8 (total pre-auth deadline, write timeout, accept backoff, panic guard, `host.health` no longer leaks counts),
-DEF-authz-2 partly (per-session capabilities enforced: `metadata.list`, `target.select`, `screen.read`, `ui.act`; host ceiling; refs session-bound),
+DEF-authz-2: per-session capabilities enforced (`metadata.list`, `target.select`, `screen.read`, `ui.act`; host ceiling; refs session-bound), session leases, and a library-level approval policy callback (`HostConfig.session_policy`; the CLI has no policy wiring and `--approve` stays host-wide, so a per-session USER prompt is the sidecar app's job, not built),
 DEF-auth-1 partly (embedder-supplied token via `--token-fd` writes no file; Rust client verifies dir/socket owner+mode and peer uid before sending the token).
 
 Still open:
-DEF-auth-1b no challenge handshake / signed-peer identity (needs the Swift Host.app and TCC work, M02/M10);
-DEF-authz-2b capabilities have no expiry/lease and `--approve` is host-wide, not a per-session user choice;
+DEF-auth-1b: the HMAC challenge handshake IS built (see below); NOT built: signed-peer identity and pid/audit-token binding (needs the Swift Host.app and TCC work, M02/M10);
+DEF-authz-2b: leases and the policy callback are built (see below); NOT built: a user-facing per-session consent UI and CLI policy wiring;
 DEF-r2-1 a full op cache (256) is terminal for the session (evict completed entries before real actions);
 DEF-r2-2 shutdown can lag up to the blocked read's timeout (close hub queues at shutdown);
 DEF-r2-3 `reap()` calls `provider.list()` on every resolve (cache or event before a real provider);
@@ -63,7 +63,7 @@ a stop racing a subscribe could leave a capture running (re-check of the write g
 Also done: TS abort-listener leak, malformed-frame guard, TS endpoint owner/mode check, read-only default capabilities in both clients
 (`ui.act` must be requested explicitly), token length check in `start()`, `embed-clean.sh` ready timeout and no hardcoded temp dir.
 
-Open (CAN-DEFER, close before a real provider/input is wired):
+Open (CAN-DEFER, close before input is wired; the real macOS provider has already been wired with DEF-swift-1/2 still open, which is a departure from this gate and is flagged here on purpose):
 DEF-stop-sticky: CLOSED for close-and-reopen (stopped session refuses `session.close`, test in defs.rs); a fresh connection with the token can still open a new session (DEF-authz-2b, part 3 approval callback still open);
 DEF-conn-9 one sleeping watchdog thread per connection (use a single deadline watcher);
 DEF-fd-1 `--token-fd` read has no timeout and the CLI fd path is untested;
@@ -85,6 +85,7 @@ Known limits of this bridge (CAN-DEFER, not hidden):
 - Frames are PNG over the 256 KiB control channel, downscaled (max width 960, retried smaller until <=150 KB); no data channel yet, so large or busy windows lose resolution and cost CPU.
 - `targets.list` returns metadata (target ref, app name) for every on-screen window the helper sees; titles appear only after a window is approved (`--approve`), and pixels only for approved windows. Whether listing other apps' names is acceptable to embedders is the owner's policy call.
 - `permissions.check` is answered by the helper's real `MonioConsent` read-only check when `--helper` is used (e2e: `granted`, evidence `osQuery`, `owner` deliberately null because attribution is unproven); with `--synthetic` it stays the simulated probe.
-- Only attributed to whichever process launches the helper: bare helper inherits the launcher's Screen Recording grant (see M02). A signed Host.app needs its own grant (BLOCKED on the user).
-- A helper crash drops all sinks (frames go stale); there is no auto-restart.
+- Attribution: the helper appears to borrow the launching process's Screen Recording grant (inference from M02, not proven). A signed Host.app needs its own grant (BLOCKED on the user).
+- A helper crash drops all sinks and `list()` then returns an empty list, so every capture is reaped and clients get `staleTarget`; there is no auto-restart.
 Round-5 review: must-fix (a stop racing a start left an orphan ScreenCaptureKit stream; same-id restarts orphaned the earlier stream, old frames could reach a new sink) FIXED (restart regression now in the real e2e: rapid subscribe, dispose, resubscribe returns a live frame; no leftover helper or fixture processes afterwards) by serial command handling in the helper, stopping any existing stream before a start, and a start generation echoed on every frame that the host matches. A list timeout now returns the last known list instead of an empty one. Still CAN-DEFER: `onScreenWindowsOnly` reaps minimised windows; `list` is called several times per frame read (DEF-r2-3, cache it); blocking stdin write under the hub lock if the helper hangs; unbounded `read_line` and no child kill after an oversize header; Approve by display name (use bundle id); a helper `stopped` for a failed start leaves the entry until stale.
+- Gaps found by the final review: `host/src/helper.rs` has no cargo test (only the manual real e2e covers it); monotonic `seq` on resubscribe (DEF-barrier-5) is proven for the simulated provider only; DEF-swift-2 (size in points, only `.complete` frames forwarded) means a perfectly static real window may read `stale` or fail `maxAgeMs`.
