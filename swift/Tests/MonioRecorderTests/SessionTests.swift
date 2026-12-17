@@ -167,3 +167,39 @@ final class SessionTests: XCTestCase {
     XCTAssertEqual(s.droppedVideo, 6)
   }
 }
+
+final class WriterFailureTests: XCTestCase {
+  var dir: URL!
+  override func setUpWithError() throws { dir = try makeTempDir() }
+  override func tearDownWithError() throws { try? FileManager.default.removeItem(at: dir) }
+
+  func testWriterFailureKeepsPartialWithReasonInManifest() throws {
+    let now = FakeNow()
+    let s = RecordSession(directory: dir, recordingId: "wf1", options: RecordOptions(), now: { now.value })
+    try s.start()
+    drive(s, now: now, seconds: 1.5)
+    s.movieWriter?.failFinishForTesting = true
+    let r = s.stop()
+    XCTAssertEqual(r.state, .failed)
+    XCTAssertNil(r.recURL)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: s.recURL.path), "never a .rec for a failed writer")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: s.partialURL.appendingPathComponent("video.mp4").path), "footage kept")
+    let m = try ManifestCodec.decode(Data(contentsOf: s.partialURL.appendingPathComponent("manifest.json")))
+    XCTAssertEqual(m.completeness, .recoveredPartial)
+    XCTAssertEqual(m.state, .failed)
+    XCTAssertTrue(m.reason?.hasPrefix("writerFailed") ?? false)
+    XCTAssertGreaterThan(m.tracks.first?.framesWritten ?? 0, 0)
+    XCTAssertTrue(assetInfo(s.partialURL.appendingPathComponent("video.mp4")).readable)
+  }
+
+  func testFragmentedWriterWithAudioFinishesRepeatedly() throws {
+    // A short in-process guard for the -16341 cause (B-frame reordering); the real rate is measured by the kill probe loop.
+    for n in 0..<3 {
+      let now = FakeNow()
+      let s = RecordSession(directory: dir, recordingId: "rep\(n)", options: RecordOptions(systemAudioSampleRate: 48_000), now: { now.value })
+      try s.start()
+      drive(s, now: now, seconds: 2.5, system: 48_000)
+      XCTAssertEqual(s.stop().state, .done)
+    }
+  }
+}
