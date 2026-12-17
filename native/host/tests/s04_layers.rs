@@ -48,9 +48,11 @@ fn compiled(id: &str) -> bool {
 }
 
 /// With feature `record` the group's availability depends on host-owner setup (provider, recordings dir,
-/// indicator) that these `--synthetic` hosts do not have; `record_*.rs` covers its layers instead.
+/// indicator) that these `--synthetic` hosts do not have; `record_*.rs` covers its layers instead. The same holds for
+/// `trajectory` (a private trajectory directory); `trajectory_*.rs` covers it.
 fn skipped(id: &str) -> bool {
-    id == "record" && cfg!(feature = "record")
+    (id == "record" && cfg!(feature = "record"))
+        || (id == "trajectory" && cfg!(feature = "trajectory"))
 }
 
 fn row_method(id: &str) -> Option<&'static str> {

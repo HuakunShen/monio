@@ -10,6 +10,9 @@
 //!   These configure the group; none of them starts a recording (only the `record.start` RPC does). The `stderr`
 //!   indicator is for tests and debug builds only; a release build refuses it. The group is available only with a
 //!   provider, a private recordings directory and an indicator.
+//!   group `trajectory` (cargo feature `trajectory`): [--trajectory-dir ABS_DIR] [--trajectory-max-turns N]
+//!   [--trajectory-max-bytes N] [--trajectory-retain none|session] [--trajectory-export allow|deny (default deny)].
+//!   None of them starts a trajectory (only the `trajectory.start` RPC does).
 //! `--synthetic` uses SIMULATED providers for capture and for every compiled desktop-control group.
 //! A desktop-control flag for a group this build lacks exits with an error (never ignored).
 use monio_native_core::capture::SyntheticProvider;
@@ -35,6 +38,8 @@ fn main() {
     let mut input_helper: Option<String> = None;
     #[allow(unused_mut, unused_variables)]
     let mut rec = RecordFlags::default();
+    #[allow(unused_mut, unused_variables)]
+    let mut traj = TrajFlags::default();
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
         match x.as_str() {
@@ -131,6 +136,17 @@ fn main() {
             }
             "--helper-full" => helper_full = true,
             "--helper-jpeg" => helper_jpeg = true,
+            "--trajectory-dir"
+            | "--trajectory-max-turns"
+            | "--trajectory-max-bytes"
+            | "--trajectory-retain"
+            | "--trajectory-export" => {
+                if !cfg!(feature = "trajectory") {
+                    eprintln!("{x}: group trajectory is not compiled into this host");
+                    std::process::exit(2);
+                }
+                traj.set(&x, a.next());
+            }
             "--grant" => {
                 grant = a
                     .next()
@@ -243,6 +259,10 @@ fn main() {
     #[cfg(feature = "record")]
     {
         desktop.record = Some(rec.into_config());
+    }
+    #[cfg(feature = "trajectory")]
+    {
+        desktop.trajectory = Some(traj.into_config());
     }
     let _ = (&window_helper, &ui_tree_helper, &input_helper);
     match monio_native_host::start_with(
@@ -385,6 +405,87 @@ impl RecordFlags {
             provider_name: if synthetic { "synthetic" } else { "none" },
             simulated: synthetic,
             clock,
+        }
+    }
+}
+
+/// Group `trajectory` flags. Parsing refuses anything ambiguous (exit 2) instead of guessing.
+#[derive(Default)]
+#[cfg_attr(not(feature = "trajectory"), allow(dead_code))]
+struct TrajFlags {
+    dir: Option<String>,
+    max_turns: Option<u64>,
+    max_bytes: Option<u64>,
+    retain_none: bool,
+    export_allow: bool,
+}
+
+#[cfg_attr(not(feature = "trajectory"), allow(dead_code))]
+impl TrajFlags {
+    fn set(&mut self, flag: &str, v: Option<String>) {
+        let Some(v) = v.filter(|v| !v.is_empty()) else {
+            eprintln!("{flag} needs a value");
+            std::process::exit(2);
+        };
+        let num = |v: &str| -> u64 {
+            match v.parse::<u64>() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    eprintln!("{flag} needs a positive integer");
+                    std::process::exit(2);
+                }
+            }
+        };
+        match (flag, v.as_str()) {
+            ("--trajectory-dir", d) if d.starts_with('/') => self.dir = Some(v),
+            ("--trajectory-dir", _) => {
+                eprintln!("--trajectory-dir needs an ABSOLUTE path");
+                std::process::exit(2);
+            }
+            ("--trajectory-max-turns", n) => self.max_turns = Some(num(n)),
+            ("--trajectory-max-bytes", n) => {
+                let n = num(n);
+                // Same floor as core `trajectory::STUB_RESERVE` (that module is absent without the feature).
+                if n <= 1024 {
+                    eprintln!("--trajectory-max-bytes must exceed 1024");
+                    std::process::exit(2);
+                }
+                self.max_bytes = Some(n)
+            }
+            ("--trajectory-retain", "none") => self.retain_none = true,
+            ("--trajectory-retain", "session") => self.retain_none = false,
+            ("--trajectory-export", "allow") => self.export_allow = true,
+            ("--trajectory-export", "deny") => self.export_allow = false,
+            _ => {
+                eprintln!("{flag}: unexpected value (retain: none|session, export: allow|deny)");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    #[cfg(feature = "trajectory")]
+    fn into_config(self) -> monio_native_host::TrajectoryConfig {
+        use monio_native_core::trajectory::Limits;
+        let mut limits = Limits::default();
+        if let Some(n) = self.max_turns {
+            limits.max_turns = n;
+        }
+        if let Some(n) = self.max_bytes {
+            limits.max_bytes = n;
+        }
+        monio_native_host::TrajectoryConfig {
+            dir: self.dir.map(std::path::PathBuf::from),
+            limits,
+            retain: if self.retain_none {
+                monio_native_host::Retain::None
+            } else {
+                monio_native_host::Retain::Session
+            },
+            // The CLI host's consent hook is the operator's flag; an embedder installs its own (default deny).
+            export_policy: self.export_allow.then(|| {
+                std::sync::Arc::new(|_: &monio_native_host::ExportRequest| true)
+                    as monio_native_host::ExportPolicy
+            }),
         }
     }
 }

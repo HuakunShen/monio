@@ -20,6 +20,8 @@ pub mod queue;
 #[cfg(feature = "record")]
 pub mod record;
 pub mod registry;
+#[cfg(feature = "trajectory")]
+pub mod trajectory;
 #[cfg(feature = "ui-tree")]
 pub mod uitree;
 #[cfg(feature = "window")]

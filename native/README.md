@@ -234,3 +234,42 @@ core's `SyntheticRecorder` (placeholder bytes, valid manifest); the REAL helper 
 - Tests: `cargo test -p monio-native-host --features record` after
   `cargo build -p monio-native-client --features record --bin monio` (the MCP test needs the record tools in the
   CLI). The MCP record tools still answer `notCompiledIn` until slice R6 wires them.
+
+## Agent trajectory group `trajectory` (slice R7, 2026-12-18) — pure Rust, SIMULATED tests
+
+Cargo feature `trajectory` (core + host, off by default; `cargo build -p monio-native-host --features trajectory`).
+An audit folder of what ONE session did through this host. Default OFF: nothing is captured until an authorized
+session calls `trajectory.start`; while no trajectory is active the hooks are one atomic load and write nothing.
+
+- Host owner setup: `DesktopBackends.trajectory = Some(TrajectoryConfig { dir, limits, retain, export_policy })`, or
+  CLI `--trajectory-dir ABS_DIR [--trajectory-max-turns N] [--trajectory-max-bytes N] [--trajectory-retain
+  none|session] [--trajectory-export allow|deny]` (export defaults to deny). The directory must be private (0700,
+  own uid, not a symlink); a missing one is created 0700, an existing non-private one is refused and never re-moded;
+  the host locks it (`owner.lock`). No setting starts a trajectory (one call site, `trajectory_one_call_site.rs`).
+- Methods: `trajectory.start {options?: {screenshots: none|after, typedText: lengthOnly, tree: reference|inline},
+  maxTurns?, maxBytes?}`, `trajectory.stop|export|discard {trajId}`, `trajectory.state {trajId?}` (also lists
+  `recoverable` leftovers). Needs `trajectory.record`; export also needs `artifact.export` AND the host owner's
+  `export_policy` returning allow (none or a panic = `notAuthorized/exportDenied`). One active trajectory per host
+  (`busy/alreadyActive`); another session's id is `notFound`; `typedText` `sha256|plain` is
+  `notAuthorized/typedTextNotAllowed`; `screenshots: beforeAfter` is `unsupported/notSupported`.
+- Folder `<dir>/<id>.partial/`: `trajectory.json` (schema `monio.trajectory` v1: turns, bytes, options, redaction
+  policy, `complete`, `reason`, `droppedTurns`, `refusedAtLimit`, `screenshotsDroppedFrom`; unknown fields ignored,
+  a higher version refused) and one `turn-NNNN/` per call of `input.act`, `ui.snapshot`, `ui.element`,
+  `window.list`, `targets.pick`, `capture.latest` (refused calls too, code + reason only): `action.json`, optional
+  `tree.json` (inline option), optional `after.png|jpg|synthetic` = latest frame of the APPROVED window the turn acted
+  on, taken only from a capture subscription made after `trajectory.start` and only with `screen.read`.
+- Redaction happens before bytes are queued: typed text and set values as LENGTH only; secure fields show only the
+  refusal (no text, no length); single printable key presses are `keyRedacted`; no values in trees; no window
+  titles; no `capture.latest` payloads; parameters and results are copied by allow-list.
+- Limits (default 500 turns, 200 MB): screenshots stop from the turn where the folder reaches 80 % of `maxBytes`; a
+  turn that does not fit drops its screenshot, then its tree, then becomes a stub; once the folder is full (turns
+  reached, or under 1 KiB left) the owner's further turn calls are REFUSED before dispatch with `busy/limitReached`,
+  so no action happens unrecorded. Stop or export to continue.
+- Retention: an unexported trajectory is DELETED at session end (stop, close, lease expiry, disconnect) and at a clean
+  host exit; with `--trajectory-retain none` already at `trajectory.stop`. `trajectory.export` finalizes the manifest
+  and renames the folder to `<id>.traj` in one `rename(2)`, hands the path to the owner and forgets it. After
+  `kill -9`, the next host lists the `<id>.partial` as recoverable and never deletes, renames or exports it
+  (`adoptPartial` answers `unsupported/notSupported`).
+- Tests: `cargo build -p monio-native-client --features trajectory --bin monio` then
+  `cargo test -p monio-native-host --features trajectory` (the MCP test needs the trajectory tools in the CLI). The
+  MCP trajectory tools are listed only when named but still answer `notCompiledIn` until slice R8 wires them.

@@ -11,9 +11,13 @@ pub mod peer;
 #[cfg(feature = "record")]
 pub mod record;
 pub mod server;
+#[cfg(feature = "trajectory")]
+pub mod trajectory;
 pub use peer::PeerInfo;
 #[cfg(feature = "record")]
 pub use record::{RecordConfig, SharedRecorder};
 pub use server::{
     Approve, DesktopBackends, HostConfig, RunningHost, SessionPolicy, start, start_with,
 };
+#[cfg(feature = "trajectory")]
+pub use trajectory::{ExportPolicy, ExportRequest, Retain, TrajectoryConfig};
