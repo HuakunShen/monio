@@ -2,6 +2,10 @@
 //! Group `window`: `window.list` and `monio_list_windows`. All runs use the SIMULATED providers (`--synthetic`:
 //! synthetic capture sources A, B, C and the synthetic window list A, B, C plus off-screen D). The REAL macOS
 //! provider (`monio-window-helper`, CGWindowList) is NOT RUN here.
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use monio_native_client::{Client, ClientError};
 use monio_native_core::capture::SyntheticProvider;
 use monio_native_core::error::ErrorCode;
@@ -9,7 +13,7 @@ use monio_native_host::{Approve, HostConfig, start};
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 fn tmp(tag: &str) -> std::path::PathBuf {
@@ -24,7 +28,7 @@ fn tmp(tag: &str) -> std::path::PathBuf {
 }
 
 /// Host binary with SIMULATED providers; only FixtureOne's windows (A, B) are approvable.
-fn start_host(grant: &str) -> (Child, std::path::PathBuf, std::path::PathBuf) {
+fn start_host(grant: &str) -> (HostChild, std::path::PathBuf, std::path::PathBuf) {
     let dir = tmp("win");
     let rt = dir.join("rt");
     let mut host = Command::new(env!("CARGO_BIN_EXE_monio-host"))
@@ -32,7 +36,7 @@ fn start_host(grant: &str) -> (Child, std::path::PathBuf, std::path::PathBuf) {
         .args(["--approve", "FixtureOne", "--grant", grant])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(host.stderr.take().unwrap());
     let mut line = String::new();
@@ -44,7 +48,7 @@ fn start_host(grant: &str) -> (Child, std::path::PathBuf, std::path::PathBuf) {
     (host, dir, rt)
 }
 
-fn stop(mut host: Child, dir: std::path::PathBuf) {
+fn stop(mut host: HostChild, dir: std::path::PathBuf) {
     let _ = host.kill();
     let _ = host.wait();
     let _ = std::fs::remove_dir_all(dir);

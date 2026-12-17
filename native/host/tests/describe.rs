@@ -1,14 +1,18 @@
 //! `host.describe` and the generated refusals: a host says what it lacks, and never grants it (SIMULATED provider).
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use monio_native_client::Client;
 use monio_native_core::registry::GROUPS;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 #[cfg(not(feature = "record"))]
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
 /// `tag` names a private runtime dir per test: tests of one binary run in parallel threads, so a shared dir races.
-fn start_with(tag: &str, grant: &str) -> (Child, std::path::PathBuf) {
+fn start_with(tag: &str, grant: &str) -> (HostChild, std::path::PathBuf) {
     let bin = env!("CARGO_BIN_EXE_monio-host");
     let dir = std::path::PathBuf::from(std::env::var("TMPDIR").unwrap_or("/tmp".into()))
         .join(format!("desc-{tag}-{}", std::process::id()));
@@ -26,7 +30,7 @@ fn start_with(tag: &str, grant: &str) -> (Child, std::path::PathBuf) {
         .args(["--grant", grant])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(host.stderr.take().unwrap());
     let mut line = String::new();
@@ -41,7 +45,7 @@ fn start_with(tag: &str, grant: &str) -> (Child, std::path::PathBuf) {
     (host, rt)
 }
 
-fn start() -> (Child, std::path::PathBuf) {
+fn start() -> (HostChild, std::path::PathBuf) {
     start_with("describe", "screen.read,camera.read,ui.read,input.control")
 }
 

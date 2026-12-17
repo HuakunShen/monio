@@ -2,12 +2,16 @@
 //! `s04_no_prompt_without_grant.rs`, which uses a scripted fake helper. Each test file includes this module with
 //! `#[path = "s04_support/mod.rs"] mod support;`.
 #![allow(dead_code)]
+#[path = "../hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use monio_native_client::{Client, ClientError};
 use monio_native_core::error::RpcError;
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 pub const T: Duration = Duration::from_secs(30);
@@ -34,7 +38,7 @@ pub fn scratch(tag: &str) -> PathBuf {
 
 /// A running `monio-host`, killed and its scratch dir removed on drop.
 pub struct Host {
-    pub child: Child,
+    pub child: HostChild,
     pub rt: PathBuf,
     pub dir: PathBuf,
 }
@@ -56,7 +60,7 @@ pub fn start_host_in(dir: &Path, args: &[&str]) -> Host {
         .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();

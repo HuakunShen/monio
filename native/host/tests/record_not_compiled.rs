@@ -2,6 +2,10 @@
 //! Trim check for group `record`: a host built WITHOUT the feature reports `notCompiledIn`, never grants a forged
 //! `--grant screen.record`, answers `record.*` with `unsupported` + `notCompiledIn`, and refuses the record flags.
 //! Run: `cargo test -p monio-native-host` (default features, no `record`).
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use monio_native_client::{Client, ClientError};
 use monio_native_core::error::ErrorCode;
 use serde_json::json;
@@ -26,7 +30,7 @@ fn forged_screen_record_grant_is_not_compiled_in() {
         .args(["--grant", "screen.read,screen.record"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(host.stderr.take().unwrap());
     let mut line = String::new();

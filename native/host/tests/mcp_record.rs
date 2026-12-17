@@ -2,6 +2,10 @@
 //! MCP record tools (group `record`, slice R8) over a real `monio-host` child (SIMULATED provider, `--record-provider
 //! synthetic`) and the `monio` CLI, on stdio and on Streamable HTTP. The tools only forward to the host's `record.*`
 //! RPCs. `record.release`, `record.discard` and any path argument stay out of MCP: the embedder owns the files.
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use rmcp::{
     RoleClient, ServiceExt,
     model::CallToolRequestParams,
@@ -14,7 +18,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -67,7 +71,7 @@ fn monio_cli() -> PathBuf {
 
 /// A running host child with the record group configured (or not, for the indicator-less case).
 struct Host {
-    child: Child,
+    child: HostChild,
     rt: PathBuf,
     rec: PathBuf,
     base: PathBuf,
@@ -108,7 +112,7 @@ fn host(tag: &str, grant: &str, indicator: bool) -> Host {
         .args(&args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
@@ -157,7 +161,7 @@ async fn stdio_mcp(h: &Host, tools: Option<&str>) -> Mcp {
     }
 }
 
-struct KillOnDrop(Child);
+struct KillOnDrop(HostChild);
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -178,7 +182,7 @@ async fn http_mcp(h: &Host, tools: &str) -> Mcp {
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut e = BufReader::new(child.stderr.take().unwrap());
     let mut ready = String::new();

@@ -6,16 +6,20 @@
 #[path = "record_support/mod.rs"]
 mod support;
 
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use monio_native_client::Client;
 use monio_native_core::error::ErrorCode;
 use rmcp::ServiceExt;
 use serde_json::json;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, ChildStderr, Command, Stdio};
+use std::process::{ChildStderr, Command, Stdio};
 use support::*;
 
-fn spawn(rt: &Path, rec: &Path, grant: &str) -> (Child, BufReader<ChildStderr>) {
+fn spawn(rt: &Path, rec: &Path, grant: &str) -> (HostChild, BufReader<ChildStderr>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_monio-host"))
         .args([
             "--runtime-dir",
@@ -34,7 +38,7 @@ fn spawn(rt: &Path, rec: &Path, grant: &str) -> (Child, BufReader<ChildStderr>) 
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(child.stderr.take().unwrap());
     wait_line(&mut r, "ready");
@@ -199,7 +203,7 @@ fn binary_without_indicator_flag_is_indicator_missing() {
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(child.stderr.take().unwrap());
     wait_line(&mut r, "ready");

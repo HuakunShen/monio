@@ -1,6 +1,10 @@
 //! Explicit-token connect (S03b): a host started with `--token-fd` (no token file) is reachable from the Rust
 //! client via `Client::connect_with_token` and from the `monio` CLI via `--token-env NAME`.
 //! Results: SIMULATED provider, real `monio-host` and `monio` binaries.
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use monio_native_client::Client;
 use std::io::Write;
 use std::os::fd::FromRawFd;
@@ -20,7 +24,7 @@ fn pipe() -> (i32, i32) {
     (fds[0], fds[1])
 }
 
-fn spawn_host(dir: &std::path::Path, read_fd: i32) -> std::process::Child {
+fn spawn_host(dir: &std::path::Path, read_fd: i32) -> HostChild {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_monio-host"));
     cmd.args([
         "--runtime-dir",
@@ -46,7 +50,7 @@ fn spawn_host(dir: &std::path::Path, read_fd: i32) -> std::process::Child {
             Ok(())
         });
     }
-    cmd.spawn().unwrap()
+    cmd.spawn_host().unwrap()
 }
 
 fn tmpdir(tag: &str) -> std::path::PathBuf {
@@ -58,7 +62,7 @@ fn tmpdir(tag: &str) -> std::path::PathBuf {
 }
 
 /// Starts a fd-token host in `dir/rt`, writes `token` through the pipe, waits for the socket.
-fn start(dir: &std::path::Path, token: &str) -> std::process::Child {
+fn start(dir: &std::path::Path, token: &str) -> HostChild {
     let (r, w) = pipe();
     let child = spawn_host(&dir.join("rt"), r);
     unsafe { libc::close(r) };

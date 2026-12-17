@@ -9,6 +9,10 @@
 #[path = "record_support/mod.rs"]
 mod support;
 
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use monio_native_client::Client;
 use monio_native_core::capture::SyntheticProvider;
 use monio_native_core::error::ErrorCode;
@@ -20,7 +24,7 @@ use monio_native_host::{
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, Command, Stdio};
+use std::process::{ChildStderr, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use support::*;
@@ -39,7 +43,7 @@ fn helper_path() -> PathBuf {
     )
 }
 
-fn spawn(rt: &Path, rec: &Path) -> (Child, BufReader<ChildStderr>) {
+fn spawn(rt: &Path, rec: &Path) -> (HostChild, BufReader<ChildStderr>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_monio-host"))
         .args(["--runtime-dir", rt.to_str().unwrap(), "--synthetic"])
         .args(["--approve", "all"])
@@ -54,7 +58,7 @@ fn spawn(rt: &Path, rec: &Path) -> (Child, BufReader<ChildStderr>) {
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
@@ -89,7 +93,7 @@ fn wait_gone(pid: i32, what: &str) {
     }
 }
 
-fn the_helper(host: &Child) -> i32 {
+fn the_helper(host: &HostChild) -> i32 {
     let end = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(p) = children(host.id()).first() {

@@ -124,9 +124,10 @@ fn rpc(e: &RecordError, stage: &str) -> RpcError {
         "conflict" => ErrorCode::Conflict,
         "badRequest" => ErrorCode::BadRequest,
         "unsupported" => ErrorCode::Unsupported,
+        "consentNeeded" => ErrorCode::ConsentNeeded,
         _ => ErrorCode::Internal,
     };
-    RpcError::new(code, stage, format!("recorder refused: {}", e.reason())).reason(e.reason())
+    RpcError::new(code, stage, format!("recorder refused: {e}")).reason(e.reason())
 }
 
 fn not_found(stage: &str) -> RpcError {
@@ -633,6 +634,11 @@ impl RecordHost {
         }
         let spec = RecordSpec {
             target_id,
+            target_kind: if video {
+                "window".into()
+            } else {
+                String::new()
+            },
             video,
             system_audio,
             mic,

@@ -31,6 +31,10 @@ pub enum RecordError {
     InsecureDir(&'static str),
     #[error("source failed")]
     SourceFailed,
+    /// An OS permission (Screen Recording, Microphone) is not granted; the recorder never prompts. Carries the
+    /// helper's typed code (`screenRecordingNotGranted`, `microphoneNotGranted`).
+    #[error("consent needed: {0}")]
+    ConsentNeeded(&'static str),
     #[error("finalize failed")]
     FinalizeFailed,
     #[error("io: {0}")]
@@ -44,6 +48,7 @@ impl RecordError {
             Self::WrongState { .. } => "conflict",
             Self::LimitAboveCeiling(_) => "badRequest",
             Self::Unsupported => "unsupported",
+            Self::ConsentNeeded(_) => "consentNeeded",
             Self::InsecureDir(_)
             | Self::IndicatorFailed
             | Self::SourceFailed
@@ -59,6 +64,7 @@ impl RecordError {
             Self::Unsupported => "unsupported",
             Self::InsecureDir(_) => "storageUnavailable",
             Self::SourceFailed => "sourceFailed",
+            Self::ConsentNeeded(_) => "consentNeeded",
             Self::FinalizeFailed => "finalizeFailed",
             Self::Io(_) => "storageUnavailable",
         }
@@ -369,6 +375,8 @@ impl RecordLimits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordSpec {
     pub target_id: String,
+    /// `display` or `window` (the approved target's kind; empty when there is no video).
+    pub target_kind: String,
     pub video: bool,
     pub system_audio: bool,
     pub mic: bool,
@@ -1137,6 +1145,7 @@ mod tests {
     fn spec(dir: &Path, secs: u64) -> RecordSpec {
         RecordSpec {
             target_id: "t1".into(),
+            target_kind: "window".into(),
             video: true,
             system_audio: true,
             mic: false,

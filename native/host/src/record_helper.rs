@@ -382,6 +382,9 @@ fn refusal(code: &str, state: RecordState, event: &'static str) -> RecordError {
         "wrongState" => wrong(state, event),
         "unsupportedSource" => RecordError::Unsupported,
         "pathRefused" => RecordError::InsecureDir("pathRefused"),
+        // The helper never prompts: a missing OS grant is the user's to give.
+        "screenRecordingNotGranted" => RecordError::ConsentNeeded("screenRecordingNotGranted"),
+        "microphoneNotGranted" => RecordError::ConsentNeeded("microphoneNotGranted"),
         _ => RecordError::SourceFailed,
     }
 }
@@ -408,9 +411,17 @@ impl RecorderProvider for HelperRecorder {
             &id,
             self.timeouts.exit_grace,
         )?;
-        let body = json!({"spec": {
+        let mut body = json!({"spec": {
             "recordingId": id, "dir": dir, "video": spec.video, "systemAudio": spec.system_audio,
             "mic": spec.mic, "maxDurationS": spec.limits.max_duration_s, "maxBytes": spec.limits.max_bytes}});
+        if spec.video && !spec.target_id.is_empty() {
+            // The host approved this target already; the helper only checks that the native id exists.
+            let id_v = spec
+                .target_id
+                .parse::<u64>()
+                .map_or_else(|_| json!(spec.target_id), |n| json!(n));
+            body["spec"]["target"] = json!({"kind": spec.target_kind, "id": id_v});
+        }
         match a.call("start", body, self.timeouts.start) {
             Ok(v) => {
                 // The helper's own event normally got here first; the reply carries the same state as a fallback.
@@ -572,11 +583,88 @@ mod tests {
     fn spec(dir: &Path) -> RecordSpec {
         RecordSpec {
             target_id: String::new(),
+            target_kind: String::new(),
             video: true,
             system_audio: false,
             mic: false,
             limits: RecordLimits::default(),
             output_dir: dir.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn start_carries_the_approved_target_kind_and_id() {
+        let d = tmp("tgt");
+        let got = d.join("start.json");
+        let (p, _) = script(
+            &d,
+            &format!(
+                r#"read l; printf '%s' "$l" > '{}'; echo '{{"id":1,"ok":true,"state":"recording"}}'
+read l"#,
+                got.display()
+            ),
+        );
+        let mut r = HelperRecorder::new(p).with_timeouts(quick());
+        let mut sp = spec(&d);
+        sp.target_id = "4242".into();
+        sp.target_kind = "display".into();
+        r.start(sp).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&got).unwrap()).unwrap();
+        assert_eq!(v["cmd"], "start");
+        assert_eq!(v["spec"]["target"]["kind"], "display", "{v}");
+        assert_eq!(v["spec"]["target"]["id"], 4242, "{v}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn mic_only_start_sends_no_target() {
+        let d = tmp("notgt");
+        let got = d.join("start.json");
+        let (p, _) = script(
+            &d,
+            &format!(
+                r#"read l; printf '%s' "$l" > '{}'; echo '{{"id":1,"ok":true,"state":"recording"}}'
+read l"#,
+                got.display()
+            ),
+        );
+        let mut r = HelperRecorder::new(p).with_timeouts(quick());
+        let mut sp = spec(&d);
+        sp.video = false;
+        sp.mic = true;
+        r.start(sp).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&got).unwrap()).unwrap();
+        assert!(v["spec"].get("target").is_none(), "{v}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn missing_os_grants_are_consent_needed_and_leave_nothing() {
+        for (code, want) in [
+            ("screenRecordingNotGranted", "screenRecordingNotGranted"),
+            ("microphoneNotGranted", "microphoneNotGranted"),
+        ] {
+            let d = tmp("consent");
+            let out = d.join("rec");
+            std::fs::create_dir_all(&out).unwrap();
+            let (p, _) = script(
+                &d,
+                &format!(r#"read l; echo '{{"id":1,"error":"{code}","msg":"no"}}'"#),
+            );
+            let mut r = HelperRecorder::new(p).with_timeouts(quick());
+            let e = r.start(spec(&out)).unwrap_err();
+            assert_eq!(e, RecordError::ConsentNeeded(want));
+            assert_eq!(e.reason(), "consentNeeded");
+            assert_eq!(
+                std::fs::read_dir(&out).unwrap().count(),
+                0,
+                "no .partial/.rec"
+            );
+            // An unknown code stays SourceFailed.
+            let (p2, _) = script(&d, r#"read l; echo '{"id":1,"error":"weird","msg":"x"}'"#);
+            let mut r2 = HelperRecorder::new(p2).with_timeouts(quick());
+            assert_eq!(r2.start(spec(&out)).unwrap_err(), RecordError::SourceFailed);
+            let _ = std::fs::remove_dir_all(d);
         }
     }
 

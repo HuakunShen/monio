@@ -2,6 +2,10 @@
 //! Trim check for group `trajectory`: a host built WITHOUT the feature reports `notCompiledIn`, never grants a forged
 //! `--grant trajectory.record,artifact.export`, answers `trajectory.*` with `unsupported` + `notCompiledIn`, and
 //! refuses the trajectory flags. Run: `cargo test -p monio-native-host` (default features, no `trajectory`).
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use monio_native_client::{Client, ClientError};
 use monio_native_core::error::ErrorCode;
 use serde_json::json;
@@ -19,7 +23,7 @@ fn forged_trajectory_grant_is_not_compiled_in_and_flags_are_refused() {
         .args(["--grant", "screen.read,trajectory.record,artifact.export"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
