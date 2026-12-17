@@ -45,6 +45,10 @@ pub struct DesktopBackends {
     /// start a recording; only the `record.start` RPC does.
     #[cfg(feature = "record")]
     pub record: Option<crate::record::RecordConfig>,
+    /// Group `trajectory`: directory, limits, retention and export policy (host-owner settings). Nothing here can
+    /// start a trajectory; only the `trajectory.start` RPC does.
+    #[cfg(feature = "trajectory")]
+    pub trajectory: Option<crate::trajectory::TrajectoryConfig>,
 }
 
 /// State of a capability group in this running host, derived from the group registry (`capabilities.toml`):
@@ -90,6 +94,15 @@ fn group_state(sh: &Shared, id: &str) -> &'static str {
                 "backendUnavailable"
             }
         }
+        // Available only with a private, locked trajectory directory.
+        #[cfg(feature = "trajectory")]
+        "trajectory" => {
+            if sh.traj.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
         _ => "notCompiledIn",
     }
 }
@@ -111,6 +124,8 @@ fn missing_reason(sh: &Shared, capability: &str) -> Option<&'static str> {
             // Say which part is missing: indicatorMissing, storageUnavailable or backendUnavailable.
             #[cfg(feature = "record")]
             "backendUnavailable" if g.id == "record" => Some(sh.record.denied_reason()),
+            #[cfg(feature = "trajectory")]
+            "backendUnavailable" if g.id == "trajectory" => Some(sh.traj.denied_reason()),
             r => Some(r),
         },
     }
@@ -153,6 +168,10 @@ fn describe(sh: &Shared) -> Value {
             #[cfg(feature = "record")]
             if g.id == "record" {
                 sh.record.describe(&mut v);
+            }
+            #[cfg(feature = "trajectory")]
+            if g.id == "trajectory" {
+                sh.traj.describe(&mut v);
             }
             v
         })
@@ -262,6 +281,9 @@ impl RunningHost {
         // Recordings end before their sessions do: nothing keeps recording without its host.
         #[cfg(feature = "record")]
         self.shared.record.host_exit();
+        // Unexported trajectories are deleted at a clean exit (a kill -9 leaves a recoverable .partial).
+        #[cfg(feature = "trajectory")]
+        self.shared.traj.host_exit();
         self.stop.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&self.socket); // unblock accept
         if let Some(t) = self.thread.take() {
@@ -280,6 +302,8 @@ impl RunningHost {
         let _ = std::fs::remove_file(&self.token_path);
         #[cfg(feature = "record")]
         self.shared.record.release_dir_lock();
+        #[cfg(feature = "trajectory")]
+        self.shared.traj.release_dir_lock();
     }
 }
 impl Drop for RunningHost {
@@ -331,6 +355,8 @@ struct Shared {
     snapshots: monio_native_core::uitree::SnapshotStore,
     #[cfg(feature = "record")]
     record: crate::record::RecordHost,
+    #[cfg(feature = "trajectory")]
+    traj: crate::trajectory::TrajHost,
 }
 
 fn secure_dir(p: &Path) -> std::io::Result<()> {
@@ -419,6 +445,8 @@ pub fn start_with(
         std::fs::rename(&tmp, &token_path)?;
     }
     let hub = Hub::new(provider);
+    #[cfg(feature = "trajectory")]
+    let traj = crate::trajectory::TrajHost::new(desktop.trajectory.clone());
     #[cfg(feature = "record")]
     let record = crate::record::RecordHost::new(desktop.record.clone());
     let shared = Arc::new(Shared {
@@ -454,6 +482,8 @@ pub fn start_with(
         snapshots: Default::default(),
         #[cfg(feature = "record")]
         record,
+        #[cfg(feature = "trajectory")]
+        traj,
     });
     let shared_for_host = shared.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -599,6 +629,9 @@ fn stop_now(sh: &Arc<Shared>, s: &Arc<Session>) {
     // The gate is closed first, so a racing record.start sees it (see RecordHost::start_recording).
     #[cfg(feature = "record")]
     sh.record.session_ended(&s.id);
+    // An unexported trajectory never outlives its session.
+    #[cfg(feature = "trajectory")]
+    sh.traj.session_ended(&s.id);
 }
 
 /// A session ended: drop it and everything bound to it (snapshots and their element tokens).
@@ -700,7 +733,8 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
                 "hello required first",
             ))
         } else {
-            dispatch(
+            #[cfg(feature = "trajectory")]
+            let r = traj_dispatch(
                 sh,
                 &peer_info,
                 &req.method,
@@ -708,7 +742,18 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
                 &mut authed,
                 &mut session,
                 &mut challenge,
-            )
+            );
+            #[cfg(not(feature = "trajectory"))]
+            let r = dispatch(
+                sh,
+                &peer_info,
+                &req.method,
+                req.params,
+                &mut authed,
+                &mut session,
+                &mut challenge,
+            );
+            r
         };
         authed_flag.store(authed, Ordering::SeqCst);
         *slot.lock().unwrap() = session.clone();
@@ -1714,6 +1759,19 @@ fn dispatch(
             let s = need_session(session)?;
             sh.record.call(method, &record_caller(&s), &p)
         }
+        // The ONLY path that starts a trajectory (test trajectory_one_call_site.rs).
+        #[cfg(feature = "trajectory")]
+        "trajectory.start" => {
+            let s = need_session(session)?;
+            let simulated = sh.hub.provider_name().1;
+            sh.traj
+                .start_trajectory(&traj_caller(&s), &p, &sh.hub.host_epoch, simulated)
+        }
+        #[cfg(feature = "trajectory")]
+        "trajectory.stop" | "trajectory.state" | "trajectory.export" | "trajectory.discard" => {
+            let s = need_session(session)?;
+            sh.traj.call(method, &traj_caller(&s), &p)
+        }
         _ => Err(match monio_native_core::registry::group_of_method(method) {
             // A known method of a group this build lacks: say which kind of "missing" it is.
             Some(g) => RpcError::new(
@@ -1739,6 +1797,97 @@ fn record_caller(s: &Session) -> crate::record::Caller<'_> {
         session: &s.id,
         caps: &s.caps,
         writable: &s.writable,
+    }
+}
+
+#[cfg(feature = "trajectory")]
+fn traj_caller(s: &Session) -> crate::trajectory::Caller<'_> {
+    crate::trajectory::Caller {
+        session: &s.id,
+        caps: &s.caps,
+        writable: &s.writable,
+    }
+}
+
+/// `dispatch` with the trajectory hooks around it. While no trajectory is active on the host (the default) this is
+/// one atomic load and a plain `dispatch`: nothing is cloned, recorded or written.
+#[cfg(feature = "trajectory")]
+fn traj_dispatch(
+    sh: &Arc<Shared>,
+    peer_info: &crate::peer::PeerInfo,
+    method: &str,
+    p: Value,
+    authed: &mut bool,
+    session: &mut Option<Arc<Session>>,
+    challenge: &mut Option<String>,
+) -> Result<Value, RpcError> {
+    let watched = session
+        .clone()
+        .filter(|_| sh.traj.watching() && crate::trajectory::observed(method));
+    let Some(s) = watched else {
+        return dispatch(sh, peer_info, method, p, authed, session, challenge);
+    };
+    sh.traj.gate(&s.id, method)?;
+    let params = p.clone();
+    let res = dispatch(sh, peer_info, method, p, authed, session, challenge);
+    sh.traj.after(
+        &s.id,
+        method,
+        &params,
+        &res,
+        &TrajEnv {
+            sh: sh.as_ref(),
+            s: &s,
+        },
+    );
+    res
+}
+
+/// What the trajectory hook may look up about the calling session: element tokens, approvals, and the latest frame
+/// of one of ITS subscriptions (only when that subscription shows the given target).
+#[cfg(feature = "trajectory")]
+struct TrajEnv<'a> {
+    sh: &'a Shared,
+    s: &'a Session,
+}
+
+#[cfg(feature = "trajectory")]
+impl crate::trajectory::TurnEnv for TrajEnv<'_> {
+    fn element(&self, token: &str) -> Option<(String, monio_native_core::trajectory::ElementInfo)> {
+        #[cfg(feature = "ui-tree")]
+        {
+            let r = self.sh.snapshots.resolve(&self.s.id, token).ok()?;
+            Some((
+                r.target,
+                monio_native_core::trajectory::ElementInfo {
+                    role: r.element.role,
+                    label: r.element.label,
+                    secure: r.element.secure,
+                },
+            ))
+        }
+        #[cfg(not(feature = "ui-tree"))]
+        {
+            let _ = token;
+            None
+        }
+    }
+    fn approved(&self, target: &str) -> bool {
+        self.s
+            .approved
+            .lock()
+            .unwrap()
+            .contains(&TargetRef(target.into()))
+    }
+    fn can_screenshot(&self) -> bool {
+        self.s.caps.contains("screen.read")
+    }
+    fn frame(&self, sub: &str, target: &str) -> Option<(String, Arc<[u8]>)> {
+        if self.sh.hub.session_of(sub).as_deref() != Some(&self.s.id) {
+            return None;
+        }
+        let (meta, bytes) = self.sh.hub.subscription(sub)?.latest()?;
+        (meta.target.0 == target).then_some((meta.format, bytes))
     }
 }
 
