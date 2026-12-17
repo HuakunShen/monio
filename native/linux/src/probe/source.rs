@@ -50,6 +50,9 @@ impl DbusCall {
     pub fn destination(&self) -> &str {
         self.destination
     }
+    pub fn path(&self) -> &str {
+        self.path
+    }
     pub fn member(&self) -> &str {
         self.member
     }

@@ -24,9 +24,14 @@ pub struct EnvFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XOutcome {
     Opened {
-        /// Server vendor string, for example "The X.Org Foundation" or "XWayland".
+        /// Server vendor string. Informational only: the decision never reads it, because the
+        /// vendor text of a real XWayland server is "The X.Org Foundation" (review 28, MF-1).
         vendor: String,
+        /// Extension names as the server reports them, for example "XWAYLAND" on XWayland.
         extensions: Vec<String>,
+        /// RandR output names, for example "HDMI-1" or "XWAYLAND0". `NotTested` when the source
+        /// did not list them; without them XWayland cannot be ruled out.
+        outputs: Fact<Vec<String>>,
         /// The SECURITY extension reports the connection as untrusted.
         untrusted: bool,
     },
@@ -46,7 +51,8 @@ pub struct PortalFacts {
     pub owner: NameOwner,
     /// Only read when `owner` is `Owned`; otherwise `NotTested`.
     pub screencast_version: Fact<u32>,
-    /// Only read when `owner` is `Owned`; otherwise `NotTested`.
+    /// ScreenCast `AvailableSourceTypes` bit set. Only read when `owner` is `Owned`; otherwise
+    /// `NotTested`. Window capture needs bit 2 (review 28, MF-2).
     pub source_types: Fact<u32>,
 }
 
