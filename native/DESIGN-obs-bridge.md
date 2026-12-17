@@ -95,3 +95,9 @@ Screen Recording and the host correctly refused (`consentNeeded`): permission fo
 `monio-host --helper ... --helper-jpeg --grant screen.read,audio.system` running; `DEMO_ARGS="--host-dir RT --host-audio" node native/scripts/obs-bridge-check.mjs`
 PASS: real window JPEG frames and real system audio (Submarine sound, peak 0.36) both came from the one host capture through the Swift client into the bridge.
 Gaps: Sample UI host-target picker (env var only), audio pts base starts at 0 in audio-only runs, no fake-helper Rust test for the audio ack path.
+
+## Sample App click-through (2026-12-17, driven with cua-driver, SIMULATED sources)
+Launched `MonioSample.app`; video picker listed MacBook Pro Camera, OBS Virtual Camera, Test pattern; audio picker listed MacBook Pro Microphone, System audio, 440 Hz test tone.
+Picked Test pattern + test tone: live preview rendered and the level meter moved. Publish to OBS showed the URL and the "Add to OBS" row (scene + password);
+lsof showed exactly 1 listener on the published port while publishing and 0 after Stop publishing (listener-lifetime check automated by hand, PASS).
+Not exercised: Ask for Camera/Microphone (a system prompt the owner must answer), Add to OBS against a live OBS (server not enabled).
