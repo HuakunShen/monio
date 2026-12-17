@@ -133,12 +133,25 @@ impl LineHelper {
                 .take(200)
                 .collect();
             return Err(match e {
-                "consentNeeded" => {
-                    RpcError::new(ErrorCode::ConsentNeeded, self.stage, msg).next("openSettings")
-                }
+                "consentNeeded" => RpcError::new(ErrorCode::ConsentNeeded, self.stage, msg)
+                    .reason("accessibilityNotGranted")
+                    .next("openSettings"),
                 "notFound" => {
                     RpcError::new(ErrorCode::StaleTarget, self.stage, msg).next("targets.list")
                 }
+                "stale" => RpcError::new(ErrorCode::StaleTarget, self.stage, msg)
+                    .reason("staleElementToken")
+                    .next("ui.snapshot"),
+                "secureField" => {
+                    RpcError::new(ErrorCode::NotAuthorized, self.stage, msg).reason("secureField")
+                }
+                "outsideWindow" => {
+                    RpcError::new(ErrorCode::BadRequest, self.stage, msg).reason("outsideWindow")
+                }
+                "foregroundRequired" => RpcError::new(ErrorCode::NotAuthorized, self.stage, msg)
+                    .reason("foregroundRequired")
+                    .next("allowForeground"),
+                "badRequest" => RpcError::new(ErrorCode::BadRequest, self.stage, msg),
                 _ => RpcError::new(ErrorCode::Unsupported, self.stage, msg),
             });
         }
@@ -266,12 +279,69 @@ mod uitree {
                         value: s(e, "value"),
                         frame: [f(0), f(1), f(2), f(3)],
                         actionable: e["actionable"].as_bool().unwrap_or(false),
+                        secure: e["secure"].as_bool().unwrap_or(false),
                     }
                 })
                 .collect();
             Ok(UiTree {
                 elements,
                 truncated: v["truncated"].as_bool().unwrap_or(true),
+            })
+        }
+    }
+}
+
+#[cfg(feature = "input-control")]
+pub use input::HelperInput;
+
+#[cfg(feature = "input-control")]
+mod input {
+    use super::LineHelper;
+    use monio_native_core::error::RpcError;
+    use monio_native_core::input::{Action, Delivery, InputProvider};
+    use serde_json::json;
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// REAL macOS background input through `monio-input-helper`: AX actions and attributes for element tokens,
+    /// events posted to the window's process (`CGEventPostToPid`) for pixels and keys. Never prompts: the helper
+    /// reads `AXIsProcessTrusted()` and refuses without the grant.
+    pub struct HelperInput(LineHelper);
+    impl HelperInput {
+        pub fn spawn(path: &Path) -> std::io::Result<Self> {
+            LineHelper::spawn(path, "input.act").map(Self)
+        }
+    }
+    impl InputProvider for HelperInput {
+        fn name(&self) -> &'static str {
+            "ax+cgevent"
+        }
+        fn is_simulated(&self) -> bool {
+            false
+        }
+        fn trusted(&self) -> Option<bool> {
+            self.0
+                .call("trusted", json!({}), Duration::from_secs(3))
+                .ok()
+                .and_then(|v| v["trusted"].as_bool())
+        }
+        fn act(&self, a: &Action) -> Result<Delivery, RpcError> {
+            let el = a.element.as_ref().map(|e| {
+                json!({"index": e.index, "maxDepth": e.max_depth, "role": e.element.role,
+                    "frame": e.element.frame})
+            });
+            let v = self.0.call(
+                "act",
+                json!({"op": a.op, "window": a.window_id, "element": el, "point": a.point, "to": a.to,
+                    "button": a.button, "count": a.count, "text": a.text, "key": a.key,
+                    "modifiers": a.modifiers, "delta": a.delta, "value": a.value,
+                    "foregroundAllowed": a.foreground_allowed}),
+                Duration::from_secs(8),
+            )?;
+            let s = |k: &str, d: &str| v[k].as_str().unwrap_or(d).chars().take(16).collect();
+            Ok(Delivery {
+                mode: s("mode", "pid-event"),
+                effect: s("effect", "unverifiable"),
             })
         }
     }

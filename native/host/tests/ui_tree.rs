@@ -92,7 +92,13 @@ fn snapshot_tokens_replace_and_stale_simulated() {
     assert_eq!(s1["truncated"], false);
     assert_eq!(s1["replaced"], json!([]));
     let els = s1["elements"].as_array().unwrap();
-    assert_eq!(els.len(), 6);
+    assert_eq!(els.len(), 7);
+    assert_eq!(els[6]["secure"], true);
+    assert!(
+        els[6]["value"].is_null(),
+        "a password value never leaves the host"
+    );
+    assert!(!s1.to_string().contains("hunter2"));
     let id1 = s1["snapshot"].as_str().unwrap().to_string();
     for (i, e) in els.iter().enumerate() {
         assert_eq!(e["elementToken"], format!("{id1}:{i}"));
@@ -284,7 +290,7 @@ async fn mcp_get_window_state_simulated() {
     assert_ne!(r1.is_error, Some(true), "{r1:?}");
     let v1: Value = serde_json::from_str(&text(&r1)).unwrap();
     assert_eq!(v1["simulated"], true);
-    assert_eq!(v1["elements"].as_array().unwrap().len(), 6);
+    assert_eq!(v1["elements"].as_array().unwrap().len(), 7);
     let r2 = c.call_tool(call(&targets[0]["target"])).await.unwrap();
     let v2: Value = serde_json::from_str(&text(&r2)).unwrap();
     assert_eq!(v2["replaced"], json!([v1["snapshot"]]));

@@ -38,7 +38,13 @@ capabilities = ["input.observe", "input.grab"]
 risk = "observe"
 
 [group.input-control]
-capabilities = ["input.control"]
+# Background actions in ONE approved window: by ui-tree element token (AX actions, set value) or by window-relative
+# pixels (events posted to the window's process). input.control.foreground additionally allows the foreground
+# fallback (raises the window, moves the real pointer); never implied by input.control.
+capabilities = ["input.control", "input.control.foreground"]
+cargo_feature = "input-control"
+rpc_methods = ["input.act"]
+mcp_tools = ["monio_click", "monio_type_text", "monio_press_key", "monio_scroll", "monio_drag", "monio_set_value"]
 risk = "act"
 
 [group.ui-tree]

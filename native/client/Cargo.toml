@@ -7,12 +7,13 @@ publish.workspace = true
 description = "Monio native host Rust client (local IPC)"
 
 [features]
-default = ["mcp", "window", "ui-tree"]
+default = ["mcp", "window", "ui-tree", "input-control"]
 # Native MCP server (`monio mcp`) on the official rmcp SDK. Pulls tokio/axum; build with --no-default-features for the small CLI.
 mcp = ["dep:rmcp", "dep:tokio", "dep:axum", "dep:http-body-util", "dep:schemars", "dep:getrandom"]
 # MCP tool groups (registry ids). A tool exists only when `mcp` AND its group feature are on (design 19, section 5.3).
 window = []
 ui-tree = []
+input-control = []
 
 [dependencies]
 rmcp = { version = "3", optional = true, default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }

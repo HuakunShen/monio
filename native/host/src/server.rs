@@ -39,6 +39,8 @@ pub struct DesktopBackends {
     pub windows: Option<Arc<dyn monio_native_core::window::WindowProvider>>,
     #[cfg(feature = "ui-tree")]
     pub ui: Option<Arc<dyn monio_native_core::uitree::UiTreeProvider>>,
+    #[cfg(feature = "input-control")]
+    pub input: Option<Arc<dyn monio_native_core::input::InputProvider>>,
 }
 
 /// State of a capability group in this running host, derived from the group registry (`capabilities.toml`):
@@ -54,6 +56,14 @@ fn group_state(sh: &Shared, id: &str) -> &'static str {
         #[cfg(feature = "window")]
         "window" => {
             if sh.desktop.windows.is_some() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "input-control")]
+        "input-control" => {
+            if sh.desktop.input.is_some() {
                 "available"
             } else {
                 "backendUnavailable"
@@ -76,6 +86,14 @@ fn missing_reason(sh: &Shared, capability: &str) -> Option<&'static str> {
     match monio_native_core::registry::group_of(capability) {
         None => Some("notCompiledIn"),
         Some(g) => match group_state(sh, g.id) {
+            // Acting needs the OS permission; read it without prompting and deny up front when it is missing.
+            #[cfg(feature = "input-control")]
+            "available"
+                if g.id == "input-control"
+                    && sh.desktop.input.as_ref().and_then(|i| i.trusted()) == Some(false) =>
+            {
+                Some("consentNeeded")
+            }
             "available" => None,
             r => Some(r),
         },
@@ -100,6 +118,14 @@ fn describe(sh: &Shared) -> Value {
                     v["simulated"] = json!(w.is_simulated());
                 }
                 v["detail"] = json!("window.list only; window.manage is not built yet");
+            }
+            #[cfg(feature = "input-control")]
+            if g.id == "input-control"
+                && let Some(i) = &sh.desktop.input
+            {
+                v["provider"] = json!(i.name());
+                v["simulated"] = json!(i.is_simulated());
+                v["accessibility"] = json!(i.trusted());
             }
             #[cfg(feature = "ui-tree")]
             if g.id == "ui-tree"
@@ -271,7 +297,10 @@ struct Shared {
     probe: Box<dyn PermissionProbe>,
     conns: AtomicU64,
     counters: Mutex<HashMap<(String, String), u64>>, // simulated fixture state
-    #[cfg_attr(not(any(feature = "window", feature = "ui-tree")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "window", feature = "ui-tree", feature = "input-control")),
+        allow(dead_code)
+    )]
     desktop: DesktopBackends,
     #[cfg(feature = "ui-tree")]
     snapshots: monio_native_core::uitree::SnapshotStore,
@@ -1566,7 +1595,9 @@ fn dispatch(
             }
             sh.hub.resolve(&s.id, &r)?;
             let par = parents(&tree.elements);
-            let (sid, replaced) = sh.snapshots.insert(&s.id, &r.0, tree.elements.clone());
+            let (sid, replaced) =
+                sh.snapshots
+                    .insert(&s.id, &r.0, limits.max_depth, tree.elements.clone());
             let els: Vec<Value> = tree
                 .elements
                 .iter()
@@ -1575,7 +1606,7 @@ fn dispatch(
                     json!({"elementToken": format!("{sid}:{i}"), "index": i, "parent": par[i], "depth": e.depth,
                         "role": e.role, "label": e.label, "value": e.value,
                         "frame": {"x": e.frame[0], "y": e.frame[1], "w": e.frame[2], "h": e.frame[3]},
-                        "actionable": e.actionable})
+                        "actionable": e.actionable, "secure": e.secure})
                 })
                 .collect();
             Ok(
@@ -1598,8 +1629,9 @@ fn dispatch(
                 ));
             }
             let tok = param(&p, "elementToken")?;
-            let (target, i, e) = sh.snapshots.resolve(&s.id, tok)?;
-            let r = TargetRef(target);
+            let res = sh.snapshots.resolve(&s.id, tok)?;
+            let (i, e) = (res.index, res.element);
+            let r = TargetRef(res.target);
             if !s.approved.lock().unwrap().contains(&r) {
                 return Err(RpcError::new(
                     ErrorCode::NotAuthorized,
@@ -1616,6 +1648,8 @@ fn dispatch(
                 "actionable": e.actionable}),
             )
         }
+        #[cfg(feature = "input-control")]
+        "input.act" => input_act(sh, session, &p),
         _ => Err(match monio_native_core::registry::group_of_method(method) {
             // A known method of a group this build lacks: say which kind of "missing" it is.
             Some(g) => RpcError::new(
@@ -1633,6 +1667,148 @@ fn dispatch(
             None => RpcError::new(ErrorCode::Unsupported, "rpc", "unknown method"),
         }),
     }
+}
+
+/// `input.act`: one background action in ONE window approved for this session. Order of checks: capability, stop,
+/// op, element token (stale/unknown) or target, window approval, live window, secure field, parameters, provider.
+/// The provider refuses (never prompts) without Accessibility; `allowForeground` is honoured only together with the
+/// capability `input.control.foreground`.
+#[cfg(feature = "input-control")]
+fn input_act(
+    sh: &Arc<Shared>,
+    session: &Option<Arc<Session>>,
+    p: &Value,
+) -> Result<Value, RpcError> {
+    use monio_native_core::input::{
+        Action, ElementRef, MAX_INPUT_TEXT, MODIFIERS, OPS, secure_field,
+    };
+    let s = need_session(session)?;
+    require(&s, "input.control", "input.act")?;
+    let stopped = || {
+        RpcError::new(
+            ErrorCode::Stopped,
+            "input.act",
+            "session stopped; nothing dispatched",
+        )
+    };
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let bad = |m: &str| RpcError::new(ErrorCode::BadRequest, "input.act", m);
+    let op = param(p, "op")?.to_string();
+    if !OPS.contains(&op.as_str()) {
+        return Err(bad("op must be click|drag|scroll|type|key|set_value"));
+    }
+    let element = match p.get("elementToken").and_then(Value::as_str) {
+        Some(tok) => Some(sh.snapshots.resolve(&s.id, tok).map_err(|mut e| {
+            e.stage = "input.act".into();
+            e
+        })?),
+        None => None,
+    };
+    let target = match (&element, p.get("target").and_then(Value::as_str)) {
+        (Some(e), Some(t)) if t != e.target => {
+            return Err(RpcError::new(
+                ErrorCode::NotAuthorized,
+                "input.act",
+                "element does not belong to this window",
+            )
+            .reason("elementOutsideWindow"));
+        }
+        (Some(e), _) => TargetRef(e.target.clone()),
+        (None, Some(t)) => TargetRef(t.into()),
+        (None, None) => return Err(bad("target or elementToken is required")),
+    };
+    if !s.approved.lock().unwrap().contains(&target) {
+        return Err(RpcError::new(
+            ErrorCode::NotAuthorized,
+            "input.act",
+            "window not approved for this session",
+        )
+        .next("targets.pick"));
+    }
+    let d = sh.hub.resolve(&s.id, &target)?;
+    if element.as_ref().is_some_and(|e| e.element.secure)
+        && matches!(op.as_str(), "type" | "set_value")
+    {
+        return Err(secure_field());
+    }
+    let num = |k: &str| p.get(k).and_then(Value::as_f64);
+    let pt = |x: &str, y: &str| num(x).zip(num(y)).map(|(a, b)| [a, b]);
+    let text = |k: &str| -> Result<Option<String>, RpcError> {
+        match p.get(k).and_then(Value::as_str) {
+            Some(t) if t.chars().count() > MAX_INPUT_TEXT => Err(bad("text too long")),
+            t => Ok(t.map(String::from)),
+        }
+    };
+    let modifiers: Vec<String> = match p.get("modifiers") {
+        None => vec![],
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|_| bad("modifiers must be a string array"))?,
+    };
+    if modifiers.iter().any(|m| !MODIFIERS.contains(&m.as_str())) {
+        return Err(bad("modifiers: cmd|shift|alt|ctrl|fn"));
+    }
+    let a = Action {
+        op: op.clone(),
+        window_id: d.id.clone(),
+        element: element.as_ref().map(|e| ElementRef {
+            index: e.index,
+            max_depth: e.max_depth,
+            element: e.element.clone(),
+        }),
+        point: pt("x", "y"),
+        to: pt("toX", "toY"),
+        button: p
+            .get("button")
+            .and_then(Value::as_str)
+            .unwrap_or("left")
+            .to_string(),
+        count: p.get("count").and_then(Value::as_u64).unwrap_or(1) as u32,
+        text: text("text")?,
+        key: p.get("key").and_then(Value::as_str).map(String::from),
+        modifiers,
+        delta: [num("dx").unwrap_or(0.0), num("dy").unwrap_or(0.0)],
+        value: text("value")?,
+        foreground_allowed: p.get("allowForeground").and_then(Value::as_bool) == Some(true)
+            && s.caps.contains("input.control.foreground"),
+    };
+    if !matches!(a.button.as_str(), "left" | "right") || !(1..=2).contains(&a.count) {
+        return Err(bad("button left|right, count 1|2"));
+    }
+    match op.as_str() {
+        "type" if a.text.is_none() => return Err(bad("type needs text")),
+        "set_value" if a.value.is_none() || a.element.is_none() => {
+            return Err(bad("set_value needs elementToken and value"));
+        }
+        "key"
+            if a.key
+                .as_deref()
+                .is_none_or(|k| k.is_empty() || k.len() > 32) =>
+        {
+            return Err(bad("key needs a key name"));
+        }
+        _ => {}
+    }
+    let ip = sh.desktop.input.as_ref().ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::Unsupported,
+            "input.act",
+            "no input provider in this host",
+        )
+        .reason("backendUnavailable")
+    })?;
+    // Last checks before dispatch: stop wins, and the window must still be the approved one.
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    sh.hub.resolve(&s.id, &target)?;
+    let del = ip.act(&a)?;
+    Ok(
+        json!({"op": op, "target": target.0, "elementToken": p.get("elementToken"),
+        "delivery": {"mode": del.mode, "effect": del.effect},
+        "provider": ip.name(), "simulated": ip.is_simulated()}),
+    )
 }
 
 #[cfg(test)]

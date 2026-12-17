@@ -38,7 +38,7 @@ public struct MonioPermissionStatus: Sendable, Codable, Equatable {
 public enum MonioConsent {
   public static let capabilities = [
     "target.select", "metadata.list", "screen.read", "screen.record", "audio.mic",
-    "audio.playback", "camera.read", "input.observe", "input.grab", "input.control",
+    "audio.playback", "camera.read", "input.observe", "input.grab", "input.control", "input.control.foreground",
     "ui.read", "ui.act", "window.list", "window.manage", "artifact.export",
   ]
 
@@ -64,7 +64,7 @@ public enum MonioConsent {
       }
       // Preflight cannot tell "denied" from "never asked": keep that honest.
       return status(.unknown, .osQuery, request: true, actions: ["request", "openSettings"])
-    case "input.observe", "input.grab", "input.control", "ui.read", "ui.act", "window.manage":
+    case "input.observe", "input.grab", "input.control", "input.control.foreground", "ui.read", "ui.act", "window.manage":
       // AXIsProcessTrusted() without options never prompts.
       if AXIsProcessTrusted() {
         return status(.granted, .osQuery, request: false)
@@ -84,7 +84,7 @@ public enum MonioConsent {
     switch capability {
     case "screen.read", "screen.record":
       return ("monio.consent.screen", "Needed to see the content of the windows you choose.")
-    case "input.observe", "input.grab", "input.control", "ui.read", "ui.act", "window.manage":
+    case "input.observe", "input.grab", "input.control", "input.control.foreground", "ui.read", "ui.act", "window.manage":
       return ("monio.consent.accessibility", "Needed to read or operate other apps' windows.")
     default:
       return ("monio.consent.generic", "This capability needs your approval.")
@@ -97,7 +97,7 @@ public enum MonioConsent {
     switch capability {
     case "screen.read", "screen.record":
       return CGRequestScreenCaptureAccess()
-    case "input.observe", "input.grab", "input.control", "ui.read", "ui.act", "window.manage":
+    case "input.observe", "input.grab", "input.control", "input.control.foreground", "ui.read", "ui.act", "window.manage":
       let key = "AXTrustedCheckOptionPrompt" as CFString
       return AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
     default:

@@ -30,7 +30,21 @@ pub const GROUPS: &[Group] = &[
         None,
         "observe",
     ),
-    g("input-control", &["input.control"], None, "act"),
+    g(
+        "input-control",
+        &["input.control", "input.control.foreground"],
+        Some("input-control"),
+        "act",
+    )
+    .methods(&["input.act"])
+    .tools(&[
+        "monio_click",
+        "monio_type_text",
+        "monio_press_key",
+        "monio_scroll",
+        "monio_drag",
+        "monio_set_value",
+    ]),
     g("ui-tree", &["ui.read"], Some("ui-tree"), "read")
         .methods(&["ui.snapshot", "ui.element"])
         .tools(&["monio_get_window_state"]),

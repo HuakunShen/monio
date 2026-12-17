@@ -68,7 +68,10 @@ fn describe_lists_every_group_and_refuses_what_is_not_compiled_in() {
     let built = |on: bool| if on { "available" } else { "notCompiledIn" };
     assert_eq!(state("ui-tree"), built(cfg!(feature = "ui-tree")));
     assert_eq!(state("window"), built(cfg!(feature = "window")));
-    assert_eq!(state("input-control"), "notCompiledIn");
+    assert_eq!(
+        state("input-control"),
+        built(cfg!(feature = "input-control"))
+    );
     let methods: Vec<&str> = d["methods"]
         .as_array()
         .unwrap()
@@ -96,16 +99,17 @@ fn describe_lists_every_group_and_refuses_what_is_not_compiled_in() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    let want: &[&str] = if cfg!(feature = "ui-tree") {
-        &["screen.read", "ui.read"]
-    } else {
-        &["screen.read"]
-    };
-    assert_eq!(granted, want, "session.open result: {r}");
-    for c in ["camera.read", "input.control"] {
-        assert!(denied.contains(&c), "{c} must be denied, got {r}");
-        assert_eq!(r["deniedReasons"][c], "notCompiledIn");
+    let mut want = vec!["screen.read"];
+    if cfg!(feature = "ui-tree") {
+        want.push("ui.read");
     }
+    if cfg!(feature = "input-control") {
+        want.push("input.control");
+    }
+    assert_eq!(granted, want, "session.open result: {r}");
+    let c = "camera.read";
+    assert!(denied.contains(&c), "{c} must be denied, got {r}");
+    assert_eq!(r["deniedReasons"][c], "notCompiledIn");
     let _: Value = r;
     let _ = host.kill();
     let _ = host.wait();

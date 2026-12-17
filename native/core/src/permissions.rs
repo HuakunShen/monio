@@ -13,6 +13,7 @@ pub const CAPABILITIES: &[&str] = &[
     "input.observe",
     "input.grab",
     "input.control",
+    "input.control.foreground",
     "ui.read",
     "ui.act",
     "window.list",

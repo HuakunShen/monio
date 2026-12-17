@@ -12,6 +12,8 @@
 pub mod audio;
 pub mod capture;
 pub mod error;
+#[cfg(feature = "input-control")]
+pub mod input;
 pub mod permissions;
 pub mod protocol;
 pub mod queue;

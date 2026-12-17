@@ -3,9 +3,11 @@
 //! Streamable HTTP transport are the SDK's, not ours. No JavaScript runtime. Cargo feature `mcp` (default);
 //! `--no-default-features` builds the small CLI without tokio/rmcp.
 //!
-//! Read-only by construction: the tools are `monio_describe`, `monio_list_targets`, `monio_read_frame` and, per
-//! compiled group, `monio_list_windows` (`window`) and `monio_get_window_state` (`ui-tree`). There is no input injection, camera, microphone, recording or
-//! OBS tool here, and the session only asks for the capabilities of the selected tools; whatever the host refuses
+//! Read-only by default: the default tools are `monio_describe`, `monio_list_targets`, `monio_read_frame` and, per
+//! compiled group, `monio_list_windows` (`window`) and `monio_get_window_state` (`ui-tree`). The `input-control`
+//! tools (`monio_click`, `monio_type_text`, `monio_press_key`, `monio_scroll`, `monio_drag`, `monio_set_value`)
+//! ACT on a window; they are compiled but served only when named in `--tools`, and never use the foreground.
+//! There is no camera, microphone, recording, raw HID injection or OBS tool here, and the session only asks for the capabilities of the selected tools; whatever the host refuses
 //! stays refused (a host without a group answers `unsupported` + reason `notCompiledIn`). The HTTP transport binds 127.0.0.1, requires a random
 //! bearer token (printed once on stderr), rejects any request that carries an `Origin` header (the SDK's origin
 //! validation with an empty allow-list) or a non-loopback `Host`, and caps the body at 1 MiB.
@@ -72,8 +74,25 @@ impl Inner {
 
 #[tool_router]
 impl Server {
+    /// Serves the default tool set: every compiled tool except the acting ones, which are compiled but off until
+    /// named in a launch selection (`select_tools`, `monio mcp --tools`).
     pub fn new(dir: &Path) -> Self {
-        let all: Vec<&str> = tools().map(|t| t.0).collect();
+        let on: Vec<&str> = tools().filter(|t| on_by_default(t)).map(|t| t.0).collect();
+        let mut router = Self::full_router();
+        for t in tools().filter(|t| !on_by_default(t)) {
+            router.remove_route(t.0);
+        }
+        Self {
+            inner: Arc::new(Inner {
+                dir: dir.to_path_buf(),
+                client: Mutex::new(None),
+                caps: caps_for(&on),
+            }),
+            tool_router: router,
+        }
+    }
+
+    fn full_router() -> ToolRouter<Self> {
         #[allow(unused_mut)]
         let mut router = Self::tool_router();
         #[cfg(feature = "window")]
@@ -84,14 +103,11 @@ impl Server {
         {
             router += Self::ui_tree_router();
         }
-        Self {
-            inner: Arc::new(Inner {
-                dir: dir.to_path_buf(),
-                client: Mutex::new(None),
-                caps: caps_for(&all),
-            }),
-            tool_router: router,
+        #[cfg(feature = "input-control")]
+        {
+            router += Self::input_router();
         }
+        router
     }
 
     #[tool(
@@ -230,6 +246,168 @@ impl Server {
     }
 }
 
+/// Arguments shared by the input tools; each tool fills `op`. Pixel coordinates are window-relative points.
+/// There is no foreground option over MCP: an action that would need the foreground is refused.
+#[cfg(feature = "input-control")]
+#[derive(Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct InputArgs {
+    /// element token from monio_get_window_state (preferred)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    element_token: Option<String>,
+    /// target id of an approved window (needed for pixel, key and focused-element typing)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    /// window-relative x in points
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    y: Option<f64>,
+    /// left (default) or right
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    button: Option<String>,
+    /// 1 (default) or 2 for a double click
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    count: Option<u32>,
+}
+#[cfg(feature = "input-control")]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct TypeArgs {
+    text: String,
+    /// text field to type into; without it, the window's focused element receives the text
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    element_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+}
+#[cfg(feature = "input-control")]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct KeyArgs {
+    target: String,
+    /// key name: a letter or digit, return, tab, space, escape, delete, left, right, up, down, home, end, pageup, pagedown, f1..f12
+    key: String,
+    /// any of cmd, shift, alt, ctrl, fn
+    #[serde(default)]
+    modifiers: Vec<String>,
+}
+#[cfg(feature = "input-control")]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ScrollArgs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    element_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    y: Option<f64>,
+    /// points to scroll right (negative: left)
+    #[serde(default)]
+    dx: f64,
+    /// points to scroll down (negative: up)
+    #[serde(default)]
+    dy: f64,
+}
+#[cfg(feature = "input-control")]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct DragArgs {
+    target: String,
+    x: f64,
+    y: f64,
+    to_x: f64,
+    to_y: f64,
+}
+#[cfg(feature = "input-control")]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct SetValueArgs {
+    element_token: String,
+    value: String,
+}
+
+#[cfg(feature = "input-control")]
+impl Server {
+    /// Approve the window (through the host's policy) when a target is given, then run `input.act`.
+    async fn act(
+        &self,
+        op: &'static str,
+        args: impl serde::Serialize,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut p = serde_json::to_value(args).unwrap_or_default();
+        p["op"] = op.into();
+        json_tool(self.inner.clone(), move |c| {
+            if let Some(t) = p.get("target").and_then(|v| v.as_str()) {
+                c.pick(&TargetRef(t.into())).map_err(|e| e.to_string())?;
+            }
+            c.call("input.act", p).map_err(|e| e.to_string())
+        })
+        .await
+    }
+}
+
+#[cfg(feature = "input-control")]
+#[tool_router(router = input_router)]
+impl Server {
+    #[tool(
+        description = "Click in an approved window without raising it: by elementToken (accessibility press) or window-relative x,y (events posted to the app). Returns delivery {mode, effect}."
+    )]
+    async fn monio_click(
+        &self,
+        Parameters(a): Parameters<InputArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.act("click", a).await
+    }
+    #[tool(
+        description = "Type text into a text field (elementToken) or the window's focused element (target). Secure fields are refused."
+    )]
+    async fn monio_type_text(
+        &self,
+        Parameters(a): Parameters<TypeArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.act("type", a).await
+    }
+    #[tool(
+        description = "Press a key or hotkey (key + modifiers) in an approved window, delivered to its app."
+    )]
+    async fn monio_press_key(
+        &self,
+        Parameters(a): Parameters<KeyArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.act("key", a).await
+    }
+    #[tool(
+        description = "Scroll at an element or window-relative point of an approved window by dx, dy points."
+    )]
+    async fn monio_scroll(
+        &self,
+        Parameters(a): Parameters<ScrollArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.act("scroll", a).await
+    }
+    #[tool(
+        description = "Drag from x,y to toX,toY (window-relative points) in an approved window."
+    )]
+    async fn monio_drag(
+        &self,
+        Parameters(a): Parameters<DragArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.act("drag", a).await
+    }
+    #[tool(
+        description = "Set the value of an element (elementToken) through accessibility. Secure fields are refused."
+    )]
+    async fn monio_set_value(
+        &self,
+        Parameters(a): Parameters<SetValueArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.act("set_value", a).await
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
@@ -249,24 +427,55 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-/// One MCP tool: (name, owning registry group, capabilities its session needs beyond the base two).
-pub type ToolEntry = (&'static str, &'static str, &'static [&'static str]);
+/// One MCP tool: (name, owning registry group, capabilities its session needs beyond the base two, served by
+/// default). Tools that ACT (design 19 §5.2 "○") are compiled but off until named in the launch selection.
+pub type ToolEntry = (&'static str, &'static str, &'static [&'static str], bool);
 
 /// Every tool this build can serve, with the capability group that owns it (design doc 19, section 5.2). Must match
 /// the registry's `mcp_tools` for each group compiled into this crate (test `tools_match_registry`).
 const BASE_TOOLS: &[ToolEntry] = &[
-    ("monio_describe", "core", &[]),
-    ("monio_list_targets", "screen", &[]),
-    ("monio_read_frame", "screen", &["screen.read"]),
+    ("monio_describe", "core", &[], true),
+    ("monio_list_targets", "screen", &[], true),
+    ("monio_read_frame", "screen", &["screen.read"], true),
 ];
 #[cfg(feature = "window")]
-const WINDOW_TOOLS: &[ToolEntry] = &[("monio_list_windows", "window", &["window.list"])];
+const WINDOW_TOOLS: &[ToolEntry] = &[("monio_list_windows", "window", &["window.list"], true)];
 #[cfg(not(feature = "window"))]
 const WINDOW_TOOLS: &[ToolEntry] = &[];
 #[cfg(feature = "ui-tree")]
-const UI_TREE_TOOLS: &[ToolEntry] = &[("monio_get_window_state", "ui-tree", &["ui.read"])];
+const UI_TREE_TOOLS: &[ToolEntry] = &[("monio_get_window_state", "ui-tree", &["ui.read"], true)];
 #[cfg(not(feature = "ui-tree"))]
 const UI_TREE_TOOLS: &[ToolEntry] = &[];
+#[cfg(feature = "input-control")]
+const INPUT_TOOLS: &[ToolEntry] = &[
+    ("monio_click", "input-control", &["input.control"], false),
+    (
+        "monio_type_text",
+        "input-control",
+        &["input.control"],
+        false,
+    ),
+    (
+        "monio_press_key",
+        "input-control",
+        &["input.control"],
+        false,
+    ),
+    ("monio_scroll", "input-control", &["input.control"], false),
+    ("monio_drag", "input-control", &["input.control"], false),
+    (
+        "monio_set_value",
+        "input-control",
+        &["input.control"],
+        false,
+    ),
+];
+#[cfg(not(feature = "input-control"))]
+const INPUT_TOOLS: &[ToolEntry] = &[];
+
+fn on_by_default(t: &ToolEntry) -> bool {
+    t.3
+}
 
 /// Groups whose tools are compiled into this build.
 pub const COMPILED_GROUPS: &[&str] = &[
@@ -276,10 +485,16 @@ pub const COMPILED_GROUPS: &[&str] = &[
     "window",
     #[cfg(feature = "ui-tree")]
     "ui-tree",
+    #[cfg(feature = "input-control")]
+    "input-control",
 ];
 
 pub fn tools() -> impl Iterator<Item = &'static ToolEntry> {
-    BASE_TOOLS.iter().chain(WINDOW_TOOLS).chain(UI_TREE_TOOLS)
+    BASE_TOOLS
+        .iter()
+        .chain(WINDOW_TOOLS)
+        .chain(UI_TREE_TOOLS)
+        .chain(INPUT_TOOLS)
 }
 
 /// Session request for a tool selection: listing and choosing targets, plus each selected tool's capabilities.
@@ -296,8 +511,9 @@ fn caps_for(names: &[&str]) -> Vec<&'static str> {
 }
 
 impl Server {
-    /// Narrow the served tools to `names` (a launch-time selection; a selection can only remove tools, never add).
-    /// An unknown name is an error so a typo cannot silently expose or hide something.
+    /// Serve exactly `names` (launch-time selection, fixed for the process). It can turn on a compiled tool that is
+    /// off by default (`act`/`export` groups), never one that is not compiled. An unknown name is an error so a
+    /// typo cannot silently expose or hide something.
     pub fn select_tools(mut self, names: &[String]) -> Result<Self, String> {
         for n in names {
             if !tools().any(|t| t.0 == n) {
@@ -308,6 +524,7 @@ impl Server {
                 ));
             }
         }
+        self.tool_router = Self::full_router();
         for t in tools() {
             if !names.iter().any(|n| n == t.0) {
                 self.tool_router.remove_route(t.0);
@@ -416,6 +633,23 @@ mod tests {
             );
             for c in t.2 {
                 assert!(CAPABILITIES.contains(c), "{} asks unknown {c}", t.0);
+            }
+        }
+    }
+
+    #[test]
+    fn acting_tools_are_off_by_default() {
+        for t in tools() {
+            let g = GROUPS.iter().find(|g| g.id == t.1).unwrap();
+            if t.2
+                .iter()
+                .any(|c| c.starts_with("input.") || *c == "ui.act" || *c == "window.manage")
+            {
+                assert!(
+                    !t.3,
+                    "{} acts and must be off by default (group risk {})",
+                    t.0, g.risk
+                );
             }
         }
     }

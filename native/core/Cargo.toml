@@ -12,6 +12,8 @@ audio = []
 # Desktop-control groups (registry ids): compiled only when named.
 window = []
 ui-tree = []
+# Needs element tokens from ui-tree.
+input-control = ["ui-tree"]
 
 [dependencies]
 serde.workspace = true

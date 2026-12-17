@@ -4,7 +4,7 @@
 #![allow(clippy::result_large_err)]
 pub mod approval;
 pub mod helper;
-#[cfg(any(feature = "window", feature = "ui-tree"))]
+#[cfg(any(feature = "window", feature = "ui-tree", feature = "input-control"))]
 pub mod line_helper;
 pub mod peer;
 pub mod server;

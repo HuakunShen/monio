@@ -2,6 +2,7 @@
 //!   monio-host --runtime-dir DIR [--synthetic] [--approve none|all|App1,App2] [--grant cap,cap] [--require-challenge]
 //!   [--window-helper PATH]  group `window`: REAL window list via swift `monio-window-helper` (with `--helper`)
 //!   [--ui-tree-helper PATH] group `ui-tree`: REAL accessibility snapshots via swift `monio-ui-tree-helper`
+//!   [--input-helper PATH]   group `input-control`: REAL background input via swift `monio-input-helper`
 //! `--synthetic` uses SIMULATED providers for capture and for every compiled desktop-control group.
 //! A desktop-control flag for a group this build lacks exits with an error (never ignored).
 use monio_native_core::capture::SyntheticProvider;
@@ -20,6 +21,7 @@ fn main() {
     let mut token: Option<String> = None;
     let mut window_helper: Option<String> = None;
     let mut ui_tree_helper: Option<String> = None;
+    let mut input_helper: Option<String> = None;
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
         match x.as_str() {
@@ -92,6 +94,13 @@ fn main() {
                     std::process::exit(2);
                 }
                 ui_tree_helper = a.next();
+            }
+            "--input-helper" => {
+                if !cfg!(feature = "input-control") {
+                    eprintln!("--input-helper: group input-control is not compiled into this host");
+                    std::process::exit(2);
+                }
+                input_helper = a.next();
             }
             "--helper-full" => helper_full = true,
             "--helper-jpeg" => helper_jpeg = true,
@@ -184,7 +193,24 @@ fn main() {
             None
         };
     }
-    let _ = (&window_helper, &ui_tree_helper);
+    #[cfg(feature = "input-control")]
+    {
+        use monio_native_core::input::{InputProvider, SyntheticInput};
+        desktop.input = if synthetic {
+            Some(std::sync::Arc::new(SyntheticInput::lab()) as std::sync::Arc<dyn InputProvider>)
+        } else if let Some(p) = &input_helper {
+            match monio_native_host::line_helper::HelperInput::spawn(std::path::Path::new(p)) {
+                Ok(i) => Some(std::sync::Arc::new(i)),
+                Err(e) => {
+                    eprintln!("cannot start input helper {p}: {e}");
+                    std::process::exit(3);
+                }
+            }
+        } else {
+            None
+        };
+    }
+    let _ = (&window_helper, &ui_tree_helper, &input_helper);
     match monio_native_host::start_with(
         HostConfig {
             runtime_dir: dir.into(),

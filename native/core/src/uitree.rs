@@ -28,6 +28,8 @@ pub struct UiElement {
     pub frame: [f64; 4],
     /// The element offers at least one action (press, increment, ...).
     pub actionable: bool,
+    /// A secure text field (password): its value is never returned, typed into or set.
+    pub secure: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -82,6 +84,9 @@ pub fn enforce(mut t: UiTree, l: UiLimits) -> UiTree {
         }
     };
     for e in &mut t.elements {
+        if e.secure {
+            e.value = None; // a password field's value never leaves the host
+        }
         cap(&mut e.label);
         cap(&mut e.value);
         e.role = e.role.chars().take(64).collect();
@@ -113,6 +118,7 @@ pub struct FixtureNode {
     pub value: Option<String>,
     pub frame: [f64; 4],
     pub actionable: bool,
+    pub secure: bool,
     pub children: Vec<FixtureNode>,
 }
 
@@ -128,6 +134,7 @@ fn node(
         value: None,
         frame,
         actionable: matches!(role, "AXButton" | "AXTextField" | "AXRow"),
+        secure: false,
         children,
     }
 }
@@ -147,6 +154,7 @@ pub fn flatten(root: &FixtureNode, l: UiLimits) -> UiTree {
             label: n.label.clone(),
             value: n.value.clone(),
             frame: n.frame,
+            secure: n.secure,
             actionable: n.actionable,
         });
         if !n.children.is_empty() {
@@ -179,6 +187,14 @@ impl SyntheticUiTree {
         counter.value = Some("0".into());
         let mut name = node("AXTextField", "Name", [100.0, 230.0, 160.0, 22.0], vec![]);
         name.value = Some(String::new());
+        let mut password = node(
+            "AXTextField",
+            "Password",
+            [100.0, 260.0, 160.0, 22.0],
+            vec![],
+        );
+        password.secure = true;
+        password.value = Some("hunter2".into()); // must never be returned
         let a = node(
             "AXWindow",
             "Window A",
@@ -195,6 +211,7 @@ impl SyntheticUiTree {
                 ),
                 counter,
                 name,
+                password,
             ],
         );
         let b = node(
@@ -255,7 +272,18 @@ impl UiTreeProvider for SyntheticUiTree {
 struct Snap {
     session: String,
     target: String,
+    max_depth: u32,
     elements: Arc<Vec<UiElement>>,
+}
+
+/// A resolved element token: what an action needs to find the same element again.
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub target: String,
+    pub index: usize,
+    /// The depth limit the snapshot was taken with (a provider re-walks with it to reach `index`).
+    pub max_depth: u32,
+    pub element: UiElement,
 }
 
 #[derive(Default)]
@@ -315,6 +343,7 @@ impl SnapshotStore {
         &self,
         session: &str,
         target: &str,
+        max_depth: u32,
         elements: Vec<UiElement>,
     ) -> (String, Vec<String>) {
         let id = crate::protocol::random_hex(8);
@@ -342,6 +371,7 @@ impl SnapshotStore {
             Snap {
                 session: session.into(),
                 target: target.into(),
+                max_depth,
                 elements: Arc::new(elements),
             },
         );
@@ -355,17 +385,18 @@ impl SnapshotStore {
     }
 
     /// Resolve `<snapshotId>:<n>` for `session`: (target ref, element index, element).
-    pub fn resolve(
-        &self,
-        session: &str,
-        token: &str,
-    ) -> Result<(String, usize, UiElement), RpcError> {
+    pub fn resolve(&self, session: &str, token: &str) -> Result<Resolved, RpcError> {
         let (sid, n) = token.split_once(':').ok_or_else(unknown)?;
         let n: usize = n.parse().map_err(|_| unknown())?;
         let st = self.st.lock().unwrap();
         if let Some(s) = st.live.get(sid).filter(|s| s.session == session) {
             let e = s.elements.get(n).ok_or_else(unknown)?;
-            return Ok((s.target.clone(), n, e.clone()));
+            return Ok(Resolved {
+                target: s.target.clone(),
+                index: n,
+                max_depth: s.max_depth,
+                element: e.clone(),
+            });
         }
         if st.replaced.get(sid).is_some_and(|s| s == session) {
             return Err(stale());
@@ -401,13 +432,14 @@ mod tests {
             value: None,
             frame: [0.0; 4],
             actionable: false,
+            secure: false,
         }
     }
 
     #[test]
     fn replace_makes_old_tokens_stale_and_foreign_tokens_unknown() {
         let s = SnapshotStore::default();
-        let (a, r) = s.insert("s1", "t1", vec![el(0), el(1)]);
+        let (a, r) = s.insert("s1", "t1", 32, vec![el(0), el(1)]);
         assert!(r.is_empty());
         assert!(s.resolve("s1", &format!("{a}:1")).is_ok());
         let e = s.resolve("s1", &format!("{a}:2")).unwrap_err();
@@ -418,14 +450,14 @@ mod tests {
             Some("unknownElementToken"),
             "other session"
         );
-        let (b, r) = s.insert("s1", "t1", vec![el(0)]);
+        let (b, r) = s.insert("s1", "t1", 32, vec![el(0)]);
         assert_eq!(r, vec![a.clone()]);
         let e = s.resolve("s1", &format!("{a}:0")).unwrap_err();
         assert_eq!(e.code, ErrorCode::StaleTarget);
         assert_eq!(e.reason.as_deref(), Some("staleElementToken"));
         assert!(s.resolve("s1", &format!("{b}:0")).is_ok());
         // Another window's snapshot does not replace this one.
-        let (_c, r) = s.insert("s1", "t2", vec![el(0)]);
+        let (_c, r) = s.insert("s1", "t2", 32, vec![el(0)]);
         assert!(r.is_empty());
         assert!(s.resolve("s1", &format!("{b}:0")).is_ok());
         for bad in ["", "x", "x:y", ":0", &format!("{b}:-1")] {
@@ -449,9 +481,9 @@ mod tests {
     #[test]
     fn live_snapshots_per_session_are_bounded() {
         let s = SnapshotStore::default();
-        let first = s.insert("s", "w0", vec![el(0)]).0;
+        let first = s.insert("s", "w0", 32, vec![el(0)]).0;
         for i in 1..=MAX_LIVE_PER_SESSION {
-            s.insert("s", &format!("w{i}"), vec![el(0)]);
+            s.insert("s", &format!("w{i}"), 32, vec![el(0)]);
         }
         assert_eq!(s.live_count(), MAX_LIVE_PER_SESSION);
         assert_eq!(
@@ -478,7 +510,7 @@ mod tests {
         let a = p.snapshot("A", UiLimits::clamp(None, None)).unwrap();
         assert_eq!(
             parents(&a.elements),
-            vec![None, Some(0), Some(1), Some(1), Some(0), Some(0)]
+            vec![None, Some(0), Some(1), Some(1), Some(0), Some(0), Some(0)]
         );
         let mut long = a.clone();
         long.elements[4].value = Some("x".repeat(5000));
