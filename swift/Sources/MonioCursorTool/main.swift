@@ -30,6 +30,16 @@ import MonioAgentCursor
       cursor.click(at: stops[i]) { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { step(i + 1) } }
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { step(0) }
+  case "states":
+    cursor.show(at: Pt(Double(flag("--x").flatMap(Double.init) ?? Double(scr.width) / 2), Double(flag("--y").flatMap(Double.init) ?? Double(scr.height) / 2)))
+    let all = CursorState.allCases
+    func go(_ i: Int) {
+      if i >= all.count { done(); return }
+      cursor.set(state: all[i]); print(all[i].rawValue)
+      if all[i] == .clicking { cursor.pulse() }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { go(i + 1) }
+    }
+    go(0)
   case "move", "click":
     guard args.count >= 3, let x = Double(args[1]), let y = Double(args[2]) else { print("need X Y"); exit(2) }
     cursor.show(at: Pt(Double(scr.width) / 2, Double(scr.height) / 2))

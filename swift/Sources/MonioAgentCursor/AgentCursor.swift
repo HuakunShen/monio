@@ -10,6 +10,24 @@
 import AppKit
 import QuartzCore
 
+/// What the agent is doing. Each state has its own colour so a viewer can read the cursor at a glance.
+/// (A visual aid only; colours are not an authorization signal.)
+public enum CursorState: String, CaseIterable, Sendable {
+  case idle, moving, clicking, typing, scrolling, dragging, thinking, error
+  public var color: NSColor {
+    switch self {
+    case .idle: return NSColor(calibratedRed: 0.28, green: 0.66, blue: 1.0, alpha: 1)      // blue
+    case .moving: return NSColor(calibratedRed: 0.36, green: 0.52, blue: 1.0, alpha: 1)    // indigo
+    case .clicking: return NSColor(calibratedRed: 1.0, green: 0.62, blue: 0.16, alpha: 1)  // orange
+    case .typing: return NSColor(calibratedRed: 0.22, green: 0.84, blue: 0.55, alpha: 1)   // green
+    case .scrolling: return NSColor(calibratedRed: 0.20, green: 0.82, blue: 0.86, alpha: 1) // teal
+    case .dragging: return NSColor(calibratedRed: 0.72, green: 0.46, blue: 1.0, alpha: 1)  // purple
+    case .thinking: return NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.25, alpha: 1)  // amber
+    case .error: return NSColor(calibratedRed: 1.0, green: 0.30, blue: 0.34, alpha: 1)     // red
+    }
+  }
+}
+
 public struct CursorStyle: Sendable {
   public var color: NSColor = NSColor(calibratedRed: 0.28, green: 0.66, blue: 1.0, alpha: 1)
   public var size: CGFloat = 28
@@ -116,6 +134,23 @@ public final class AgentCursor {
   }
 
   // MARK: public API
+  public private(set) var state: CursorState = .idle
+  /// Change the cursor's state (and colour). `.error` shakes; `.thinking` pulses until the next state.
+  public func set(state new: CursorState) {
+    state = new
+    style.color = new.color
+    lastActivity = CACurrentMediaTime()
+    arrow.removeAnimation(forKey: "state")
+    if new == .error {
+      let a = CAKeyframeAnimation(keyPath: "transform.translation.x")
+      a.values = [0, -7, 7, -5, 5, 0]; a.duration = 0.4
+      arrow.add(a, forKey: "state")
+    } else if new == .thinking {
+      let a = CABasicAnimation(keyPath: "opacity")
+      a.fromValue = 1; a.toValue = 0.45; a.duration = 0.7; a.autoreverses = true; a.repeatCount = .infinity
+      arrow.add(a, forKey: "state")
+    }
+  }
   /// Show the cursor at `p` (global y-down points) without animating.
   public func show(at p: Pt) {
     tip = p
@@ -160,6 +195,8 @@ public final class AgentCursor {
 
   /// The click effect alone: press (squish) and ripple at the current tip.
   public func pulse() {
+    let keep = state
+    if state != .clicking { set(state: .clicking); DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in if self?.state == .clicking { self?.set(state: keep == .clicking ? .idle : keep) } } }
     lastActivity = CACurrentMediaTime()
     floatGain = 0
     if style.squish {
@@ -173,14 +210,16 @@ public final class AgentCursor {
     if style.ripple {
       let ring = CAShapeLayer()
       let c = CGPoint(x: panel.frame.width / 2, y: panel.frame.height / 2)
-      ring.path = CGPath(ellipseIn: CGRect(x: -1, y: -1, width: 2, height: 2), transform: nil)
+      let small = CGPath(ellipseIn: CGRect(x: -6, y: -6, width: 12, height: 12), transform: nil)
+      let big = CGPath(ellipseIn: CGRect(x: -34, y: -34, width: 68, height: 68), transform: nil)
+      ring.path = small
       ring.position = c
       ring.fillColor = nil
       ring.strokeColor = style.color.cgColor
-      ring.lineWidth = 2.5
+      ring.lineWidth = 2.2
       root.insertSublayer(ring, below: arrow)
-      let grow = CABasicAnimation(keyPath: "transform.scale")
-      grow.fromValue = 4; grow.toValue = 30
+      let grow = CABasicAnimation(keyPath: "path")
+      grow.fromValue = small; grow.toValue = big
       let fade = CABasicAnimation(keyPath: "opacity")
       fade.fromValue = 0.9; fade.toValue = 0
       let g = CAAnimationGroup()
