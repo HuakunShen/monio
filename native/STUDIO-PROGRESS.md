@@ -111,3 +111,9 @@ Not run: cargo test --workspace, swift test, bindings/ts node tests (baseline te
 - S07 merged: templates/screenshot, lead re-ran templates/screenshot/scripts/empty-dir-run.sh from an empty directory: RESULT PASS (13 checks). REAL: host child process, AppKit overlay, signed ad-hoc bundle. SYNTHETIC: frames. NOT VERIFIED: real ScreenCaptureKit region, T1 TCC attribution, multi-display, macOS 14-25.
 - Coordinate convention pinned: --auto-select is AppKit global points, bottom-left origin.
 - Record/trajectory design: Drive 05-record-trajectory-design.md; R0 (rec-rust) and R3 (rec-swift) in progress.
+
+## Update 2026-12-18 (record, trajectory, editor; lead)
+- R0 registry/features, R1 core model + manifest crate, R-compat shared Rust/Swift fixtures (cross-decode both directions), R2 host wiring (SIMULATED provider; 45 tests; one-call-site test; kill -9 leaves recoverable partial), R3 Swift recorder (REAL AVAssetWriter on synthetic frames; kill -9 matrix chosen: fragmented mp4/m4a 1 s), R4 monio-record-helper + HelperRecorder (REAL helper process and encode, SYNTHETIC frames, 9 e2e + 20 Swift tests), R7 trajectory (redaction test with negative control, export policy default deny), R8 MCP handlers (6 tools, off unless named, no release/discard/export/path), R9/R10 editor (core 58 + render 36, REAL AVFoundation export of synthetic recordings; nothing depends on the editor) all merged.
+- KNOWN DEFECT being fixed: fragmented MovieWriter fails with -16341 in 2-10 percent of runs past ~1 s (found by R4); rec-fix lane in progress.
+- NOT VERIFIED: real ScreenCaptureKit source (R5 not built), recordings from real screens, sleep/wake, Intel, drift, long recordings, mic-only, Xross import path (R12), consentNeeded check, debug skill entries (no monio debug skill file exists yet).
+- Host tests for record_helper_e2e need MONIO_RECORD_HELPER set to the built helper.
