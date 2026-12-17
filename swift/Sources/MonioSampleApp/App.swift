@@ -8,6 +8,8 @@ import MonioConsent
 import MonioMediaCore
 import MonioMic
 import MonioOBSBridge
+import MonioOBSControl
+import Security
 import MonioScreenTrack
 import MonioSystemAudio
 import SwiftUI
@@ -25,6 +27,11 @@ final class Model: ObservableObject {
   @Published var publication: Publication?
   @Published var viewers = 0
   @Published var status = ""
+  @Published var obsScene = "Scene"
+  @Published var obsPassword = ""
+  @Published var obsNote = ""
+  private var obsInput: String?
+  private var obsClient: OBSClient?
   @Published var screenGranted = false
   @Published var camAuth = ""
   @Published var micAuth = ""
@@ -92,6 +99,23 @@ final class Model: ObservableObject {
       publication = server.publish(PublicationSpec(video: video, audio: audio))
     } catch { status = "\(error)" }
   }
+  /// Optional: create (or retarget) a Browser Source in OBS through obs-websocket. The user enabled the server and
+  /// typed the password here; nothing is read from OBS's config, and recording/streaming is never started.
+  func addToOBS() {
+    guard let p = publication else { obsNote = "Publish first"; return }
+    let scene = obsScene, pw = obsPassword, url = p.url
+    obsNote = "Connecting…"
+    Task {
+      do {
+        let c: OBSClient
+        if let existing = obsClient { c = existing } else {
+          c = try OBSClient(password: pw); try await c.connect(); obsClient = c
+        }
+        if let id = obsInput { try await c.updateURL(inputUuid: id, url: url); obsNote = "Updated Browser Source in OBS" }
+        else { obsInput = try await c.addBrowserSource(scene: scene, name: "Monio", url: url); obsNote = "Added Browser Source “Monio” to \(scene)" }
+      } catch { obsClient = nil; obsNote = "OBS: \(error)" }
+    }
+  }
   func copyURL() {
     guard let u = publication?.url else { return }
     NSPasteboard.general.clearContents(); NSPasteboard.general.setString(u, forType: .string)
@@ -142,6 +166,14 @@ struct ContentView: View {
           Text(p.url).font(.system(.caption, design: .monospaced)).textSelection(.enabled).lineLimit(1)
           Button("Copy URL") { m.copyURL() }
           Text("viewers: \(m.viewers)")
+        }
+      }
+      if m.publication != nil {
+        HStack {
+          TextField("OBS scene", text: $m.obsScene).frame(width: 140)
+          SecureField("OBS WebSocket password", text: $m.obsPassword).frame(width: 190)
+          Button("Add to OBS") { m.addToOBS() }
+          Text(m.obsNote).font(.caption).foregroundStyle(.secondary)
         }
       }
       Text(m.publication == nil

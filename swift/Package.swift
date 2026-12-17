@@ -57,7 +57,7 @@ let package = Package(
     .target(name: "MonioCamera", dependencies: ["MonioMediaCore"]),
     .target(name: "MonioScreenTrack", dependencies: ["MonioMediaCore", "MonioCapture", "MonioConsent"]),
     .target(name: "MonioSystemAudio", dependencies: ["MonioMediaCore", "MonioConsent"]),
-    .executableTarget(name: "MonioSampleApp", dependencies: ["MonioMediaCore", "MonioOBSBridge", "MonioMic", "MonioCamera", "MonioScreenTrack", "MonioSystemAudio", "MonioPermissionGuide", "MonioConsent", "MonioCapture"]),
+    .executableTarget(name: "MonioSampleApp", dependencies: ["MonioMediaCore", "MonioOBSBridge", "MonioMic", "MonioCamera", "MonioScreenTrack", "MonioSystemAudio", "MonioOBSControl", "MonioPermissionGuide", "MonioConsent", "MonioCapture"]),
     .target(name: "MonioAgentCursor"),
     .executableTarget(name: "MonioCursorTool", dependencies: ["MonioAgentCursor"]),
     .target(name: "MonioCapture", dependencies: ["MonioConsent"]),
