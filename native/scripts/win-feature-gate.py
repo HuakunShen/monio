@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Feature gate for `monio-native-windows` (P-06, Q-03, review 14 note 1).
+"""Feature gate for `monio-native-windows` (P-06, Q-03, review 14 note 1, review 15 G-1..G-6).
+
+Always set CARGO_TARGET_DIR outside the repository before running this script.
 
 Verifies:
 - `default` features are empty.
-- Every declared feature has at least one registered `run` test; every set names valid features.
-- `not(feature = ...)` (including inside `not(any(...))`) is absent from `src`, `tests`, `build.rs`.
+- Every declared feature has at least one registered `run` test; every set names valid features; no duplicate entries.
+- No target sets `test = false` or `harness = false`; `examples/` and `benches/` targets/files are forbidden.
+- Negated feature conditions (`not(feature = ...)`, `!cfg!(feature = ...)`) are absent across all `.rs` files in the crate.
 - Every `tests/*.rs` file is a registered Cargo test target.
-- Each single feature and registered multi-feature set builds (`--all-targets`), passes `clippy -D warnings`,
-  passes `cargo test --no-fail-fast`, and matches `required-tests.txt` across `lib`, `bin:*`, `test:*`, and `doc` targets.
-- `--all-features` builds, passes `clippy -D warnings`, passes `cargo test --no-fail-fast`, and lists no unregistered tests (including doc tests).
+- Sets run in ascending feature-count order `(len(features), name)` so 2- and 3-feature combinations compose cleanly.
+- Each set builds (`--all-targets`), passes `clippy -D warnings`, passes `cargo test --no-fail-fast`,
+  and matches `required-tests.txt` across `lib`/`rlib`, `bin:*`, `test:*`, and `doc` targets.
+- `--all-features` builds, passes `clippy -D warnings`, passes `cargo test --no-fail-fast`, and lists no unregistered tests.
 """
 
 from __future__ import annotations
@@ -21,8 +25,13 @@ import re
 import subprocess
 import sys
 
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    tomllib = None
 
-def run_cargo(args: list[str], manifest: pathlib.Path) -> str:
+
+def run_cargo(args: list[str]) -> str:
     cmd = ["cargo", *args]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
@@ -34,8 +43,8 @@ def run_cargo(args: list[str], manifest: pathlib.Path) -> str:
     return res.stdout
 
 
-def has_negated_feature(src: str) -> bool:
-    for m in re.finditer(r"\bnot\s*\(", src):
+def scan_balanced_feature_expr(src: str, pattern: str) -> bool:
+    for m in re.finditer(pattern, src):
         depth, i = 1, m.end()
         while depth and i < len(src):
             ch = src[i]
@@ -47,6 +56,31 @@ def has_negated_feature(src: str) -> bool:
         if re.search(r"\bfeature\s*=", src[m.end() : i]):
             return True
     return False
+
+
+def has_negated_feature(src: str) -> bool:
+    if scan_balanced_feature_expr(src, r"\bnot\s*\(") or scan_balanced_feature_expr(
+        src, r"!\s*cfg!\s*\("
+    ):
+        return True
+    for m in re.finditer(r"\bcfg_attr\s*\(", src):
+        depth, i = 1, m.end()
+        while depth and i < len(src):
+            ch = src[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            i += 1
+        inner = src[m.end() : i]
+        if re.search(r"\bfeature\s*=", inner) and re.search(r"\bcfg\s*\(\s*any\s*\(\s*\)\s*\)", inner):
+            return True
+    return False
+
+
+def normalize_doc_name(raw_name: str) -> str:
+    no_line = re.sub(r" \(line \d+\)$", "", raw_name)
+    return no_line.replace("\\", "/")
 
 
 def main() -> int:
@@ -68,8 +102,7 @@ def main() -> int:
             "--format-version",
             "1",
             "--offline",
-        ],
-        manifest,
+        ]
     )
     pkg = next(
         (p for p in json.loads(meta_raw)["packages"] if p["name"] == args.package),
@@ -85,13 +118,14 @@ def main() -> int:
         sys.exit(f"FAIL: missing {req_path}")
 
     want: dict[str, dict[str, set[tuple[str, str]]]] = {}
+    seen_entries: set[tuple[str, str, str, str, str]] = set()
     bad: list[str] = []
 
     for lineno, raw in enumerate(req_path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        parts = line.split()
+        parts = line.split(None, 4)
         if len(parts) != 5:
             bad.append(f"{req_path.name}:{lineno}: expected 5 fields, got {len(parts)}")
             continue
@@ -102,6 +136,13 @@ def main() -> int:
         if kind not in ("run", "ignored"):
             bad.append(f"{req_path.name}:{lineno}: unknown kind {kind!r}")
             continue
+        if target == "doc":
+            name = normalize_doc_name(name)
+        entry_key = (feat_set, plat, kind, target, name)
+        if entry_key in seen_entries:
+            bad.append(f"{req_path.name}:{lineno}: duplicate entry {feat_set} {target} {name}")
+            continue
+        seen_entries.add(entry_key)
         bucket = want.setdefault(feat_set, {"run": set(), "ignored": set()})
         if plat == "all" or sys.platform == "win32":
             bucket[kind].add((target, name))
@@ -116,24 +157,63 @@ def main() -> int:
         if unknown:
             bad.append(f"set {s} names unknown feature(s): {sorted(unknown)}")
 
+    # G-3: scan all .rs files under the crate (not only src/ and tests/)
     source_files = sorted(
-        [
-            *root.glob("src/**/*.rs"),
-            *root.glob("tests/**/*.rs"),
-            *(p for p in [root / "build.rs"] if p.is_file()),
-        ]
+        p for p in root.rglob("*.rs") if "target" not in p.relative_to(root).parts
     )
     for f in source_files:
         if has_negated_feature(f.read_text(encoding="utf-8")):
-            bad.append(f"{f.relative_to(root)}: not(feature = ...) is forbidden")
+            bad.append(f"{f.relative_to(root)}: negated feature condition is forbidden")
+
+    # G-1, G-2, G-6: validate Cargo targets (forbid test=false, doctest=false, harness=false, examples, benches; support rlib)
+    manifest_toml_path = pathlib.Path(pkg["manifest_path"])
+    manifest_text = manifest_toml_path.read_text(encoding="utf-8")
+    if tomllib is not None:
+        parsed_toml = tomllib.loads(manifest_text)
+        if parsed_toml.get("lib", {}).get("harness") is False:
+            bad.append("Cargo.toml [lib] sets harness = false")
+        for section in ("bin", "test"):
+            for idx, entry in enumerate(parsed_toml.get(section, [])):
+                if isinstance(entry, dict) and entry.get("harness") is False:
+                    name = entry.get("name", f"#{idx}")
+                    bad.append(f"Cargo.toml [[{section}]] {name} sets harness = false")
+    elif re.search(r"^\s*harness\s*=\s*false\b", manifest_text, re.MULTILINE):
+        bad.append("Cargo.toml sets harness = false")
 
     targets: dict[str, tuple[list[str], set[str]]] = {}
+    lib_doctest = False
     for t in pkg["targets"]:
-        k = t["kind"][0]
-        if k in ("lib", "bin", "test"):
-            key = "lib" if k == "lib" else f"{k}:{t['name']}"
-            flag = ["--lib"] if k == "lib" else [f"--{k}", t["name"]]
-            targets[key] = (flag, set(t.get("required-features", [])))
+        kinds = set(t["kind"])
+        if kinds & {"example", "bench"}:
+            bad.append(f"target {t['name']} ({sorted(kinds)}) is forbidden in this crate")
+            continue
+        if not (kinds & {"lib", "rlib", "bin", "test"}):
+            continue
+        if not t.get("test", True):
+            bad.append(f"target {t['name']} ({sorted(kinds)}) has test = false")
+        if not t.get("harness", True):
+            bad.append(f"target {t['name']} ({sorted(kinds)}) has harness = false")
+        if kinds & {"lib", "rlib"}:
+            if not t.get("doctest", True):
+                bad.append(f"target {t['name']} ({sorted(kinds)}) has doctest = false")
+            else:
+                lib_doctest = True
+            targets["lib"] = (["--lib"], set(t.get("required-features", [])))
+        elif "bin" in kinds:
+            targets[f"bin:{t['name']}"] = (
+                ["--bin", t["name"]],
+                set(t.get("required-features", [])),
+            )
+        elif "test" in kinds:
+            targets[f"test:{t['name']}"] = (
+                ["--test", t["name"]],
+                set(t.get("required-features", [])),
+            )
+
+    # G-2: also forbid unconfigured files in examples/ or benches/
+    for forbidden_dir in ("examples", "benches"):
+        for ff in sorted((root / forbidden_dir).rglob("*.rs")) if (root / forbidden_dir).exists() else []:
+            bad.append(f"{ff.relative_to(root)}: {forbidden_dir}/ files are forbidden")
 
     known_tests = {os.path.realpath(t["src_path"]) for t in pkg["targets"]}
     for tf in sorted(root.glob("tests/*.rs")):
@@ -143,7 +223,8 @@ def main() -> int:
     def list_tests(fs: set[str]) -> dict[str, set[tuple[str, str]]]:
         feat_arg = ",".join(sorted(fs))
         out = {"run": set(), "ignored": set()}
-        def query(target_flag: list[str], extra: list[str]) -> set[tuple[str, str]]:
+
+        def query(target_key: str, target_flag: list[str], extra: list[str]) -> set[tuple[str, str]]:
             cmd = [
                 "test",
                 "--manifest-path",
@@ -158,32 +239,40 @@ def main() -> int:
                 "--list",
                 *extra,
             ]
-            txt = run_cargo(cmd, manifest)
-            tlabel = "doc" if target_flag == ["--doc"] else target_key
-            return {
-                (tlabel, line[:-6])
-                for line in txt.splitlines()
-                if line.endswith(": test")
-            }
+            txt = run_cargo(cmd)
+            res: set[tuple[str, str]] = set()
+            for line in txt.splitlines():
+                if line.endswith(": test"):
+                    name = line[:-6]
+                    if target_key == "doc":
+                        name = normalize_doc_name(name)
+                    res.add((target_key, name))
+            return res
 
         for target_key, (flag, need) in sorted(targets.items()):
             if need - fs:
                 continue
-            ign = query(flag, ["--ignored"])
-            all_t = query(flag, [])
+            ign = query(target_key, flag, ["--ignored"])
+            all_t = query(target_key, flag, [])
             out["ignored"] |= ign
             out["run"] |= all_t - ign
 
-        if "lib" in targets:
-            target_key = "doc"
-            ign_doc = query(["--doc"], ["--ignored"])
-            all_doc = query(["--doc"], [])
+        if lib_doctest:
+            ign_doc = query("doc", ["--doc"], ["--ignored"])
+            all_doc = query("doc", ["--doc"], [])
             out["ignored"] |= ign_doc
             out["run"] |= all_doc - ign_doc
         return out
 
-    seen = {"run": set(), "ignored": set()}
-    sets = sorted(feats) + sorted(s for s in want if "+" in s)
+    # G-5: sort sets by (number of features, set name) so subsets always run before supersets
+    combo_sets = sorted(
+        (s for s in want if "+" in s),
+        key=lambda s: (len(s.split("+")), s),
+    )
+    sets = sorted(feats) + combo_sets
+    per_set_got: dict[str, dict[str, set[tuple[str, str]]]] = {}
+    all_seen = {"run": set(), "ignored": set()}
+
     for s in sets:
         feat_list = s.replace("+", ",")
         run_cargo(
@@ -197,8 +286,7 @@ def main() -> int:
                 "--features",
                 feat_list,
                 "--all-targets",
-            ],
-            manifest,
+            ]
         )
         run_cargo(
             [
@@ -214,8 +302,7 @@ def main() -> int:
                 "--",
                 "-D",
                 "warnings",
-            ],
-            manifest,
+            ]
         )
         run_cargo(
             [
@@ -228,14 +315,19 @@ def main() -> int:
                 "--features",
                 feat_list,
                 "--no-fail-fast",
-            ],
-            manifest,
+            ]
         )
         got = list_tests(set(s.split("+")))
+        per_set_got[s] = got
+        s_feats = set(s.split("+"))
         for k in ("run", "ignored"):
-            new = got[k] - (seen[k] if "+" in s else set())
+            inherited: set[tuple[str, str]] = set()
+            for prev_s, prev_got in per_set_got.items():
+                if prev_s != s and set(prev_s.split("+")).issubset(s_feats):
+                    inherited |= prev_got[k]
+            new = got[k] - inherited
             expected = want.get(s, {}).get(k, set())
-            seen[k] |= got[k]
+            all_seen[k] |= got[k]
             for item in sorted(expected - new):
                 bad.append(f"{s}: missing {k} test {item[0]} {item[1]}")
             for item in sorted(new - expected):
@@ -255,8 +347,7 @@ def main() -> int:
             "--",
             "-D",
             "warnings",
-        ],
-        manifest,
+        ]
     )
     run_cargo(
         [
@@ -268,12 +359,11 @@ def main() -> int:
             "--locked",
             "--all-features",
             "--no-fail-fast",
-        ],
-        manifest,
+        ]
     )
     every = list_tests(feats)
     for k in ("run", "ignored"):
-        for item in sorted(every[k] - seen[k]):
+        for item in sorted(every[k] - all_seen[k]):
             bad.append(f"all-features: {k} test {item[0]} {item[1]} belongs to no registered set")
 
     if bad:

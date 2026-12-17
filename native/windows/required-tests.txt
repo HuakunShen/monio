@@ -1,6 +1,8 @@
-# Required tests per feature set for `monio-native-windows` (Q-03 / P-06).
-# Format: <feature-set> <all|windows> <run|ignored> <target> <test-name>
+# Required tests per feature set for `monio-native-windows` (Q-03 / P-06 / G-1..G-6).
+# Format (5 whitespace-separated fields; 5th field may contain spaces for `doc` targets):
+#   <feature-set> <all|windows> <run|ignored> <target> <test-name>
 # Targets: `lib`, `bin:<name>`, `test:<file>`, `doc`.
+# `doc` test names omit `(line N)` and use `/` separators (e.g. `windows/src/lib.rs - item`).
 wgc all run lib wgc::tests::feature_is_built
 approver all run lib approver::tests::feature_is_built
 cursor all run lib cursor::tests::feature_is_built
