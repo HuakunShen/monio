@@ -113,7 +113,9 @@ export class MonioClient implements AsyncDisposable {
     });
   }
 
-  async openSession(): Promise<string> { return (await this.call("session.open", { purpose: "preview" })).session; }
+  async openSession(request: string[] = ["metadata.list", "target.select", "screen.read", "ui.act"]): Promise<string> {
+    return (await this.call("session.open", { purpose: "preview", request })).session;
+  }
   async targets(): Promise<TargetInfo[]> { return (await this.call("targets.list")).targets; }
   /** Ask the host to approve a target (host-side consent); returns it with its title. */
   pick(target: string): Promise<TargetInfo> { return this.call("targets.pick", { target }); }

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 fn main() {
     let (mut dir, mut synthetic, mut approve, mut grant) = (None, false, Approve::None, vec![]);
+    let mut token: Option<String> = None;
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
         match x.as_str() {
@@ -18,6 +19,25 @@ fn main() {
                     Some("none") | None => Approve::None,
                     Some("all") => Approve::All,
                     Some(l) => Approve::Apps(l.split(',').map(String::from).collect()),
+                }
+            }
+            "--token-fd" => {
+                // Token arrives over an inherited fd: never argv, env, or a file.
+                use std::io::Read;
+                use std::os::fd::FromRawFd;
+                let fd: i32 = a.next().and_then(|v| v.parse().ok()).unwrap_or(-1);
+                if fd < 3 {
+                    eprintln!("--token-fd needs an inherited fd >= 3");
+                    std::process::exit(2);
+                }
+                let mut t = String::new();
+                unsafe { std::fs::File::from_raw_fd(fd) }
+                    .read_to_string(&mut t)
+                    .ok();
+                token = Some(t.trim().to_string()).filter(|t| t.len() >= 32);
+                if token.is_none() {
+                    eprintln!("token from fd is missing or shorter than 32 bytes");
+                    std::process::exit(2);
                 }
             }
             "--grant" => {
@@ -57,6 +77,8 @@ fn main() {
             runtime_dir: dir.into(),
             approve,
             granted_capabilities: grant,
+            token,
+            preauth_ms: 0,
         },
         provider,
     ) {

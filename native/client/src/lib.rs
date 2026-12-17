@@ -36,7 +36,9 @@ impl Client {
         name: &str,
         major: u32,
     ) -> Result<Self, ClientError> {
+        verify_private_path(sock)?;
         let stream = UnixStream::connect(sock)?;
+        verify_peer(&stream)?;
         let mut c = Client {
             stream,
             next: 1,
@@ -86,13 +88,16 @@ impl Client {
         }
         Ok(v["result"].clone())
     }
+    /// Opens a session requesting the default preview capabilities.
     pub fn open_session(&mut self) -> Result<String, ClientError> {
-        Ok(
-            self.call("session.open", json!({"purpose":"preview"}))?["session"]
-                .as_str()
-                .unwrap_or_default()
-                .into(),
-        )
+        self.open_session_with(&["metadata.list", "target.select", "screen.read", "ui.act"])
+    }
+    pub fn open_session_with(&mut self, request: &[&str]) -> Result<String, ClientError> {
+        let r = self.call(
+            "session.open",
+            json!({"purpose":"preview","request":request}),
+        )?;
+        Ok(r["session"].as_str().unwrap_or_default().into())
     }
     pub fn targets(&mut self) -> Result<Vec<TargetInfo>, ClientError> {
         serde_json::from_value(self.call("targets.list", json!({}))?["targets"].clone())
@@ -138,4 +143,58 @@ impl Client {
     pub fn stop(&mut self) -> Result<Value, ClientError> {
         self.call("session.stop", json!({}))
     }
+}
+
+/// Refuse to send credentials to an impostor: the runtime dir must be a plain 0700
+/// directory owned by us, and the socket must be ours and not group/world accessible.
+fn verify_private_path(sock: &Path) -> Result<(), ClientError> {
+    use std::os::unix::fs::MetadataExt;
+    let bad = |m: &str| ClientError::Protocol(format!("untrusted host endpoint: {m}"));
+    let me = unsafe { libc::geteuid() };
+    if let Some(dir) = sock.parent() {
+        let d = std::fs::symlink_metadata(dir)?;
+        if d.file_type().is_symlink() || !d.is_dir() || d.uid() != me || d.mode() & 0o077 != 0 {
+            return Err(bad(
+                "runtime dir must be a private directory owned by the current user",
+            ));
+        }
+    }
+    let s = std::fs::symlink_metadata(sock)?;
+    if s.file_type().is_symlink() || s.uid() != me || s.mode() & 0o077 != 0 {
+        return Err(bad("socket must be owned by the current user and private"));
+    }
+    Ok(())
+}
+
+fn verify_peer(s: &UnixStream) -> Result<(), ClientError> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "macos")]
+    let uid = unsafe {
+        let (mut u, mut g) = (0, 0);
+        (libc::getpeereid(s.as_raw_fd(), &mut u, &mut g) == 0).then_some(u)
+    };
+    #[cfg(target_os = "linux")]
+    let uid = unsafe {
+        let mut c: libc::ucred = std::mem::zeroed();
+        let mut l = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        (libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut c as *mut _ as *mut _,
+            &mut l,
+        ) == 0)
+            .then_some(c.uid)
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let uid: Option<u32> = {
+        let _ = s;
+        None
+    };
+    if uid != Some(unsafe { libc::geteuid() }) {
+        return Err(ClientError::Protocol(
+            "untrusted host endpoint: peer is a different user".into(),
+        ));
+    }
+    Ok(())
 }

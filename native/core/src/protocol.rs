@@ -63,6 +63,9 @@ pub struct FrameMeta {
     /// u64 ns as a string so JS does not lose precision.
     pub capture_monotonic_ns: String,
     pub dropped_before: u64,
+    /// Age at the moment the host answered this read (ms). Heartbeats are not new pictures.
+    #[serde(default)]
+    pub age_ms: u64,
     pub geometry_revision: u64,
     pub pixel_size: [u32; 2],
     pub format: String,

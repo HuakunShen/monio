@@ -16,6 +16,7 @@ const MAX_CONNECTIONS: usize = 32;
 const MAX_SUBS: usize = 8;
 const MAX_ID_LEN: usize = 64;
 const MAX_OPS: usize = 256;
+const STALE_AFTER_MS: u64 = 2000;
 const MAX_SOCKET_PATH: usize = 100; // sun_path is ~104 bytes
 
 /// Stand-in for the host's local consent UI. Default is deny-all (no pixels).
@@ -30,6 +31,10 @@ pub struct HostConfig {
     pub runtime_dir: PathBuf,
     pub approve: Approve,
     pub granted_capabilities: Vec<String>,
+    /// Embedder-supplied token (e.g. passed over an inherited fd). When set, NO token file is written.
+    pub token: Option<String>,
+    /// Total time allowed for hello (ms); 0 = default 10 000.
+    pub preauth_ms: u64,
 }
 
 pub struct RunningHost {
@@ -42,6 +47,24 @@ pub struct RunningHost {
     _lock: std::fs::File, // exclusive flock held for the host's lifetime
 }
 impl RunningHost {
+    /// Host-side hard stop of one session; does not wait for the client or any blocked read.
+    pub fn stop_session(&self, id: &str) -> bool {
+        let s = self.shared.sessions.lock().unwrap().get(id).cloned();
+        s.map(|s| stop_now(&self.shared, &s)).is_some()
+    }
+    /// Host-side global stop: every session's write gate closes and its captures release.
+    pub fn stop_all(&self) -> usize {
+        let all: Vec<Arc<Session>> = self
+            .shared
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        all.iter().for_each(|s| stop_now(&self.shared, s));
+        all.len()
+    }
     pub fn shutdown(mut self) {
         self.stop_inner();
     }
@@ -75,6 +98,8 @@ struct Session {
     generation: AtomicU64,
     writable: AtomicBool,
     approved: Mutex<HashSet<TargetRef>>,
+    caps: HashSet<String>,
+    released: std::sync::atomic::AtomicUsize,
     ops: Mutex<HashMap<String, (u64, Value)>>, // opId -> (params hash, result); bounded
 }
 
@@ -84,6 +109,9 @@ struct Shared {
     hub: Arc<Hub>,
     token: String,
     approve: Approve,
+    host_caps: Vec<String>,
+    preauth: Duration,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
     probe: Box<dyn PermissionProbe>,
     conns: AtomicU64,
     counters: Mutex<HashMap<(String, String), u64>>, // simulated fixture state
@@ -141,11 +169,12 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
         // We hold the lock, so any leftover socket is dead by construction.
         std::fs::remove_file(&socket)?;
     }
-    let token = random_hex(32);
+    let token = cfg.token.clone().unwrap_or_else(|| random_hex(32));
+    let write_token_file = cfg.token.is_none();
     let token_path = cfg.runtime_dir.join("host.token");
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    {
+    if write_token_file {
         // Publish the token only after a successful bind, atomically.
         use std::io::Write;
         let tmp = cfg.runtime_dir.join("host.token.tmp");
@@ -165,6 +194,13 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
         hub: hub.clone(),
         token,
         approve: cfg.approve,
+        host_caps: cfg.granted_capabilities.clone(),
+        preauth: Duration::from_millis(if cfg.preauth_ms == 0 {
+            10_000
+        } else {
+            cfg.preauth_ms
+        }),
+        sessions: Mutex::new(HashMap::new()),
         probe: Box::new(SyntheticProbe {
             granted: cfg.granted_capabilities,
         }),
@@ -179,15 +215,24 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
             if stop2.load(Ordering::SeqCst) {
                 break;
             }
-            let Ok(c) = conn else { continue };
+            let Ok(c) = conn else {
+                std::thread::sleep(Duration::from_millis(10)); // e.g. EMFILE: do not spin
+                continue;
+            };
             if shared.conns.fetch_add(1, Ordering::SeqCst) as usize >= MAX_CONNECTIONS {
                 shared.conns.fetch_sub(1, Ordering::SeqCst);
                 continue; // drop: over the global limit
             }
             let sh = shared.clone();
             let cid = sh.next_conn.fetch_add(1, Ordering::SeqCst);
-            if let Ok(clone) = c.try_clone() {
-                sh.streams.lock().unwrap().insert(cid, clone);
+            match c.try_clone() {
+                Ok(clone) => {
+                    sh.streams.lock().unwrap().insert(cid, clone);
+                }
+                Err(_) => {
+                    sh.conns.fetch_sub(1, Ordering::SeqCst);
+                    continue; // unregistered connections could not be closed at shutdown
+                }
             }
             std::thread::spawn(move || {
                 // A panic must not leak the slot, stream registration, or session.
@@ -240,61 +285,126 @@ fn reply(c: &mut UnixStream, id: &Value, r: Result<Value, RpcError>) -> bool {
         Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
         Err(e) => json!({"jsonrpc":"2.0","id":id,"error":e.to_json()}),
     };
-    let b = serde_json::to_vec(&body).unwrap();
+    let mut b = serde_json::to_vec(&body).unwrap();
+    if b.len() > MAX_FRAME {
+        // Say so instead of dropping the connection (caller can lower maxWidth etc.).
+        let e = RpcError::new(
+            ErrorCode::ResourceLimit,
+            "rpc.reply",
+            "reply exceeds the frame limit",
+        );
+        b = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"error":e.to_json()})).unwrap();
+    }
     wire::write_frame(c, &b).is_ok()
+}
+
+/// Close the write gate, bump the generation, release captures. Idempotent; never blocks.
+fn stop_now(sh: &Arc<Shared>, s: &Arc<Session>) {
+    s.writable.store(false, Ordering::SeqCst);
+    s.released
+        .fetch_add(sh.hub.release_session(&s.id), Ordering::SeqCst);
+}
+
+struct Req {
+    id: Value,
+    method: String,
+    params: Value,
 }
 
 fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
     if peer_uid(&c) != Some(unsafe { libc::geteuid() }) {
         return;
     }
-    let _ = c.set_read_timeout(Some(Duration::from_secs(10))); // hello must arrive promptly
+    let _ = c.set_write_timeout(Some(Duration::from_secs(5))); // a non-reader cannot pin us
+    let slot: Arc<Mutex<Option<Arc<Session>>>> = Arc::new(Mutex::new(None));
+    let authed_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(c2) = c.try_clone() {
+        // Total (not per-read) deadline for hello, so a byte-per-9s client cannot hold a slot.
+        let (f, wait) = (authed_flag.clone(), sh.preauth);
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            if !f.load(Ordering::SeqCst) {
+                let _ = c2.shutdown(std::net::Shutdown::Both);
+            }
+        });
+    }
+    // Reader thread: parses requests and handles session.stop OUT OF BAND, so a stop
+    // is never queued behind a blocked read on this connection.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Req>(16);
+    let reader = c.try_clone().ok().map(|mut rc| {
+        let (slot, sh) = (slot.clone(), sh.clone());
+        std::thread::spawn(move || {
+            while let Ok(Some(frame)) = wire::read_frame(&mut rc) {
+                let Ok(req) = serde_json::from_slice::<Value>(&frame) else {
+                    break;
+                };
+                let (Some(method), Some(id)) = (
+                    req.get("method").and_then(Value::as_str).map(String::from),
+                    req.get("id")
+                        .cloned()
+                        .filter(|i| i.is_string() || i.is_number()),
+                ) else {
+                    break;
+                };
+                if req.get("jsonrpc") != Some(&json!("2.0"))
+                    || id.to_string().len() > MAX_ID_LEN + 2
+                {
+                    break;
+                }
+                if method == "session.stop" {
+                    let s = slot.lock().unwrap().clone();
+                    if let Some(s) = s {
+                        stop_now(&sh, &s);
+                    }
+                }
+                let params = req.get("params").cloned().unwrap_or(json!({}));
+                if tx.send(Req { id, method, params }).is_err() {
+                    break;
+                }
+            }
+        })
+    });
     let mut authed = false;
     let mut session: Option<Arc<Session>> = None;
-    while let Ok(Some(frame)) = wire::read_frame(&mut c) {
-        let req: Value = match serde_json::from_slice(&frame) {
-            Ok(v) => v,
-            Err(_) => break,
-        };
-        let (Some(method), id) = (
-            req.get("method").and_then(Value::as_str),
-            req.get("id").cloned(),
-        ) else {
-            break;
-        };
-        let Some(id) = id.filter(|i| i.is_string() || i.is_number()) else {
-            break;
-        };
-        if req.get("jsonrpc") != Some(&json!("2.0")) || req.is_array() {
-            break;
-        }
-        // The handler is strictly serial (one in-flight request), so no id set is kept.
-        if id.to_string().len() > MAX_ID_LEN + 2 {
-            break;
-        }
-        let params = req.get("params").cloned().unwrap_or(json!({}));
-        let res = if !authed && method != "host.hello" {
+    while let Ok(req) = rx.recv() {
+        let res = if !authed && req.method != "host.hello" {
             Err(RpcError::new(
                 ErrorCode::NotAuthorized,
                 "auth",
                 "hello required first",
             ))
         } else {
-            dispatch(sh, method, params, &mut authed, &mut session, &mut c)
+            dispatch(sh, &req.method, req.params, &mut authed, &mut session)
         };
+        authed_flag.store(authed, Ordering::SeqCst);
+        *slot.lock().unwrap() = session.clone();
         let fatal = !authed; // failed hello closes the connection
-        if !reply(&mut c, &id, res) || fatal {
+        if !reply(&mut c, &req.id, res) || fatal {
             break;
-        }
-        if authed {
-            let _ = c.set_read_timeout(None);
         }
     }
     // EOF, protocol error, or stop: the control connection owns the session.
-    if let Some(s) = session {
-        s.writable.store(false, Ordering::SeqCst);
-        sh.hub.release_session(&s.id);
+    let _ = c.shutdown(std::net::Shutdown::Both);
+    drop(rx);
+    if let Some(r) = reader {
+        let _ = r.join();
     }
+    if let Some(s) = slot.lock().unwrap().take().or(session) {
+        stop_now(sh, &s);
+        sh.sessions.lock().unwrap().remove(&s.id);
+    }
+}
+
+fn require(s: &Session, cap: &str, stage: &str) -> Result<(), RpcError> {
+    if s.caps.contains(cap) {
+        return Ok(());
+    }
+    Err(RpcError::new(
+        ErrorCode::NotAuthorized,
+        stage,
+        format!("capability {cap} was not granted to this session"),
+    )
+    .next("session.open"))
 }
 
 fn need_session(s: &Option<Arc<Session>>) -> Result<Arc<Session>, RpcError> {
@@ -322,7 +432,6 @@ fn dispatch(
     p: Value,
     authed: &mut bool,
     session: &mut Option<Arc<Session>>,
-    _c: &mut UnixStream,
 ) -> Result<Value, RpcError> {
     match method {
         "host.hello" => {
@@ -361,8 +470,7 @@ fn dispatch(
             })
             .unwrap())
         }
-        "host.health" => Ok(json!({"ok": true, "hostEpoch": sh.hub.host_epoch,
-            "physicalCaptures": sh.hub.physical_captures_running(), "connections": sh.conns.load(Ordering::SeqCst)})),
+        "host.health" => Ok(json!({"ok": true, "hostEpoch": sh.hub.host_epoch})),
         "session.open" => {
             if session.is_some() {
                 return Err(RpcError::new(
@@ -371,28 +479,61 @@ fn dispatch(
                     "connection already has a session",
                 ));
             }
+            use monio_native_core::permissions::CAPABILITIES;
+            // Always-available (no OS permission): enumerating and choosing targets.
+            let allowed = |c: &str| {
+                matches!(c, "metadata.list" | "target.select")
+                    || sh.host_caps.iter().any(|g| g == c)
+            };
+            let requested: Vec<String> = match p.get("request") {
+                None => vec!["metadata.list".into(), "target.select".into()],
+                Some(v) => serde_json::from_value(v.clone()).map_err(|_| {
+                    RpcError::new(
+                        ErrorCode::BadRequest,
+                        "session.open",
+                        "request must be a string array",
+                    )
+                })?,
+            };
+            if requested.len() > 32
+                || requested
+                    .iter()
+                    .any(|c| !CAPABILITIES.contains(&c.as_str()))
+            {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "session.open",
+                    "unknown capability",
+                ));
+            }
+            let (granted, denied): (Vec<String>, Vec<String>) =
+                requested.into_iter().partition(|c| allowed(c));
             let s = Arc::new(Session {
                 id: random_hex(8),
                 generation: AtomicU64::new(1),
                 writable: AtomicBool::new(true),
                 approved: Mutex::new(HashSet::new()),
+                caps: granted.iter().cloned().collect(),
+                released: std::sync::atomic::AtomicUsize::new(0),
                 ops: Mutex::new(HashMap::new()),
             });
-            let out = json!({"session": s.id, "generation": 1});
+            let out =
+                json!({"session": s.id, "generation": 1, "granted": granted, "denied": denied});
+            sh.sessions.lock().unwrap().insert(s.id.clone(), s.clone());
             *session = Some(s);
             Ok(out)
         }
         "session.stop" => {
             let s = need_session(session)?;
-            s.writable.store(false, Ordering::SeqCst); // close the write gate first
+            stop_now(sh, &s); // normally already done out of band by the reader thread
             let g = s.generation.fetch_add(1, Ordering::SeqCst) + 1;
-            let released = sh.hub.release_session(&s.id);
+            let released = s.released.swap(0, Ordering::SeqCst);
             Ok(json!({"stopped": true, "generation": g, "releasedSubscriptions": released}))
         }
         "session.close" => {
             let s = need_session(session)?;
-            s.writable.store(false, Ordering::SeqCst);
-            sh.hub.release_session(&s.id);
+            stop_now(sh, &s);
+            sh.sessions.lock().unwrap().remove(&s.id);
             *session = None;
             Ok(json!({"closed": true}))
         }
@@ -401,6 +542,7 @@ fn dispatch(
         }
         "targets.list" => {
             let s = need_session(session)?;
+            require(&s, "metadata.list", "targets.list")?;
             // Unapproved targets expose no title; app name only.
             let v: Vec<_> = sh
                 .hub
@@ -418,6 +560,7 @@ fn dispatch(
         }
         "targets.pick" => {
             let s = need_session(session)?;
+            require(&s, "target.select", "targets.pick")?;
             let r = TargetRef(param(&p, "target")?.into());
             let d = sh.hub.resolve(&s.id, &r)?;
             let ok = match &sh.approve {
@@ -438,6 +581,7 @@ fn dispatch(
         }
         "capture.subscribe" => {
             let s = need_session(session)?;
+            require(&s, "screen.read", "capture.subscribe")?;
             if !s.writable.load(Ordering::SeqCst) {
                 return Err(RpcError::new(
                     ErrorCode::Stopped,
@@ -465,7 +609,7 @@ fn dispatch(
             let fps = p.get("maxFps").and_then(Value::as_u64).unwrap_or(30) as u32;
             let sub = sh.hub.subscribe(&s.id, &r, fps)?;
             Ok(
-                json!({"subscription": sub.id(), "streamEpoch": 1, "queueLimit": 1, "delivery": "latest"}),
+                json!({"subscription": sub.id(), "streamEpoch": sub.stream_epoch(), "queueLimit": 1, "delivery": "latest"}),
             )
         }
         "capture.latest" | "capture.next" => {
@@ -481,6 +625,14 @@ fn dispatch(
             let sub = sh.hub.subscription(sid).ok_or_else(|| {
                 RpcError::new(ErrorCode::NotFound, "capture.read", "subscription gone")
             })?;
+            // Stopped sessions get `stopped`, not a misleading stale/unknown.
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(RpcError::new(
+                    ErrorCode::Stopped,
+                    "capture.read",
+                    "session stopped",
+                ));
+            }
             // Re-validate the source at read time: closed or replaced => stale, no pixels.
             sh.hub.resolve(&s.id, sub.target())?;
             let frame = if method == "capture.latest" {
@@ -493,6 +645,14 @@ fn dispatch(
                     .min(10_000);
                 sub.take(Duration::from_millis(ms))
             };
+            // Stop wins over everything else (it also purges this session's refs).
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(RpcError::new(
+                    ErrorCode::Stopped,
+                    "capture.read",
+                    "session stopped",
+                ));
+            }
             // Re-check after any wait: a frame that raced a close/replace is not returned.
             sh.hub.resolve(&s.id, sub.target())?;
             let (mut meta, pl, dropped) = frame.ok_or_else(|| {
@@ -500,6 +660,24 @@ fn dispatch(
                     .retryable()
             })?;
             meta.dropped_before = dropped;
+            let born: u64 = meta.capture_monotonic_ns.parse().unwrap_or(0);
+            meta.age_ms = monio_native_core::capture::now_ns().saturating_sub(born) / 1_000_000;
+            // A frame is only "live" while recent; a heartbeat or old cache is never presented as fresh.
+            meta.status = if meta.age_ms > STALE_AFTER_MS {
+                "stale".into()
+            } else {
+                "live".into()
+            };
+            if let Some(max) = p.get("maxAgeMs").and_then(Value::as_u64)
+                && meta.age_ms > max
+            {
+                return Err(RpcError::new(
+                    ErrorCode::StaleFrame,
+                    "capture.read",
+                    "newest frame is older than maxAgeMs",
+                )
+                .retryable());
+            }
             Ok(serde_json::to_value(FrameReply {
                 meta,
                 payload_b64: b64(&pl),
@@ -521,6 +699,7 @@ fn dispatch(
         "action.commit" => {
             // SIMULATED fixture action: "blue"/"green" counter +1 on a synthetic target.
             let s = need_session(session)?;
+            require(&s, "ui.act", "action.commit")?;
             let op = param(&p, "opId")?.to_string();
             let fp = {
                 use std::hash::{Hash, Hasher};
@@ -601,5 +780,20 @@ fn dispatch(
             "rpc",
             "unknown method",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn oversize_reply_becomes_resource_limit_not_a_dropped_connection() {
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        let big = json!({"x": "y".repeat(MAX_FRAME)});
+        assert!(reply(&mut a, &json!("1"), Ok(big)));
+        let raw = wire::read_frame(&mut b).unwrap().unwrap();
+        let v: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["error"]["data"]["code"], "resourceLimit");
+        assert_eq!(v["id"], "1");
     }
 }

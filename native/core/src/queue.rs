@@ -9,6 +9,7 @@ pub struct LatestQueue<T> {
 }
 struct State<T> {
     item: Option<T>,
+    last: Option<T>, // newest item ever delivered, for `latest` reads
     dropped: u64,
     closed: bool,
 }
@@ -18,6 +19,7 @@ impl<T> Default for LatestQueue<T> {
         Self {
             inner: Mutex::new(State {
                 item: None,
+                last: None,
                 dropped: 0,
                 closed: false,
             }),
@@ -26,7 +28,7 @@ impl<T> Default for LatestQueue<T> {
     }
 }
 
-impl<T> LatestQueue<T> {
+impl<T: Clone> LatestQueue<T> {
     pub fn push(&self, v: T) {
         let mut s = self.inner.lock().unwrap();
         if s.closed {
@@ -41,15 +43,13 @@ impl<T> LatestQueue<T> {
         let mut s = self.inner.lock().unwrap();
         s.closed = true;
         s.item = None;
+        s.last = None;
         self.cv.notify_all();
     }
     /// Non-consuming read of the newest item, plus total drops so far.
-    pub fn peek(&self) -> (Option<T>, u64)
-    where
-        T: Clone,
-    {
+    pub fn peek(&self) -> (Option<T>, u64) {
         let s = self.inner.lock().unwrap();
-        (s.item.clone(), s.dropped)
+        (s.item.clone().or_else(|| s.last.clone()), s.dropped)
     }
     /// Take the newest item, waiting until `deadline`. Returns (item, dropped_since_last_take).
     pub fn take(&self, timeout: Duration) -> Option<(T, u64)> {
@@ -57,6 +57,7 @@ impl<T> LatestQueue<T> {
         let mut s = self.inner.lock().unwrap();
         loop {
             if let Some(v) = s.item.take() {
+                s.last = Some(v.clone());
                 let d = std::mem::take(&mut s.dropped);
                 return Some((v, d));
             }

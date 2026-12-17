@@ -46,6 +46,7 @@ pub trait Provider: Send + Sync {
 
 struct SubInner {
     id: String,
+    stream_epoch: u64,
     target: TargetRef,
     session: String,
     min_interval: Duration,
@@ -55,6 +56,7 @@ struct SubInner {
 
 #[derive(Default)]
 struct Entry {
+    starting: bool, // provider.start in flight (runs outside the hub lock)
     subs: Arc<Mutex<Vec<Arc<SubInner>>>>,
     capture: Option<Box<dyn Any + Send>>,
 }
@@ -88,6 +90,9 @@ impl Subscription {
     }
     pub fn target(&self) -> &TargetRef {
         &self.0.target
+    }
+    pub fn stream_epoch(&self) -> u64 {
+        self.0.stream_epoch
     }
     pub fn take(&self, t: Duration) -> Option<(FrameMeta, Vec<u8>, u64)> {
         self.0.queue.take(t).map(|((m, p), d)| (m, p, d))
@@ -237,6 +242,7 @@ impl Hub {
         }
         let sub = Arc::new(SubInner {
             id: format!("u{}", random_hex(5)),
+            stream_epoch: d.incarnation,
             target: r.clone(),
             session: session.into(),
             min_interval: Duration::from_secs_f64(1.0 / max_fps as f64),
@@ -244,13 +250,25 @@ impl Hub {
             queue: LatestQueue::default(),
         });
         let k = key(&d.id, d.incarnation);
-        let mut st = self.st.lock().unwrap();
-        let entry = st.entries.entry(k.clone()).or_default();
-        if entry.capture.is_none() {
-            let (host_epoch, subs) = (self.host_epoch.clone(), entry.subs.clone());
-            let (stream_epoch, fmt) = (d.incarnation, "synthetic-bgra-marker".to_string());
+        let (need_start, subs_arc) = {
+            let mut st = self.st.lock().unwrap();
+            let entry = st.entries.entry(k.clone()).or_default();
+            let need = entry.capture.is_none() && !entry.starting;
+            if need {
+                entry.starting = true;
+            }
+            entry.subs.lock().unwrap().push(sub.clone());
+            let subs = entry.subs.clone();
+            st.subs.insert(sub.id.clone(), (k.clone(), sub.clone()));
+            (need, subs)
+        };
+        if need_start {
+            // The slow platform start runs WITHOUT the hub lock (reads, EOF release and
+            // stop of other sessions must not wait on it).
+            let host_epoch = self.host_epoch.clone();
+            let fmt = "synthetic-bgra-marker".to_string();
             let sink: Sink = Arc::new(move |f: RawFrame| {
-                let list: Vec<Arc<SubInner>> = subs.lock().unwrap().clone();
+                let list: Vec<Arc<SubInner>> = subs_arc.lock().unwrap().clone();
                 for s in list {
                     {
                         let mut last = s.last.lock().unwrap();
@@ -262,10 +280,11 @@ impl Hub {
                     let meta = FrameMeta {
                         host_epoch: host_epoch.clone(),
                         target: s.target.clone(), // each subscriber sees only its own ref
-                        stream_epoch,
+                        stream_epoch: s.stream_epoch,
                         seq: f.seq,
                         capture_monotonic_ns: mono_ns(f.captured_at).to_string(),
                         dropped_before: 0,
+                        age_ms: 0,
                         geometry_revision: f.geometry_revision,
                         pixel_size: f.pixel_size,
                         format: fmt.clone(),
@@ -274,12 +293,31 @@ impl Hub {
                     s.queue.push((meta, f.payload.clone()));
                 }
             });
-            entry.capture = Some(self.provider.start(&d.id, d.incarnation, sink)?);
-            self.physical_captures_started
-                .fetch_add(1, Ordering::SeqCst);
+            match self.provider.start(&d.id, d.incarnation, sink) {
+                Ok(guard) => {
+                    let mut st = self.st.lock().unwrap();
+                    match st.entries.get_mut(&k) {
+                        Some(e) => {
+                            e.capture = Some(guard);
+                            e.starting = false;
+                            self.physical_captures_started
+                                .fetch_add(1, Ordering::SeqCst);
+                        }
+                        None => drop(guard), // everyone left while we were starting
+                    }
+                }
+                Err(e) => {
+                    let mut st = self.st.lock().unwrap();
+                    if let Some(en) = st.entries.remove(&k) {
+                        for s in en.subs.lock().unwrap().iter() {
+                            s.queue.close();
+                        }
+                    }
+                    st.subs.retain(|_, (ek, _)| *ek != k);
+                    return Err(e);
+                }
+            }
         }
-        entry.subs.lock().unwrap().push(sub.clone());
-        st.subs.insert(sub.id.clone(), (k, sub.clone()));
         Ok(Subscription(sub))
     }
 
@@ -357,7 +395,12 @@ impl Hub {
     }
 }
 
-fn mono_ns(t: Instant) -> u64 {
+/// Nanoseconds on the host's monotonic clock (same base as frame timestamps).
+pub fn now_ns() -> u64 {
+    mono_ns(Instant::now())
+}
+
+pub fn mono_ns(t: Instant) -> u64 {
     static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     t.duration_since(*BASE.get_or_init(Instant::now).min(&t))
         .as_nanos() as u64

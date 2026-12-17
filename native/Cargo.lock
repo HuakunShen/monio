@@ -42,6 +42,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 name = "monio-native-client"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "monio-native-core",
  "serde",
  "serde_json",

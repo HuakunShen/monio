@@ -1,0 +1,360 @@
+//! Tests closing the deferred review items (SIMULATED provider). Names carry the DEF id.
+use monio_native_client::{Client, ClientError};
+use monio_native_core::capture::{Provider, Sink, SourceDesc, SyntheticProvider, parse_synthetic};
+use monio_native_core::error::{ErrorCode, RpcError};
+use monio_native_host::{Approve, HostConfig, RunningHost, start};
+use serde_json::json;
+use std::any::Any;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("md-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+fn cfg(d: &std::path::Path) -> HostConfig {
+    HostConfig {
+        runtime_dir: d.to_path_buf(),
+        approve: Approve::All,
+        granted_capabilities: vec!["screen.read".into(), "ui.act".into()],
+        token: None,
+        preauth_ms: 0,
+    }
+}
+fn host(tag: &str, p: Arc<dyn Provider>) -> (RunningHost, PathBuf) {
+    let d = dir(tag);
+    (start(cfg(&d), p).unwrap(), d)
+}
+fn lab() -> Arc<SyntheticProvider> {
+    SyntheticProvider::lab(Duration::from_millis(5))
+}
+fn code(e: ClientError) -> ErrorCode {
+    match e {
+        ClientError::Rpc(r) => r.code,
+        o => panic!("not rpc: {o}"),
+    }
+}
+fn first_target(c: &mut Client) -> monio_native_core::protocol::TargetRef {
+    let t = c.targets().unwrap().remove(0).target;
+    c.pick(&t).unwrap();
+    t
+}
+
+/// Wraps a provider and makes `start` slow, like ScreenCaptureKit can be.
+struct Slow(Arc<SyntheticProvider>);
+impl Provider for Slow {
+    fn name(&self) -> &'static str {
+        "synthetic"
+    }
+    fn is_simulated(&self) -> bool {
+        true
+    }
+    fn list(&self) -> Vec<SourceDesc> {
+        self.0.list()
+    }
+    fn start(&self, id: &str, inc: u64, sink: Sink) -> Result<Box<dyn Any + Send>, RpcError> {
+        std::thread::sleep(Duration::from_millis(700));
+        self.0.start(id, inc, sink)
+    }
+}
+
+#[test]
+fn def_stop_3_host_side_stop_preempts_a_blocked_read() {
+    let (h, d) = host("stop-host", lab());
+    let mut c = Client::connect(&d, "t").unwrap();
+    let sid = c.open_session().unwrap();
+    let t = first_target(&mut c);
+    let sub = c.subscribe(&t, 1).unwrap();
+    c.next_frame(&sub, 2000).unwrap();
+    let hh = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(h.stop_session(&sid));
+        h
+    });
+    let t0 = Instant::now();
+    let e = c
+        .call(
+            "capture.next",
+            json!({"subscription": sub, "timeoutMs": 9000}),
+        )
+        .unwrap_err();
+    assert!(
+        t0.elapsed() < Duration::from_millis(1500),
+        "stop did not wait for the 9 s read"
+    );
+    assert_eq!(code(e), ErrorCode::Stopped);
+    let h = hh.join().unwrap();
+    assert_eq!(h.hub.physical_captures_running(), 0);
+}
+
+#[test]
+fn def_stop_3_client_stop_is_not_queued_behind_a_blocked_read() {
+    use monio_native_core::wire::{read_frame, write_frame};
+    let (_h, d) = host("stop-wire", lab());
+    let mut c = Client::connect(&d, "t").unwrap();
+    c.open_session().unwrap();
+    let t = first_target(&mut c);
+    let sub = c.subscribe(&t, 1).unwrap();
+    c.next_frame(&sub, 2000).unwrap();
+    // Pipeline a long read and then a stop on the same connection through the raw wire.
+    let tok = std::fs::read_to_string(d.join("host.token")).unwrap();
+    let mut raw = std::os::unix::net::UnixStream::connect(d.join("host.sock")).unwrap();
+    let send = |raw: &mut std::os::unix::net::UnixStream, v: serde_json::Value| {
+        write_frame(raw, v.to_string().as_bytes()).unwrap()
+    };
+    send(
+        &mut raw,
+        json!({"jsonrpc":"2.0","id":"1","method":"host.hello","params":{"token":tok,"major":0,"minor":1,"clientName":"raw"}}),
+    );
+    read_frame(&mut raw).unwrap().unwrap();
+    send(
+        &mut raw,
+        json!({"jsonrpc":"2.0","id":"2","method":"session.open","params":{"request":["metadata.list","target.select","screen.read"]}}),
+    );
+    read_frame(&mut raw).unwrap().unwrap();
+    send(
+        &mut raw,
+        json!({"jsonrpc":"2.0","id":"3","method":"targets.list"}),
+    );
+    let l: serde_json::Value =
+        serde_json::from_slice(&read_frame(&mut raw).unwrap().unwrap()).unwrap();
+    let tref = l["result"]["targets"][0]["target"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    send(
+        &mut raw,
+        json!({"jsonrpc":"2.0","id":"4","method":"targets.pick","params":{"target":tref}}),
+    );
+    read_frame(&mut raw).unwrap().unwrap();
+    send(
+        &mut raw,
+        json!({"jsonrpc":"2.0","id":"5","method":"capture.subscribe","params":{"target":tref,"maxFps":1}}),
+    );
+    let s: serde_json::Value =
+        serde_json::from_slice(&read_frame(&mut raw).unwrap().unwrap()).unwrap();
+    let sid = s["result"]["subscription"].as_str().unwrap().to_string();
+    send(
+        &mut raw,
+        json!({"jsonrpc":"2.0","id":"6","method":"capture.next","params":{"subscription":sid,"timeoutMs":10000}}),
+    );
+    // drain the immediately available first frame so the next read really blocks
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = read_frame(&mut raw).unwrap();
+    send(
+        &mut raw,
+        json!({"jsonrpc":"2.0","id":"7","method":"capture.next","params":{"subscription":sid,"timeoutMs":10000}}),
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let t0 = Instant::now();
+    send(
+        &mut raw,
+        json!({"jsonrpc":"2.0","id":"8","method":"session.stop"}),
+    );
+    let r7: serde_json::Value =
+        serde_json::from_slice(&read_frame(&mut raw).unwrap().unwrap()).unwrap();
+    let r8: serde_json::Value =
+        serde_json::from_slice(&read_frame(&mut raw).unwrap().unwrap()).unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "stop took effect out of band"
+    );
+    assert_eq!(r7["error"]["data"]["code"], "stopped");
+    assert_eq!(r8["result"]["stopped"], true);
+}
+
+#[test]
+fn def_lock_4_slow_provider_start_does_not_block_other_sessions() {
+    let (_h, d) = host("slowstart", Arc::new(Slow(lab())));
+    let mut a = Client::connect(&d, "a").unwrap();
+    let mut b = Client::connect(&d, "b").unwrap();
+    a.open_session().unwrap();
+    b.open_session().unwrap();
+    let ta = first_target(&mut a);
+    let th = std::thread::spawn(move || {
+        let t0 = Instant::now();
+        a.subscribe(&ta, 30).unwrap();
+        t0.elapsed()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    let t0 = Instant::now();
+    for _ in 0..20 {
+        b.targets().unwrap();
+    }
+    assert!(
+        t0.elapsed() < Duration::from_millis(400),
+        "other session served during a 700 ms start"
+    );
+    assert!(th.join().unwrap() >= Duration::from_millis(600));
+}
+
+#[test]
+fn def_barrier_5_resubscribe_never_sees_old_capture_frames() {
+    let (_h, d) = host("barrier", lab());
+    let mut c = Client::connect(&d, "t").unwrap();
+    c.open_session().unwrap();
+    let t = first_target(&mut c);
+    let s1 = c.subscribe(&t, 120).unwrap();
+    let mut last = 0;
+    for _ in 0..30 {
+        last = parse_synthetic(&c.next_frame(&s1, 2000).unwrap().1)
+            .unwrap()
+            .1;
+    }
+    c.call("capture.unsubscribe", json!({"subscription": s1}))
+        .unwrap();
+    let s2 = c.subscribe(&t, 120).unwrap();
+    let mut prev = 0;
+    for i in 0..15 {
+        let seq = parse_synthetic(&c.next_frame(&s2, 2000).unwrap().1)
+            .unwrap()
+            .1;
+        assert!(seq > prev, "monotonic within the new capture");
+        if i == 0 {
+            assert!(seq < last, "new capture restarted its own sequence");
+        }
+        prev = seq;
+    }
+}
+
+#[test]
+fn def_fresh_6_frames_carry_age_status_and_honor_max_age() {
+    let (_h, d) = host("fresh", lab());
+    let mut c = Client::connect(&d, "t").unwrap();
+    c.open_session().unwrap();
+    let t = first_target(&mut c);
+    let r = c
+        .call("capture.subscribe", json!({"target": t.0, "maxFps": 1}))
+        .unwrap();
+    assert_eq!(
+        r["streamEpoch"], 1,
+        "subscribe reports the real stream epoch"
+    );
+    let sub = r["subscription"].as_str().unwrap().to_string();
+    let (m, _) = c.next_frame(&sub, 2000).unwrap();
+    assert_eq!(m.status, "live");
+    std::thread::sleep(Duration::from_millis(300));
+    let l = c
+        .call(
+            "capture.latest",
+            json!({"subscription": sub, "maxAgeMs": 10}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        code(l),
+        ErrorCode::StaleFrame,
+        "a 300 ms old cache fails maxAgeMs=10"
+    );
+    let ok = c
+        .call(
+            "capture.latest",
+            json!({"subscription": sub, "maxAgeMs": 5000}),
+        )
+        .unwrap();
+    assert!(ok["meta"]["ageMs"].as_u64().unwrap() >= 250);
+}
+
+#[test]
+fn def_conn_8_preauth_deadline_health_and_limits() {
+    let d = dir("conn");
+    let mut cf = cfg(&d);
+    cf.preauth_ms = 300;
+    let h = start(cf, lab()).unwrap();
+    // A client that sends one byte and stalls is cut off by the total deadline.
+    use std::io::{Read, Write};
+    let mut raw = std::os::unix::net::UnixStream::connect(d.join("host.sock")).unwrap();
+    raw.write_all(&[0]).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let t0 = Instant::now();
+    let mut buf = [0u8; 1];
+    assert_eq!(raw.read(&mut buf).unwrap_or(0), 0, "connection closed");
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    // host.health reveals nothing about other clients.
+    let mut c = Client::connect(&d, "t").unwrap();
+    let hl = c.call("host.health", json!({})).unwrap();
+    assert!(hl.get("connections").is_none() && hl.get("physicalCaptures").is_none());
+    drop(h);
+}
+
+#[test]
+fn def_authz_2_capabilities_are_enforced_per_session() {
+    let (_h, d) = host("caps", lab());
+    let mut c = Client::connect(&d, "t").unwrap();
+    // Default session: may list and pick, but has no screen.read.
+    let r = c.call("session.open", json!({})).unwrap();
+    assert_eq!(r["granted"], json!(["metadata.list", "target.select"]));
+    let t = first_target(&mut c);
+    assert_eq!(
+        code(c.subscribe(&t, 10).unwrap_err()),
+        ErrorCode::NotAuthorized
+    );
+    let mut c2 = Client::connect(&d, "t2").unwrap();
+    let r = c2
+        .call(
+            "session.open",
+            json!({"request": ["metadata.list", "screen.read", "input.control"]}),
+        )
+        .unwrap();
+    assert_eq!(r["granted"], json!(["metadata.list", "screen.read"]));
+    assert_eq!(
+        r["denied"],
+        json!(["input.control"]),
+        "host ceiling does not grant input.control"
+    );
+    assert_eq!(
+        code(c2.pick(&t).unwrap_err()),
+        ErrorCode::NotAuthorized,
+        "no target.select requested"
+    );
+    let mut c3 = Client::connect(&d, "t3").unwrap();
+    assert_eq!(
+        code(
+            c3.call("session.open", json!({"request": ["bogus"]}))
+                .unwrap_err()
+        ),
+        ErrorCode::BadRequest
+    );
+    // Actions need ui.act.
+    let t3 = {
+        c3.call(
+            "session.open",
+            json!({"request": ["metadata.list", "target.select"]}),
+        )
+        .unwrap();
+        first_target(&mut c3)
+    };
+    let a = json!({"opId":"o","target":t3.0,"generation":1,"color":"blue"});
+    assert_eq!(
+        code(c3.call("action.commit", a).unwrap_err()),
+        ErrorCode::NotAuthorized
+    );
+}
+
+#[test]
+fn def_auth_1_token_over_fd_means_no_token_file_and_client_checks_the_endpoint() {
+    let d = dir("auth1");
+    let mut cf = cfg(&d);
+    cf.token = Some("t".repeat(64));
+    let h = start(cf, lab()).unwrap();
+    assert!(
+        !d.join("host.token").exists(),
+        "embedder-supplied token is never written to disk"
+    );
+    let sock = d.join("host.sock");
+    Client::connect_with(&sock, &"t".repeat(64), "x", 0).unwrap();
+    assert_eq!(
+        code(Client::connect_with(&sock, "nope", "x", 0).err().unwrap()),
+        ErrorCode::NotAuthorized
+    );
+    // The client refuses a loosely-permissioned runtime dir (an impostor could own the path).
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let e = Client::connect_with(&sock, &"t".repeat(64), "x", 0)
+        .err()
+        .unwrap();
+    assert!(matches!(e, ClientError::Protocol(m) if m.contains("untrusted")));
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(h);
+}

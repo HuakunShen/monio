@@ -39,12 +39,18 @@ Fixed before merge: M1 capture keyed by incarnation and per-subscriber refs, M2 
 M3 `host.lock` flock plus token published after bind, M4 shutdown ends sessions, M5 bounded ids/refs/op cache
 (refs are now session-bound). Fix round not re-reviewed yet.
 
-Deferred (must close before any real provider or input is wired):
-DEF-auth-1 same-uid bearer token, no client-side peer/dir check, no challenge handshake;
-DEF-authz-2 capabilities/leases not enforced (`session.open` ignores `request`);
-DEF-stop-3 `session.stop` queues behind a blocked read, no host-side stop/revoke;
-DEF-lock-4 `provider.start` runs under the Hub lock;
-DEF-barrier-5 no last-callback barrier on capture teardown;
-DEF-fresh-6 `status` always "live", no frame age, `streamEpoch` in subscribe reply hardcoded;
-DEF-limit-7 oversize reply drops the connection silently;
-DEF-conn-8 pre-auth/write timeouts, accept-error spin, `host.health` leaks global counts.
+Closed in the follow-up (tests in `host/tests/defs.rs`, all SIMULATED provider):
+DEF-stop-3 (out-of-band `session.stop` on a reader thread, plus host-side `stop_session`/`stop_all`),
+DEF-lock-4 (provider start outside the hub lock), DEF-barrier-5 (per-capture subscriber lists, monotonic seq on resubscribe),
+DEF-fresh-6 (`ageMs`, `status` live/stale, `maxAgeMs` -> `staleFrame`, real `streamEpoch`),
+DEF-limit-7 (oversize reply becomes `resourceLimit`), DEF-conn-8 (total pre-auth deadline, write timeout, accept backoff, panic guard, `host.health` no longer leaks counts),
+DEF-authz-2 partly (per-session capabilities enforced: `metadata.list`, `target.select`, `screen.read`, `ui.act`; host ceiling; refs session-bound),
+DEF-auth-1 partly (embedder-supplied token via `--token-fd` writes no file; Rust client verifies dir/socket owner+mode and peer uid before sending the token).
+
+Still open:
+DEF-auth-1b no challenge handshake / signed-peer identity (needs the Swift Host.app and TCC work, M02/M10);
+DEF-authz-2b capabilities have no expiry/lease and `--approve` is host-wide, not a per-session user choice;
+DEF-r2-1 a full op cache (256) is terminal for the session (evict completed entries before real actions);
+DEF-r2-2 shutdown can lag up to the blocked read's timeout (close hub queues at shutdown);
+DEF-r2-3 `reap()` calls `provider.list()` on every resolve (cache or event before a real provider);
+DEF-r2-4 `Session.approved` keeps reaped refs (bounded by incarnation churn).
