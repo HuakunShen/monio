@@ -95,3 +95,10 @@ Commands run (all read-only except the single file write and commit in s00):
 - ssh -o ConnectTimeout=8 ufo ... : refused by classifier twice, NOT CHECKED
 
 Not run: cargo test --workspace, swift test, bindings/ts node tests (baseline test results NOT CHECKED; base checks were not in the brief's required commands).
+
+## Update 2026-12-18 (lead)
+- S02 merged (4640da7): signed UI-less embedded host REAL run; T1 attribution NOT RUN (owner grant). Finding: host orphaned after embedder SIGKILL -> fixed in S03b (feat/studio-s03b, 47b22d7, awaiting merge; SIMULATED provider).
+- S03 Rust HostHandle merged (e1f8c1e, 7 tests). Swift/TS bindings, restart invalidation of tickets/MCP: NOT DONE.
+- S05 picker contract merged (45ec506, 28 tests). S06 AppKit overlay merged (e658270): 6 UI tests, REAL AppKit panels, SYNTHETIC frames only. Real ScreenCaptureKit, multi-display, high-DPI hardware, focus restore with real apps: NOT VERIFIED. Observation: the demo `--auto-select 100,100,300,200` produced a crop whose labels read y=2800..3000, i.e. the selection is interpreted in AppKit global points (bottom-left origin), not top-left. Document or change before S07.
+- window.list (89a7461) and ui-tree (28f8f86) merged: SIMULATED tests; REAL only the helpers run once on the fixture window. Background input (G3-G5): in progress (opus).
+- New requirement (owner): Studio/demo UI must look good (translucent, vibrancy, Liquid Glass with fallback) and Xross permission-check code should be ported; exploring Xross design system and permission code.
