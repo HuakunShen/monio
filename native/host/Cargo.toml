@@ -1,0 +1,25 @@
+[package]
+name = "monio-native-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Monio sidecar host: private local IPC server for sessions and capture"
+
+[lib]
+name = "monio_native_host"
+
+[[bin]]
+name = "monio-host"
+path = "src/main.rs"
+
+[dependencies]
+monio-native-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+libc.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+monio-native-client.workspace = true

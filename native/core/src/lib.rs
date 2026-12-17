@@ -1,0 +1,19 @@
+//! Monio native host core. No OS dependencies: protocol types, framing,
+//! error model, latest-frame queues, permission model, and a capture hub with a
+//! synthetic provider. Platform providers plug in behind [`capture::Provider`].
+//!
+//! Status: design proposal v0.1 (2026-12-17), first slice. Everything produced by
+//! the synthetic provider is SIMULATED, never a real-system result.
+
+// RpcError is intentionally a rich, flat struct; error paths are cold.
+#![allow(clippy::result_large_err)]
+
+pub mod capture;
+pub mod error;
+pub mod permissions;
+pub mod protocol;
+pub mod queue;
+pub mod wire;
+
+pub use error::{ErrorCode, RpcError};
+pub use protocol::PROTOCOL_MAJOR;

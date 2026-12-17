@@ -1,0 +1,13 @@
+[package]
+name = "monio-native-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Monio native host Rust client (local IPC)"
+
+[dependencies]
+monio-native-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
