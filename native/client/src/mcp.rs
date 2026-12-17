@@ -7,12 +7,15 @@
 //! compiled group, `monio_list_windows` (`window`) and `monio_get_window_state` (`ui-tree`). The `input-control`
 //! tools (`monio_click`, `monio_type_text`, `monio_press_key`, `monio_scroll`, `monio_drag`, `monio_set_value`)
 //! ACT on a window; they are compiled but served only when named in `--tools`, and never use the foreground.
-//! There is no camera, microphone, recording, raw HID injection or OBS tool here, and the session only asks for the capabilities of the selected tools; whatever the host refuses
+//! There is no camera, microphone, raw HID injection or OBS tool here. The `record` and `trajectory` tools (features of the
+//! same names) are compiled in only when those features are on, are off until named, and answer `notCompiledIn` until
+//! the host serves those groups. The session only asks for the capabilities of the selected tools; whatever the host refuses
 //! stays refused (a host without a group answers `unsupported` + reason `notCompiledIn`). The HTTP transport binds 127.0.0.1, requires a random
 //! bearer token (printed once on stderr), rejects any request that carries an `Origin` header (the SDK's origin
 //! validation with an empty allow-list) or a non-loopback `Host`, and caps the body at 1 MiB.
 use crate::Client;
 use monio_native_core::protocol::{TargetRef, b64};
+use monio_native_core::registry::GROUPS;
 use rmcp::{
     ErrorData, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -106,6 +109,14 @@ impl Server {
         #[cfg(feature = "input-control")]
         {
             router += Self::input_router();
+        }
+        #[cfg(feature = "record")]
+        {
+            router += Self::record_router();
+        }
+        #[cfg(feature = "trajectory")]
+        {
+            router += Self::trajectory_router();
         }
         router
     }
@@ -408,6 +419,63 @@ impl Server {
     }
 }
 
+/// Refusal for a tool of group `record` or `trajectory` (R0). The tool is listed only when compiled and named, and
+/// the host does not serve these groups yet (slice R2), so the handler answers a typed `notCompiledIn` and never
+/// calls the host.
+#[cfg(any(feature = "record", feature = "trajectory"))]
+fn not_compiled_in(tool: &str) -> CallToolResult {
+    err_result(
+        serde_json::json!({"tool": tool, "code": "Unsupported", "reason": "notCompiledIn"})
+            .to_string(),
+    )
+}
+
+#[cfg(feature = "record")]
+#[tool_router(router = record_router)]
+impl Server {
+    #[tool(
+        description = "Start a screen recording (group record). Not served by this build yet: answers notCompiledIn."
+    )]
+    async fn monio_record_start(&self) -> Result<CallToolResult, ErrorData> {
+        Ok(not_compiled_in("monio_record_start"))
+    }
+    #[tool(
+        description = "Stop a screen recording (group record). Not served by this build yet: answers notCompiledIn."
+    )]
+    async fn monio_record_stop(&self) -> Result<CallToolResult, ErrorData> {
+        Ok(not_compiled_in("monio_record_stop"))
+    }
+    #[tool(
+        description = "State of the screen recording (group record). Not served by this build yet: answers notCompiledIn."
+    )]
+    async fn monio_record_state(&self) -> Result<CallToolResult, ErrorData> {
+        Ok(not_compiled_in("monio_record_state"))
+    }
+}
+
+#[cfg(feature = "trajectory")]
+#[tool_router(router = trajectory_router)]
+impl Server {
+    #[tool(
+        description = "Start a trajectory (group trajectory, an audit folder of this host's actions). Not served by this build yet: answers notCompiledIn."
+    )]
+    async fn monio_trajectory_start(&self) -> Result<CallToolResult, ErrorData> {
+        Ok(not_compiled_in("monio_trajectory_start"))
+    }
+    #[tool(
+        description = "Stop the trajectory (group trajectory). Not served by this build yet: answers notCompiledIn."
+    )]
+    async fn monio_trajectory_stop(&self) -> Result<CallToolResult, ErrorData> {
+        Ok(not_compiled_in("monio_trajectory_stop"))
+    }
+    #[tool(
+        description = "State of the trajectory (group trajectory). Not served by this build yet: answers notCompiledIn."
+    )]
+    async fn monio_trajectory_state(&self) -> Result<CallToolResult, ErrorData> {
+        Ok(not_compiled_in("monio_trajectory_state"))
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
@@ -472,6 +540,39 @@ const INPUT_TOOLS: &[ToolEntry] = &[
 ];
 #[cfg(not(feature = "input-control"))]
 const INPUT_TOOLS: &[ToolEntry] = &[];
+/// Recording tools (R0): compiled with feature `record`, off until named; the host does not serve them yet.
+#[cfg(feature = "record")]
+const RECORD_TOOLS: &[ToolEntry] = &[
+    ("monio_record_start", "record", &["screen.record"], false),
+    ("monio_record_stop", "record", &["screen.record"], false),
+    ("monio_record_state", "record", &["screen.record"], false),
+];
+#[cfg(not(feature = "record"))]
+const RECORD_TOOLS: &[ToolEntry] = &[];
+/// Trajectory tools (R0): compiled with feature `trajectory`, off until named; the host does not serve them yet.
+#[cfg(feature = "trajectory")]
+const TRAJECTORY_TOOLS: &[ToolEntry] = &[
+    (
+        "monio_trajectory_start",
+        "trajectory",
+        &["trajectory.record"],
+        false,
+    ),
+    (
+        "monio_trajectory_stop",
+        "trajectory",
+        &["trajectory.record"],
+        false,
+    ),
+    (
+        "monio_trajectory_state",
+        "trajectory",
+        &["trajectory.record"],
+        false,
+    ),
+];
+#[cfg(not(feature = "trajectory"))]
+const TRAJECTORY_TOOLS: &[ToolEntry] = &[];
 
 fn on_by_default(t: &ToolEntry) -> bool {
     t.3
@@ -487,6 +588,10 @@ pub const COMPILED_GROUPS: &[&str] = &[
     "ui-tree",
     #[cfg(feature = "input-control")]
     "input-control",
+    #[cfg(feature = "record")]
+    "record",
+    #[cfg(feature = "trajectory")]
+    "trajectory",
 ];
 
 pub fn tools() -> impl Iterator<Item = &'static ToolEntry> {
@@ -495,6 +600,8 @@ pub fn tools() -> impl Iterator<Item = &'static ToolEntry> {
         .chain(WINDOW_TOOLS)
         .chain(UI_TREE_TOOLS)
         .chain(INPUT_TOOLS)
+        .chain(RECORD_TOOLS)
+        .chain(TRAJECTORY_TOOLS)
 }
 
 /// Session request for a tool selection: listing and choosing targets, plus each selected tool's capabilities.
@@ -517,6 +624,13 @@ impl Server {
     pub fn select_tools(mut self, names: &[String]) -> Result<Self, String> {
         for n in names {
             if !tools().any(|t| t.0 == n) {
+                // A tool the registry owns but this build does not compile: say so, not "unknown".
+                if let Some(g) = GROUPS.iter().find(|g| g.mcp_tools.contains(&n.as_str())) {
+                    return Err(format!(
+                        "unknown tool {n}: not available in this build (group {} is not compiled in)",
+                        g.id
+                    ));
+                }
                 let known: Vec<&str> = tools().map(|t| t.0).collect();
                 return Err(format!(
                     "unknown tool {n}; this build has: {}",
@@ -609,7 +723,6 @@ impl Server {
 mod tests {
     use super::*;
     use monio_native_core::permissions::CAPABILITIES;
-    use monio_native_core::registry::GROUPS;
 
     #[test]
     fn tools_match_registry() {
@@ -641,9 +754,12 @@ mod tests {
     fn acting_tools_are_off_by_default() {
         for t in tools() {
             let g = GROUPS.iter().find(|g| g.id == t.1).unwrap();
-            if t.2
-                .iter()
-                .any(|c| c.starts_with("input.") || *c == "ui.act" || *c == "window.manage")
+            // Recording and trajectory tools are all off by default (R0: nothing is served yet).
+            let records = t.1 == "record" || t.1 == "trajectory";
+            if records
+                || t.2
+                    .iter()
+                    .any(|c| c.starts_with("input.") || *c == "ui.act" || *c == "window.manage")
             {
                 assert!(
                     !t.3,

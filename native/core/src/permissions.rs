@@ -18,6 +18,7 @@ pub const CAPABILITIES: &[&str] = &[
     "ui.act",
     "window.list",
     "window.manage",
+    "trajectory.record",
     "artifact.export",
 ];
 
