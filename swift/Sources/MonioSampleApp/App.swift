@@ -31,6 +31,8 @@ final class Model: ObservableObject {
   @Published var status = ""
   @Published var obsScene = "Scene"
   /// MONIO_OBS_PASSWORD pre-fills the field (headless/automated runs); the password is still never stored.
+  /// Runtime dir of a running `monio-host --helper-jpeg` (env MONIO_HOST_DIR pre-fills it). Empty = use own capture only.
+  @Published var hostDir = ProcessInfo.processInfo.environment["MONIO_HOST_DIR"] ?? ""
   @Published var obsPassword = ProcessInfo.processInfo.environment["MONIO_OBS_PASSWORD"] ?? ""
   @Published var obsNote = ""
   private var obsInput: String?
@@ -72,7 +74,7 @@ final class Model: ObservableObject {
     }
     // Optional: when MONIO_HOST_DIR points at a running `monio-host --helper-jpeg`, its window targets become tracks and
     // this app consumes the host's capture instead of opening its own SCStream (one capture shared with CUA agents).
-    if let dir = ProcessInfo.processInfo.environment["MONIO_HOST_DIR"],
+    if !hostDir.isEmpty, case let dir = hostDir,
        let c = try? MonioHostClient.connect(runtimeDir: dir, name: "sample-list") {
       _ = try? c.openSession()
       for t in (try? c.targets()) ?? [] {
@@ -160,6 +162,10 @@ struct ContentView: View {
           }.labelsHidden()
           ProgressView(value: Double(min(1, m.level))).frame(width: 220)
           Button("Refresh sources") { Task { await m.refreshSources() } }
+          HStack {
+            TextField("monio-host runtime dir (optional)", text: $m.hostDir).frame(width: 190)
+            Button("Use host") { Task { await m.refreshSources() } }
+          }
           Divider()
           Text("Permissions").font(.headline)
           HStack { Text("Screen / system audio: \(m.screenGranted ? "granted" : "not granted")") }

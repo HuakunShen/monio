@@ -140,3 +140,6 @@ The earlier `authFailed` came from the automation not reaching the SwiftUI Secur
 Run: OBS WebSocket enabled via GUI -> Sample launched with the env -> Test pattern -> Publish -> Add to OBS: first press returned `refused("an input named Monio already exists")` (designed refusal of an existing name, proves auth); after deleting the old source in OBS, second press: "Added Browser Source “Monio” to Scene", Sample showed `viewers: 1` (OBS's browser source connected to the bridge).
 OBS WebSocket server switched OFF again afterwards (4455 no listener); the Sample was closed.
 Also: workspace dep `monio-native-core` is now `default-features = false`, so `monio-native-client` no longer re-enables core audio; `audio` comes only through the host feature.
+
+## Host picker no longer env-only (2026-12-17)
+The Sample has a "monio-host runtime dir (optional)" field + "Use host" button (the env `MONIO_HOST_DIR` still pre-fills it); filling it re-lists sources with the host's windows and "Host system audio". Built and slim-checked (source level); the packaged `.app` was NOT rebuilt to avoid resetting the ad-hoc camera/mic grants, so this UI is not click-tested yet.
