@@ -17,3 +17,6 @@ thiserror.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+toml = "0.8"

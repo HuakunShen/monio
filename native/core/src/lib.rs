@@ -15,6 +15,7 @@ pub mod error;
 pub mod permissions;
 pub mod protocol;
 pub mod queue;
+pub mod registry;
 pub mod wire;
 
 pub use error::{ErrorCode, RpcError};

@@ -31,12 +31,74 @@ pub enum Approve {
     Apps(Vec<String>),
 }
 
-/// Capabilities whose backend is not compiled into this build. They are refused at `session.open` even when the
-/// operator passed `--grant` or a policy would allow them (a cut build must not advertise or grant what it lacks).
+/// Whether this build serves a capability group. Derived from the group registry (`capabilities.toml`): a group is
+/// compiled in only when this host implements it and its cargo feature (if any) is on. Anything else is refused at
+/// `session.open` even when the operator passed `--grant` or a policy would allow it (a cut build must not
+/// advertise or grant what it lacks). `ui-act` is the SIMULATED fixture action only.
+fn group_compiled(id: &str) -> bool {
+    matches!(id, "core" | "screen" | "ui-act") || (id == "audio-system" && cfg!(feature = "audio"))
+}
+
+fn not_compiled_in(capability: &str) -> bool {
+    monio_native_core::registry::group_of(capability).is_none_or(|g| !group_compiled(g.id))
+}
+
+/// `host.describe`: what this exact build can and cannot do, so a client feature-detects instead of guessing.
+fn describe(sh: &Shared) -> Value {
+    use monio_native_core::registry::GROUPS;
+    let groups: Vec<Value> = GROUPS
+        .iter()
+        .map(|g| {
+            if group_compiled(g.id) {
+                let mut v = json!({"id": g.id, "state": "available", "risk": g.risk});
+                if g.id == "ui-act" {
+                    v["detail"] = json!("SIMULATED fixture action only");
+                }
+                v
+            } else {
+                json!({"id": g.id, "state": "notCompiledIn", "risk": g.risk})
+            }
+        })
+        .collect();
+    let caps: Vec<Value> = GROUPS
+        .iter()
+        .flat_map(|g| {
+            g.capabilities
+                .iter()
+                .map(move |c| json!({"id": c, "group": g.id, "compiled": group_compiled(g.id)}))
+        })
+        .collect();
+    json!({
+        "protocol": {"major": PROTOCOL_MAJOR, "minor": PROTOCOL_MINOR},
+        "build": {"version": env!("CARGO_PKG_VERSION"), "registry": 1},
+        "hostEpoch": sh.hub.host_epoch,
+        "groups": groups,
+        "capabilities": caps,
+        "methods": SERVED_METHODS.iter().chain(AUDIO_METHODS).collect::<Vec<_>>(),
+        "mcpTools": [],
+    })
+}
+
+/// Methods `dispatch` serves in this build (kept next to it; a test checks each one is answered).
+const SERVED_METHODS: &[&str] = &[
+    "host.describe",
+    "host.health",
+    "session.open",
+    "session.stop",
+    "session.close",
+    "permissions.check",
+    "targets.list",
+    "targets.pick",
+    "capture.subscribe",
+    "capture.latest",
+    "capture.next",
+    "capture.unsubscribe",
+    "action.commit",
+];
 #[cfg(feature = "audio")]
-const NOT_COMPILED_IN: &[&str] = &[];
+const AUDIO_METHODS: &[&str] = &["audio.subscribe", "audio.unsubscribe"];
 #[cfg(not(feature = "audio"))]
-const NOT_COMPILED_IN: &[&str] = &["audio.system"];
+const AUDIO_METHODS: &[&str] = &[];
 
 /// Decides which of the requested capabilities a session may have: `(client label, requested) -> allowed`.
 /// The label is self-declared and untrusted. A panic denies everything (fail closed).
@@ -915,6 +977,7 @@ fn dispatch(
             .unwrap())
         }
         "host.health" => Ok(json!({"ok": true, "hostEpoch": sh.hub.host_epoch})),
+        "host.describe" => Ok(describe(sh)),
         "session.open" => {
             if session.is_some() {
                 return Err(RpcError::new(
@@ -952,7 +1015,7 @@ fn dispatch(
             }
             let (mut granted, mut denied): (Vec<String>, Vec<String>) = requested
                 .into_iter()
-                .partition(|c| !NOT_COMPILED_IN.contains(&c.as_str()) && allowed(c));
+                .partition(|c| !not_compiled_in(c) && allowed(c));
             if let Some(pol) = sh.policy.as_ref().filter(|_| !granted.is_empty()) {
                 let label = p.get("client").and_then(Value::as_str).unwrap_or("unknown");
                 let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();

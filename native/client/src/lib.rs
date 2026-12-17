@@ -123,6 +123,10 @@ impl Client {
         )?;
         Ok(r["session"].as_str().unwrap_or_default().into())
     }
+    /// What this exact host build serves: groups, capabilities, methods (`host.describe`).
+    pub fn describe(&mut self) -> Result<Value, ClientError> {
+        self.call("host.describe", json!({}))
+    }
     pub fn targets(&mut self) -> Result<Vec<TargetInfo>, ClientError> {
         serde_json::from_value(self.call("targets.list", json!({}))?["targets"].clone())
             .map_err(|e| ClientError::Protocol(e.to_string()))

@@ -1,0 +1,69 @@
+# Single source for capability groups (design doc 19, section 4). core/src/registry.rs mirrors this table and a test
+# fails when they differ. A group is what a build trims (cargo feature), what a host refuses (NOT_COMPILED_IN is derived
+# from it) and what `host.describe` reports. Profiles list groups, not capabilities.
+# risk: read | observe | act | export | none
+
+[group.core]
+capabilities = ["target.select", "metadata.list"]
+risk = "read"
+
+[group.screen]
+capabilities = ["screen.read"]
+risk = "read"
+
+[group.audio-system]
+capabilities = ["audio.system"]
+cargo_feature = "audio"
+risk = "observe"
+
+[group.audio-mic]
+capabilities = ["audio.mic"]
+risk = "observe"
+
+[group.audio-playback]
+capabilities = ["audio.playback"]
+risk = "act"
+
+[group.camera]
+capabilities = ["camera.read"]
+risk = "observe"
+
+[group.input-observe]
+capabilities = ["input.observe", "input.grab"]
+risk = "observe"
+
+[group.input-control]
+capabilities = ["input.control"]
+risk = "act"
+
+[group.ui-tree]
+capabilities = ["ui.read"]
+risk = "read"
+
+[group.ui-act]
+capabilities = ["ui.act"]
+risk = "act"
+
+[group.window]
+capabilities = ["window.manage"]
+risk = "act"
+
+[group.trajectory]
+capabilities = ["artifact.export"]
+risk = "export"
+
+[group.record]
+capabilities = ["screen.record"]
+risk = "export"
+
+[group.obs]
+capabilities = []
+risk = "export"
+
+[group.cursor]
+capabilities = []
+risk = "none"
+
+[group.mcp]
+capabilities = []
+risk = "none"
