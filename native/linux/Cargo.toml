@@ -1,0 +1,11 @@
+[package]
+name = "monio-native-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Monio native host Linux providers (LS-0 skeleton: empty, Linux-only; compiles to nothing elsewhere)"
+
+# Linux dependencies go in the target table below, never in [dependencies], so that the crate
+# pulls nothing on macOS or Windows (MF-11 rule 3). LS-0 adds none.
+[target.'cfg(target_os = "linux")'.dependencies]
