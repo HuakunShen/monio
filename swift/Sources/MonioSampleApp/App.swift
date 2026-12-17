@@ -74,14 +74,18 @@ final class Model: ObservableObject {
     }
     // Optional: when MONIO_HOST_DIR points at a running `monio-host --helper-jpeg`, its window targets become tracks and
     // this app consumes the host's capture instead of opening its own SCStream (one capture shared with CUA agents).
-    if !hostDir.isEmpty, case let dir = hostDir,
-       let c = try? MonioHostClient.connect(runtimeDir: dir, name: "sample-list") {
-      _ = try? c.openSession()
-      for t in (try? c.targets()) ?? [] {
-        hub.register(HostWindowSource(id: "host:\(t.app)|\(t.title ?? "")", label: "Host: \(t.app)", runtimeDir: dir, match: (t.app, t.title)))
-      }
-      hub.register(HostAudioSource(runtimeDir: dir))  // appears in the audio picker as "Host system audio"
-      c.close()
+    if !hostDir.isEmpty {
+      let dir = hostDir.trimmingCharacters(in: .whitespacesAndNewlines)
+      do {
+        let c = try MonioHostClient.connect(runtimeDir: dir, name: "sample-list")
+        defer { c.close() }
+        _ = try c.openSession()
+        for t in try c.targets() {
+          hub.register(HostWindowSource(id: "host:\(t.app)|\(t.title ?? "")", label: "Host: \(t.app)", runtimeDir: dir, match: (t.app, t.title)))
+        }
+        hub.register(HostAudioSource(runtimeDir: dir))  // appears in the audio picker as "Host system audio"
+        status = ""
+      } catch { status = "host: \(error)" }
     }
     let all = hub.tracks()
     videoTracks = all.filter { $0.kind == .video }; audioTracks = all.filter { $0.kind == .audio }
