@@ -15,6 +15,7 @@ Rule: a capability counts as done on an OS only with its own test on that OS (SI
 | P9 | Native MCP (`monio mcp`, rmcp, stdio + HTTP) over the same host | works once the Rust client can reach the host over the Windows transport | works once P1 host runs capture |
 | P10 | Clients: Rust, `bindings/ts`, Swift | Rust client and TS client over the named pipe | Rust and TS over the unix socket |
 | P11 | Real-device evidence: camera+mic 30 s, host-shared window through OBS, +2 ms median | none yet | none yet (real X/XWayland/portal runs are BLOCKED) |
+| P12 | Host restart and versions (protocol 0.2): random `hostId` per process, host-scoped ids refused by a later host as `stopped`/`hostRestarted`, `protocolVersion`/`minClientVersion` checked at `session.open`, MCP never re-binds (`host/tests/restart_*.rs`, SIMULATED provider, real processes) | same protocol over the named pipe; the same `restart_*` tests must pass on Windows | same protocol; the same `restart_*` tests must pass on Linux |
 
 ## Decision recorded here: the OBS bridge
 The bridge is only a loopback HTTP+WebSocket server plus a browser-source page, so it should not be re-written in Swift/C#/C++ per OS. Proposal: port it once to Rust in `native/` (feature `obs`), used by the host on every OS; keep the Swift one until the Rust one passes the same OBS demo checks. Needs owner-visible review before the Swift one is removed.

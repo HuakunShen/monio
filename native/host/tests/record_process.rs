@@ -107,10 +107,13 @@ fn sigkill_mid_recording_leaves_a_partial_the_next_host_lists_and_keeps() {
         (e.code, e.reason.as_deref()),
         (ErrorCode::Unsupported, Some("notSupported"))
     );
+    // The id was minted by host #1: host #2 refuses it typed (`stopped` + `hostRestarted`, goal item C), never
+    // acts on it and never answers a bare notFound for it.
     for m in ["record.release", "record.discard", "record.stop"] {
+        let e = rpc_err(c.call(m, json!({"recordingId": id})));
         assert_eq!(
-            rpc_err(c.call(m, json!({"recordingId": id}))).code,
-            ErrorCode::NotFound,
+            (e.code, e.reason.as_deref()),
+            (ErrorCode::Stopped, Some("hostRestarted")),
             "{m}"
         );
     }

@@ -748,7 +748,9 @@ impl RecorderProvider for SyntheticRecorder {
                 event: "start",
             });
         }
-        let id = format!("{:016x}", self.next);
+        // Random, not the counter: a restarted host must never mint the id (and `<id>.partial` dir) of a
+        // recording an earlier host process left in the same directory.
+        let id = crate::protocol::random_hex(8);
         self.next += 1;
         let handle = RecorderHandle {
             partial_dir: partial_dir(&spec.output_dir, &id),
