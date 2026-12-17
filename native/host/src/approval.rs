@@ -71,8 +71,8 @@ pub fn command_policy_with(
             return vec![];
         }
         let _one_at_a_time = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _slot = Slot(waiting.clone()); // released on every path, including a panic in run_once
         let result = run_once(&approver, &key, requested, timeout);
-        waiting.fetch_sub(1, Ordering::SeqCst);
         if result.is_empty() {
             let mut d = denied_at.lock().unwrap_or_else(|e| e.into_inner());
             if d.len() > 256 {
@@ -82,6 +82,14 @@ pub fn command_policy_with(
         }
         result
     })
+}
+
+/// Releases one waiting slot when dropped.
+struct Slot(Arc<AtomicUsize>);
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn run_once(
