@@ -151,7 +151,11 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                     .filter(|(g, _)| *g == fgen)
                     .map(|(_, s)| s.clone());
                 let Some(sink) = sink else {
-                    last.remove(&id); // no live registration for this window: drop its cached picture
+                    // No live registration for this generation: drop its cache, but never a NEWER
+                    // generation's entry (a straggler from an old stream must not reset the sequence).
+                    if last.get(&id).is_some_and(|l| l.0 == fgen) {
+                        last.remove(&id);
+                    }
                     continue;
                 };
                 let (size, body) = if is_idle {
