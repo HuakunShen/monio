@@ -66,6 +66,10 @@ let package = Package(
     .executable(name: "monio-design-gallery", targets: ["MonioDesignGallery"]),
     // Monio Studio: the full reference app on DesignKit and PermissionKit (J-1). MonioSampleApp stays as it was.
     .executable(name: "monio-studio", targets: ["MonioStudio"]),
+    // Recording (R3): manifest v1 (pure Codable) and the AVFoundation writer; the kill probe backs the crash-recovery tests.
+    .library(name: "MonioRecordManifest", targets: ["MonioRecordManifest"]),
+    .library(name: "MonioRecorder", targets: ["MonioRecorder"]),
+    .executable(name: "monio-recorder-kill-probe", targets: ["MonioRecorderKillProbe"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -117,5 +121,10 @@ let package = Package(
     .testTarget(name: "MonioDesignKitTests", dependencies: ["MonioDesignKit"]),
     .executableTarget(name: "MonioStudio", dependencies: ["MonioDesignKit", "MonioPermissionKit", "MonioPermissionGuide", "MonioPicker", "MonioPickerUI", "MonioHostClient", "MonioHostSource", "MonioMediaCore", "MonioOBSBridge", "MonioOBSControl", "MonioMic", "MonioCamera", "MonioScreenTrack", "MonioSystemAudio", "MonioCapture"], exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioStudioTests", dependencies: ["MonioStudio"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .target(name: "MonioRecordManifest"),
+    .target(name: "MonioRecorder", dependencies: ["MonioRecordManifest"], exclude: ["README.md", "FRAGMENT-RESULTS.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .executableTarget(name: "MonioRecorderKillProbe", dependencies: ["MonioRecorder"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(name: "MonioRecordManifestTests", dependencies: ["MonioRecordManifest"], resources: [.copy("Fixtures")]),
+    .testTarget(name: "MonioRecorderTests", dependencies: ["MonioRecorder", "MonioRecordManifest", "MonioRecorderKillProbe"], swiftSettings: [.swiftLanguageMode(.v5)]),
   ]
 )
