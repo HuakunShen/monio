@@ -26,6 +26,8 @@ func emit(_ header: [String: Any], payload: Data? = nil) {
 // `--full`: full-resolution frames (no downscale), for the host's data channel. Default keeps the
 // control-channel limit.
 let full = CommandLine.arguments.contains("--full")
+// `--jpeg`: JPEG frames (q 0.7) instead of PNG; far cheaper for live media. The host reports format image/jpeg.
+let jpeg = CommandLine.arguments.contains("--jpeg")
 let maxBytes = full ? 24_000_000 : 150_000
 let ctx = CIContext()
 func png(_ buf: CVPixelBuffer) -> (Data, Int, Int)? {
@@ -33,8 +35,10 @@ func png(_ buf: CVPixelBuffer) -> (Data, Int, Int)? {
   var scale = full ? 1.0 : min(1.0, 960.0 / Double(max(Int(ci.extent.width), 1)))
   for _ in 0..<6 {
     let img = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-    if let d = ctx.pngRepresentation(of: img, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!),
-      d.count <= maxBytes
+    let enc: Data? = jpeg
+      ? ctx.jpegRepresentation(of: img, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.7])
+      : ctx.pngRepresentation(of: img, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+    if let d = enc, d.count <= maxBytes
     {
       return (d, Int(img.extent.width), Int(img.extent.height))
     }

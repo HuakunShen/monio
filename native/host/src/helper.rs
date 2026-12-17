@@ -38,6 +38,7 @@ struct Inner {
 }
 
 pub struct HelperProvider {
+    jpeg: bool,
     inner: Arc<Inner>,
     child: Mutex<Child>,
 }
@@ -48,6 +49,7 @@ impl HelperProvider {
     }
     /// `args` go to the helper, e.g. `--full` for full-resolution frames (data channel only).
     pub fn spawn_with(helper: &Path, args: &[&str]) -> std::io::Result<Self> {
+        let jpeg = args.contains(&"--jpeg");
         let mut child = Command::new(helper)
             .args(args)
             .stdin(Stdio::piped())
@@ -79,6 +81,7 @@ impl HelperProvider {
         let i2 = inner.clone();
         std::thread::spawn(move || read_loop(i2, stdout));
         Ok(Self {
+            jpeg,
             inner,
             child: Mutex::new(child),
         })
@@ -267,7 +270,7 @@ impl Provider for HelperProvider {
         false
     }
     fn payload_format(&self) -> &'static str {
-        "image/png"
+        if self.jpeg { "image/jpeg" } else { "image/png" }
     }
     fn check_permission(&self, capability: &str) -> Option<Status> {
         let cap: String = capability.chars().take(64).collect();
