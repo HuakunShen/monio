@@ -71,3 +71,9 @@ Verified with the real helper: `monio read 0` returned a valid 960x540 JPEG (10 
 
 ## Host step 3 done: Swift client + HostWindowSource (2026-12-17)
 `MonioHostClient` (Foundation + CryptoKit, unix socket, 4-byte BE framing, private-endpoint check, challenge/hello HMAC handshake with constant-time hostProof compare, targets/pick/subscribe/data.attach/data.read) and `MonioHostSource.HostWindowSource: MediaSource` (needs `monio-host --helper-jpeg`; PNG converted via ImageIO; denial maps to `MediaError.permissionDenied`; it only asks the host to `targets.pick`, never approves). XCTest against the real `monio-host --synthetic`: 3 increasing-seq non-empty frames, wrong token refused, non-image synthetic payloads dropped (SIMULATED). Against the real capture helper (`--helper-jpeg`, REAL): 19 JPEG frames in 3 s, 960x540, ~10 KB, valid JPEG magic. Not done: audio, and the Sample still opens its own SCStream (step 4).
+
+## Host step 4: Sample/bridge consume the host's capture (2026-12-17)
+`monio-obs-demo --host-dir <runtime-dir>` and the Sample (env `MONIO_HOST_DIR`) register the host's targets as tracks (`HostWindowSource`). Verified REAL: with
+`monio-host --helper ... --helper-jpeg` running, `DEMO_ARGS="--host-dir RT" node native/scripts/obs-bridge-check.mjs` PASS (16 real JPEG frames of a real window through
+host -> Swift client -> MediaHub -> bridge -> WebSocket; audio in that run was the synthetic tone). So the same SCStream now serves the host's clients and the OBS bridge.
+Still open: audio chunks through the host (step 2), Sample UI picker for host targets without the env var.

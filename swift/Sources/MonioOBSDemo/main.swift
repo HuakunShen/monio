@@ -4,6 +4,8 @@
 // Default is the synthetic pattern + tone (SIMULATED). --window / --system-audio use real capture (need Screen Recording).
 import Foundation
 import MonioCapture
+import MonioHostClient
+import MonioHostSource
 import MonioMediaCore
 import MonioOBSBridge
 import MonioOBSControl
@@ -27,6 +29,10 @@ Task {
         hub.register(WindowSource(window: w)); vid = "window:\(w.windowID)"; log("window: \(w.app) / \(w.title)")
       } else { log("no matching window") }
     } catch { log("window list failed: \(error)") }
+  }
+  // --host-dir <runtime-dir>: consume the first target of a running `monio-host --helper-jpeg` (shared capture).
+  if let i = args.firstIndex(of: "--host-dir"), i + 1 < args.count {
+    hub.register(HostWindowSource(id: "host-window", label: "Host window", runtimeDir: args[i + 1])); vid = "host-window"
   }
   if args.contains("--system-audio") { aud = "system-audio" }
   do { try server.start() } catch { log("server: \(error)"); exit(1) }
