@@ -43,6 +43,9 @@ risk = "act"
 
 [group.ui-tree]
 capabilities = ["ui.read"]
+cargo_feature = "ui-tree"
+rpc_methods = ["ui.snapshot", "ui.element"]
+mcp_tools = ["monio_get_window_state"]
 risk = "read"
 
 [group.ui-act]

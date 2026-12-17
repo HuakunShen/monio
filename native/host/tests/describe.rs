@@ -64,7 +64,10 @@ fn describe_lists_every_group_and_refuses_what_is_not_compiled_in() {
     };
     assert_eq!(state("screen"), "available");
     assert_eq!(state("camera"), "notCompiledIn");
-    assert_eq!(state("ui-tree"), "notCompiledIn");
+    // Default build compiles `window` and `ui-tree`; `--synthetic` supplies their SIMULATED providers.
+    let built = |on: bool| if on { "available" } else { "notCompiledIn" };
+    assert_eq!(state("ui-tree"), built(cfg!(feature = "ui-tree")));
+    assert_eq!(state("window"), built(cfg!(feature = "window")));
     assert_eq!(state("input-control"), "notCompiledIn");
     let methods: Vec<&str> = d["methods"]
         .as_array()
@@ -93,9 +96,15 @@ fn describe_lists_every_group_and_refuses_what_is_not_compiled_in() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(granted, ["screen.read"], "session.open result: {r}");
-    for c in ["camera.read", "ui.read", "input.control"] {
+    let want: &[&str] = if cfg!(feature = "ui-tree") {
+        &["screen.read", "ui.read"]
+    } else {
+        &["screen.read"]
+    };
+    assert_eq!(granted, want, "session.open result: {r}");
+    for c in ["camera.read", "input.control"] {
         assert!(denied.contains(&c), "{c} must be denied, got {r}");
+        assert_eq!(r["deniedReasons"][c], "notCompiledIn");
     }
     let _: Value = r;
     let _ = host.kill();

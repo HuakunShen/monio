@@ -211,3 +211,68 @@ mod window {
         }
     }
 }
+
+#[cfg(feature = "ui-tree")]
+pub use uitree::HelperUiTree;
+
+#[cfg(feature = "ui-tree")]
+mod uitree {
+    use super::LineHelper;
+    use monio_native_core::error::RpcError;
+    use monio_native_core::uitree::{UiElement, UiLimits, UiTree, UiTreeProvider};
+    use serde_json::{Value, json};
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// REAL macOS accessibility tree through `monio-ui-tree-helper` (AXUIElement). The helper checks
+    /// `AXIsProcessTrusted()` (never prompts) and answers `consentNeeded` without the Accessibility grant.
+    pub struct HelperUiTree(LineHelper);
+    impl HelperUiTree {
+        pub fn spawn(path: &Path) -> std::io::Result<Self> {
+            LineHelper::spawn(path, "ui.snapshot").map(Self)
+        }
+    }
+    impl UiTreeProvider for HelperUiTree {
+        fn name(&self) -> &'static str {
+            "ax"
+        }
+        fn is_simulated(&self) -> bool {
+            false
+        }
+        fn snapshot(&self, window_id: &str, l: UiLimits) -> Result<UiTree, RpcError> {
+            let v = self.0.call(
+                "snapshot",
+                json!({"window": window_id, "maxDepth": l.max_depth, "maxElements": l.max_elements}),
+                Duration::from_secs(8),
+            )?;
+            let s = |e: &Value, k: &str| e[k].as_str().map(|x| x.chars().take(1024).collect());
+            let elements = v["elements"]
+                .as_array()
+                .map(|a| a.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .take(l.max_elements)
+                .map(|e| {
+                    let f = |i: usize| e["frame"][i].as_f64().unwrap_or(0.0);
+                    UiElement {
+                        depth: e["depth"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
+                        role: e["role"]
+                            .as_str()
+                            .unwrap_or("AXUnknown")
+                            .chars()
+                            .take(64)
+                            .collect(),
+                        label: s(e, "label"),
+                        value: s(e, "value"),
+                        frame: [f(0), f(1), f(2), f(3)],
+                        actionable: e["actionable"].as_bool().unwrap_or(false),
+                    }
+                })
+                .collect();
+            Ok(UiTree {
+                elements,
+                truncated: v["truncated"].as_bool().unwrap_or(true),
+            })
+        }
+    }
+}

@@ -1,6 +1,7 @@
 //! monio-host: sidecar. Usage:
 //!   monio-host --runtime-dir DIR [--synthetic] [--approve none|all|App1,App2] [--grant cap,cap] [--require-challenge]
 //!   [--window-helper PATH]  group `window`: REAL window list via swift `monio-window-helper` (with `--helper`)
+//!   [--ui-tree-helper PATH] group `ui-tree`: REAL accessibility snapshots via swift `monio-ui-tree-helper`
 //! `--synthetic` uses SIMULATED providers for capture and for every compiled desktop-control group.
 //! A desktop-control flag for a group this build lacks exits with an error (never ignored).
 use monio_native_core::capture::SyntheticProvider;
@@ -18,6 +19,7 @@ fn main() {
     let mut helper_full = false; // full-resolution frames: readable only over the data channel
     let mut token: Option<String> = None;
     let mut window_helper: Option<String> = None;
+    let mut ui_tree_helper: Option<String> = None;
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
         match x.as_str() {
@@ -83,6 +85,13 @@ fn main() {
                     std::process::exit(2);
                 }
                 window_helper = a.next();
+            }
+            "--ui-tree-helper" => {
+                if !cfg!(feature = "ui-tree") {
+                    eprintln!("--ui-tree-helper: group ui-tree is not compiled into this host");
+                    std::process::exit(2);
+                }
+                ui_tree_helper = a.next();
             }
             "--helper-full" => helper_full = true,
             "--helper-jpeg" => helper_jpeg = true,
@@ -158,7 +167,24 @@ fn main() {
             None
         };
     }
-    let _ = &window_helper;
+    #[cfg(feature = "ui-tree")]
+    {
+        use monio_native_core::uitree::{SyntheticUiTree, UiTreeProvider};
+        desktop.ui = if synthetic {
+            Some(std::sync::Arc::new(SyntheticUiTree::lab()) as std::sync::Arc<dyn UiTreeProvider>)
+        } else if let Some(p) = &ui_tree_helper {
+            match monio_native_host::line_helper::HelperUiTree::spawn(std::path::Path::new(p)) {
+                Ok(u) => Some(std::sync::Arc::new(u)),
+                Err(e) => {
+                    eprintln!("cannot start ui-tree helper {p}: {e}");
+                    std::process::exit(3);
+                }
+            }
+        } else {
+            None
+        };
+    }
+    let _ = (&window_helper, &ui_tree_helper);
     match monio_native_host::start_with(
         HostConfig {
             runtime_dir: dir.into(),

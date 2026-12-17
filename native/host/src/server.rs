@@ -37,6 +37,8 @@ pub enum Approve {
 pub struct DesktopBackends {
     #[cfg(feature = "window")]
     pub windows: Option<Arc<dyn monio_native_core::window::WindowProvider>>,
+    #[cfg(feature = "ui-tree")]
+    pub ui: Option<Arc<dyn monio_native_core::uitree::UiTreeProvider>>,
 }
 
 /// State of a capability group in this running host, derived from the group registry (`capabilities.toml`):
@@ -52,6 +54,14 @@ fn group_state(sh: &Shared, id: &str) -> &'static str {
         #[cfg(feature = "window")]
         "window" => {
             if sh.desktop.windows.is_some() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "ui-tree")]
+        "ui-tree" => {
+            if sh.desktop.ui.is_some() {
                 "available"
             } else {
                 "backendUnavailable"
@@ -90,6 +100,13 @@ fn describe(sh: &Shared) -> Value {
                     v["simulated"] = json!(w.is_simulated());
                 }
                 v["detail"] = json!("window.list only; window.manage is not built yet");
+            }
+            #[cfg(feature = "ui-tree")]
+            if g.id == "ui-tree"
+                && let Some(u) = &sh.desktop.ui
+            {
+                v["provider"] = json!(u.name());
+                v["simulated"] = json!(u.is_simulated());
             }
             v
         })
@@ -254,8 +271,10 @@ struct Shared {
     probe: Box<dyn PermissionProbe>,
     conns: AtomicU64,
     counters: Mutex<HashMap<(String, String), u64>>, // simulated fixture state
-    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "window", feature = "ui-tree")), allow(dead_code))]
     desktop: DesktopBackends,
+    #[cfg(feature = "ui-tree")]
+    snapshots: monio_native_core::uitree::SnapshotStore,
 }
 
 fn secure_dir(p: &Path) -> std::io::Result<()> {
@@ -373,6 +392,8 @@ pub fn start_with(
         conns: AtomicU64::new(0),
         counters: Mutex::new(HashMap::new()),
         desktop,
+        #[cfg(feature = "ui-tree")]
+        snapshots: Default::default(),
     });
     let shared_for_host = shared.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -514,6 +535,13 @@ fn stop_now(sh: &Arc<Shared>, s: &Arc<Session>) {
     }
 }
 
+/// A session ended: drop it and everything bound to it (snapshots and their element tokens).
+fn forget_session(sh: &Shared, id: &str) {
+    sh.sessions.lock().unwrap().remove(id);
+    #[cfg(feature = "ui-tree")]
+    sh.snapshots.forget_session(id);
+}
+
 struct Req {
     id: Value,
     method: String,
@@ -629,7 +657,7 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
     }
     if let Some(s) = slot.lock().unwrap().take().or(session) {
         stop_now(sh, &s);
-        sh.sessions.lock().unwrap().remove(&s.id);
+        forget_session(sh, &s.id);
     }
 }
 
@@ -1128,7 +1156,7 @@ fn dispatch(
                 ));
             }
             stop_now(sh, &s);
-            sh.sessions.lock().unwrap().remove(&s.id);
+            forget_session(sh, &s.id);
             *session = None;
             Ok(json!({"closed": true}))
         }
@@ -1498,6 +1526,95 @@ fn dispatch(
                 })
                 .collect();
             Ok(json!({"windows": v, "provider": wp.name(), "simulated": wp.is_simulated()}))
+        }
+        #[cfg(feature = "ui-tree")]
+        "ui.snapshot" => {
+            use monio_native_core::uitree::{UiLimits, enforce, parents};
+            let s = need_session(session)?;
+            require(&s, "ui.read", "ui.snapshot")?;
+            let stopped = || RpcError::new(ErrorCode::Stopped, "ui.snapshot", "session stopped");
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(stopped());
+            }
+            let r = TargetRef(param(&p, "target")?.into());
+            // Same approval model as capture: the window must be approved for THIS session. Refuse, never prompt.
+            if !s.approved.lock().unwrap().contains(&r) {
+                return Err(RpcError::new(
+                    ErrorCode::NotAuthorized,
+                    "ui.snapshot",
+                    "window not approved for this session",
+                )
+                .next("targets.pick"));
+            }
+            let d = sh.hub.resolve(&s.id, &r)?;
+            let up = sh.desktop.ui.as_ref().ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::Unsupported,
+                    "ui.snapshot",
+                    "no accessibility provider in this host",
+                )
+                .reason("backendUnavailable")
+            })?;
+            let limits = UiLimits::clamp(
+                p.get("maxDepth").and_then(Value::as_u64),
+                p.get("maxElements").and_then(Value::as_u64),
+            );
+            let tree = enforce(up.snapshot(&d.id, limits)?, limits);
+            // Stop wins; a window closed or replaced while we read it gives staleTarget, not its old tree.
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(stopped());
+            }
+            sh.hub.resolve(&s.id, &r)?;
+            let par = parents(&tree.elements);
+            let (sid, replaced) = sh.snapshots.insert(&s.id, &r.0, tree.elements.clone());
+            let els: Vec<Value> = tree
+                .elements
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    json!({"elementToken": format!("{sid}:{i}"), "index": i, "parent": par[i], "depth": e.depth,
+                        "role": e.role, "label": e.label, "value": e.value,
+                        "frame": {"x": e.frame[0], "y": e.frame[1], "w": e.frame[2], "h": e.frame[3]},
+                        "actionable": e.actionable})
+                })
+                .collect();
+            Ok(
+                json!({"snapshot": sid, "target": r.0, "windowId": d.id, "app": d.app, "title": d.title,
+                "elements": els, "truncated": tree.truncated, "replaced": replaced,
+                "limits": {"maxDepth": limits.max_depth, "maxElements": limits.max_elements},
+                "provider": up.name(), "simulated": up.is_simulated()}),
+            )
+        }
+        #[cfg(feature = "ui-tree")]
+        "ui.element" => {
+            // Resolve one element token of this session (what `ui-act` will act on). Read-only.
+            let s = need_session(session)?;
+            require(&s, "ui.read", "ui.element")?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(RpcError::new(
+                    ErrorCode::Stopped,
+                    "ui.element",
+                    "session stopped",
+                ));
+            }
+            let tok = param(&p, "elementToken")?;
+            let (target, i, e) = sh.snapshots.resolve(&s.id, tok)?;
+            let r = TargetRef(target);
+            if !s.approved.lock().unwrap().contains(&r) {
+                return Err(RpcError::new(
+                    ErrorCode::NotAuthorized,
+                    "ui.element",
+                    "window not approved for this session",
+                )
+                .next("targets.pick"));
+            }
+            sh.hub.resolve(&s.id, &r)?; // window gone or replaced: staleTarget
+            Ok(
+                json!({"elementToken": tok, "index": i, "target": r.0, "depth": e.depth, "role": e.role,
+                "label": e.label, "value": e.value,
+                "frame": {"x": e.frame[0], "y": e.frame[1], "w": e.frame[2], "h": e.frame[3]},
+                "actionable": e.actionable}),
+            )
         }
         _ => Err(match monio_native_core::registry::group_of_method(method) {
             // A known method of a group this build lacks: say which kind of "missing" it is.

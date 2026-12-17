@@ -4,7 +4,7 @@
 //! `--no-default-features` builds the small CLI without tokio/rmcp.
 //!
 //! Read-only by construction: the tools are `monio_describe`, `monio_list_targets`, `monio_read_frame` and, per
-//! compiled group, `monio_list_windows` (`window`). There is no input injection, camera, microphone, recording or
+//! compiled group, `monio_list_windows` (`window`) and `monio_get_window_state` (`ui-tree`). There is no input injection, camera, microphone, recording or
 //! OBS tool here, and the session only asks for the capabilities of the selected tools; whatever the host refuses
 //! stays refused (a host without a group answers `unsupported` + reason `notCompiledIn`). The HTTP transport binds 127.0.0.1, requires a random
 //! bearer token (printed once on stderr), rejects any request that carries an `Origin` header (the SDK's origin
@@ -79,6 +79,10 @@ impl Server {
         #[cfg(feature = "window")]
         {
             router += Self::window_router();
+        }
+        #[cfg(feature = "ui-tree")]
+        {
+            router += Self::ui_tree_router();
         }
         Self {
             inner: Arc::new(Inner {
@@ -187,6 +191,45 @@ impl Server {
     }
 }
 
+#[cfg(feature = "ui-tree")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WindowStateArgs {
+    /// target id of the window (from monio_list_targets or monio_list_windows)
+    target: String,
+    /// deepest level returned (0 = the window only; default 32, max 64)
+    #[serde(default, rename = "maxDepth")]
+    max_depth: Option<u64>,
+    /// most elements returned (default 500, max 2000)
+    #[serde(default, rename = "maxElements")]
+    max_elements: Option<u64>,
+}
+
+#[cfg(feature = "ui-tree")]
+#[tool_router(router = ui_tree_router)]
+impl Server {
+    #[tool(
+        description = "Accessibility tree of one approved window as a new snapshot: role, label, value, frame and actionable flag per element, each with an elementToken `<snapshotId>:<n>`. A new snapshot of the window replaces the previous one; tokens of a replaced snapshot are refused as stale."
+    )]
+    async fn monio_get_window_state(
+        &self,
+        Parameters(a): Parameters<WindowStateArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        json_tool(self.inner.clone(), move |c| {
+            let t = TargetRef(a.target);
+            c.pick(&t).map_err(|e| e.to_string())?;
+            let mut p = serde_json::json!({"target": t.0});
+            if let Some(d) = a.max_depth {
+                p["maxDepth"] = d.into();
+            }
+            if let Some(n) = a.max_elements {
+                p["maxElements"] = n.into();
+            }
+            c.call("ui.snapshot", p).map_err(|e| e.to_string())
+        })
+        .await
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
@@ -220,6 +263,10 @@ const BASE_TOOLS: &[ToolEntry] = &[
 const WINDOW_TOOLS: &[ToolEntry] = &[("monio_list_windows", "window", &["window.list"])];
 #[cfg(not(feature = "window"))]
 const WINDOW_TOOLS: &[ToolEntry] = &[];
+#[cfg(feature = "ui-tree")]
+const UI_TREE_TOOLS: &[ToolEntry] = &[("monio_get_window_state", "ui-tree", &["ui.read"])];
+#[cfg(not(feature = "ui-tree"))]
+const UI_TREE_TOOLS: &[ToolEntry] = &[];
 
 /// Groups whose tools are compiled into this build.
 pub const COMPILED_GROUPS: &[&str] = &[
@@ -227,10 +274,12 @@ pub const COMPILED_GROUPS: &[&str] = &[
     "screen",
     #[cfg(feature = "window")]
     "window",
+    #[cfg(feature = "ui-tree")]
+    "ui-tree",
 ];
 
 pub fn tools() -> impl Iterator<Item = &'static ToolEntry> {
-    BASE_TOOLS.iter().chain(WINDOW_TOOLS)
+    BASE_TOOLS.iter().chain(WINDOW_TOOLS).chain(UI_TREE_TOOLS)
 }
 
 /// Session request for a tool selection: listing and choosing targets, plus each selected tool's capabilities.
