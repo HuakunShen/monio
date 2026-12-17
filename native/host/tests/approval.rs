@@ -179,3 +179,53 @@ fn prompts_are_serialized_one_at_a_time() {
     drop(h);
     let _ = std::fs::remove_dir_all(&w);
 }
+
+#[test]
+fn denial_starts_a_cooldown_and_the_waiting_queue_is_capped() {
+    let w = work("cool");
+    let log = w.join("calls.log");
+    // Denies after a delay; every real invocation is logged.
+    let a = script(
+        &w,
+        &format!("echo x >> {}; sleep 0.3; exit 1", log.display()),
+    );
+    let h = host(&w, &a, Duration::from_secs(5));
+    assert!(granted(&open(&w, "spam", &["screen.read"])).is_empty());
+    let calls = || std::fs::read_to_string(&log).unwrap().lines().count();
+    assert_eq!(calls(), 1);
+    // same label again inside the cooldown: denied at once, no new dialog
+    let t0 = Instant::now();
+    assert!(granted(&open(&w, "spam", &["screen.read"])).is_empty());
+    assert!(
+        t0.elapsed() < Duration::from_millis(250),
+        "no dialog during the cooldown"
+    );
+    assert_eq!(calls(), 1);
+    // a different label still gets its dialog
+    assert!(granted(&open(&w, "other", &["screen.read"])).is_empty());
+    assert_eq!(calls(), 2);
+    drop(h);
+    // queue cap: 8 distinct labels at once; at most 1 running + 4 waiting are served, the rest denied unprompted
+    let a = script(
+        &w,
+        &format!(
+            "echo y >> {}; sleep 0.5; echo '{{\"allow\":[\"screen.read\"]}}'",
+            log.display()
+        ),
+    );
+    let _ = std::fs::remove_file(&log);
+    let h = host(&w, &a, Duration::from_secs(10));
+    let ts: Vec<_> = (0..8)
+        .map(|i| {
+            let w2 = w.clone();
+            std::thread::spawn(move || {
+                granted(&open(&w2, &format!("c{i}"), &["screen.read"])).len()
+            })
+        })
+        .collect();
+    let allowed: usize = ts.into_iter().map(|t| t.join().unwrap()).sum();
+    assert!(allowed <= 4 && allowed >= 1, "served {allowed}");
+    assert!(std::fs::read_to_string(&log).unwrap().lines().count() <= 4);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&w);
+}

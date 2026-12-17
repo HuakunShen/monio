@@ -6,10 +6,12 @@
 //! it is stripped of control characters and truncated before the approver sees it, and it is passed as an
 //! argument, never through a shell.
 use crate::server::SessionPolicy;
+use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -32,16 +34,65 @@ pub fn sanitize_label(l: &str) -> String {
 /// Build a `SessionPolicy` that asks `approver`. One prompt at a time (prompts are serialized so a client
 /// cannot stack dialogs); `timeout` bounds how long a session open can be held by the user's answer.
 pub fn command_policy(approver: PathBuf, timeout: Duration) -> SessionPolicy {
+    command_policy_with(approver, timeout, Duration::from_secs(30))
+}
+
+/// Max opens waiting for the dialog gate; more are denied at once (no queue of dialogs behind one client).
+const MAX_WAITING: usize = 4;
+
+/// Like `command_policy`, with the cooldown after a denial: the same label gets no new dialog for `cooldown`
+/// (denied at once), so a client cannot re-prompt every few seconds. The label is self-declared, so this limits
+/// annoyance only; the host-wide queue cap is what bounds starvation.
+pub fn command_policy_with(
+    approver: PathBuf,
+    timeout: Duration,
+    cooldown: Duration,
+) -> SessionPolicy {
     let gate = Arc::new(Mutex::new(()));
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let denied_at: Arc<Mutex<HashMap<String, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
     // A relative path would resolve through PATH; refuse it (deny everything).
     let absolute = approver.is_absolute();
     Arc::new(move |label: &str, requested: &[String]| -> Vec<String> {
         if !absolute {
             return vec![];
         }
+        let key = sanitize_label(label);
+        if let Some(t) = denied_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            && t.elapsed() < cooldown
+        {
+            return vec![];
+        }
+        if waiting.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING {
+            waiting.fetch_sub(1, Ordering::SeqCst);
+            return vec![];
+        }
         let _one_at_a_time = gate.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(mut child) = Command::new(&approver)
-            .arg(sanitize_label(label))
+        let result = run_once(&approver, &key, requested, timeout);
+        waiting.fetch_sub(1, Ordering::SeqCst);
+        if result.is_empty() {
+            let mut d = denied_at.lock().unwrap_or_else(|e| e.into_inner());
+            if d.len() > 256 {
+                d.retain(|_, t| t.elapsed() < cooldown);
+            }
+            d.insert(key, Instant::now());
+        }
+        result
+    })
+}
+
+fn run_once(
+    approver: &std::path::Path,
+    label: &str,
+    requested: &[String],
+    timeout: Duration,
+) -> Vec<String> {
+    {
+        let Ok(mut child) = Command::new(approver)
+            .arg(label)
             .args(requested)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -88,5 +139,5 @@ pub fn command_policy(approver: PathBuf, timeout: Duration) -> SessionPolicy {
                     .collect()
             })
             .unwrap_or_default()
-    })
+    }
 }
