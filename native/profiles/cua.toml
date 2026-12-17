@@ -1,0 +1,11 @@
+# One source of truth for a distribution profile (doc 16). scripts/profile-check.sh reads it and fails when a built artifact contradicts it.
+id = "cua"
+cargo_features = []                # monio-native-host --no-default-features
+swift_products = ["monio-capture-helper", "monio-demo-app", "monio-approver"]
+app_bundle = "MonioDemo.app"
+deny = ["camera", "audio-mic", "audio-system", "recorder", "obs", "listener"]
+# Markers that must be absent from every product above (nm + strings), and Info.plist keys that must be absent.
+deny_markers = ["MonioMediaCore", "MonioMic", "MonioCamera", "MonioSystemAudio", "MonioOBSBridge", "MonioScreenTrack", "AVCaptureDeviceInput", "AVCaptureVideoDataOutput", "AVAudioEngine", "NWListener"]
+deny_plist_keys = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription", "NSAudioCaptureUsageDescription"]
+# A host built with these features must refuse these capabilities even when --grant passes them.
+refused_capabilities = ["audio.system"]
