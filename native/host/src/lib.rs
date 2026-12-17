@@ -8,8 +8,12 @@ pub mod helper;
 pub mod line_helper;
 pub mod parent_watch;
 pub mod peer;
+#[cfg(feature = "record")]
+pub mod record;
 pub mod server;
 pub use peer::PeerInfo;
+#[cfg(feature = "record")]
+pub use record::{RecordConfig, SharedRecorder};
 pub use server::{
     Approve, DesktopBackends, HostConfig, RunningHost, SessionPolicy, start, start_with,
 };

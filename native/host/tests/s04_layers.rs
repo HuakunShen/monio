@@ -47,6 +47,12 @@ fn compiled(id: &str) -> bool {
     }
 }
 
+/// With feature `record` the group's availability depends on host-owner setup (provider, recordings dir,
+/// indicator) that these `--synthetic` hosts do not have; `record_*.rs` covers its layers instead.
+fn skipped(id: &str) -> bool {
+    id == "record" && cfg!(feature = "record")
+}
+
 fn row_method(id: &str) -> Option<&'static str> {
     ROWS.iter().find(|r| r.0 == id).and_then(|r| r.1)
 }
@@ -103,7 +109,7 @@ fn describe_reports_each_group_its_methods_and_its_capabilities_truthfully() {
     let h = host_all_granted();
     let d = client(&h, "s04-describe").describe().unwrap();
     let methods = strings(&d["methods"]);
-    for g in GROUPS {
+    for g in GROUPS.iter().filter(|g| !skipped(g.id)) {
         let on = compiled(g.id);
         let want = if on { "available" } else { "notCompiledIn" };
         assert_eq!(group_state(&d, g.id), want, "describe state of {}", g.id);
@@ -136,7 +142,7 @@ fn describe_reports_each_group_its_methods_and_its_capabilities_truthfully() {
 fn session_open_grants_only_compiled_and_granted_capabilities() {
     let all = host_all_granted();
     let none = start_host("none", &["--synthetic", "--approve", "all"]);
-    for g in GROUPS {
+    for g in GROUPS.iter().filter(|g| !skipped(g.id)) {
         for cap in g.capabilities {
             let on = compiled(g.id);
             // Operator granted everything: compiled groups are granted, the others are denied with a reason.
@@ -268,7 +274,7 @@ fn mcp_tool_list_is_the_compiled_default_set_plus_what_is_named() {
     assert_eq!(got, want, "--tools with every compiled tool");
 
     // A tool of a group this build lacks is an unknown name: the launch fails, it is never silently served.
-    for g in GROUPS.iter().filter(|g| !compiled(g.id)) {
+    for g in GROUPS.iter().filter(|g| !compiled(g.id) && !skipped(g.id)) {
         for tool in g.mcp_tools {
             let out = std::process::Command::new(&cli)
                 .args([

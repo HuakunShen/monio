@@ -5,6 +5,11 @@
 //!   [--input-helper PATH]   group `input-control`: REAL background input via swift `monio-input-helper`
 //!   [--token-fd N] [--no-parent-watch]: with --token-fd the host exits cleanly when its parent (the embedder)
 //!   dies (unix, polled every 500 ms); --no-parent-watch disables that for debugging.
+//!   group `record` (cargo feature `record`): [--record-provider synthetic] [--recordings-dir ABS_DIR]
+//!   [--record-max-seconds N] [--record-max-bytes N] [--record-min-free-bytes N] [--record-indicator stderr|none].
+//!   These configure the group; none of them starts a recording (only the `record.start` RPC does). The `stderr`
+//!   indicator is for tests and debug builds only; a release build refuses it. The group is available only with a
+//!   provider, a private recordings directory and an indicator.
 //! `--synthetic` uses SIMULATED providers for capture and for every compiled desktop-control group.
 //! A desktop-control flag for a group this build lacks exits with an error (never ignored).
 use monio_native_core::capture::SyntheticProvider;
@@ -28,6 +33,8 @@ fn main() {
     let mut window_helper: Option<String> = None;
     let mut ui_tree_helper: Option<String> = None;
     let mut input_helper: Option<String> = None;
+    #[allow(unused_mut, unused_variables)]
+    let mut rec = RecordFlags::default();
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
         match x.as_str() {
@@ -109,6 +116,18 @@ fn main() {
                     std::process::exit(2);
                 }
                 input_helper = a.next();
+            }
+            "--record-provider"
+            | "--recordings-dir"
+            | "--record-max-seconds"
+            | "--record-max-bytes"
+            | "--record-min-free-bytes"
+            | "--record-indicator" => {
+                if !cfg!(feature = "record") {
+                    eprintln!("{x}: group record is not compiled into this host");
+                    std::process::exit(2);
+                }
+                rec.set(&x, a.next());
             }
             "--helper-full" => helper_full = true,
             "--helper-jpeg" => helper_jpeg = true,
@@ -221,6 +240,10 @@ fn main() {
             None
         };
     }
+    #[cfg(feature = "record")]
+    {
+        desktop.record = Some(rec.into_config());
+    }
     let _ = (&window_helper, &ui_tree_helper, &input_helper);
     match monio_native_host::start_with(
         HostConfig {
@@ -267,6 +290,101 @@ fn main() {
         Err(e) => {
             eprintln!("start failed: {e}");
             std::process::exit(1);
+        }
+    }
+}
+
+/// Group `record` flags. Parsing refuses anything ambiguous (exit 2) instead of guessing.
+#[derive(Default)]
+#[cfg_attr(not(feature = "record"), allow(dead_code))]
+struct RecordFlags {
+    provider: Option<String>,
+    dir: Option<String>,
+    max_seconds: Option<u64>,
+    max_bytes: Option<u64>,
+    min_free: Option<u64>,
+    indicator: Option<String>,
+}
+
+#[cfg_attr(not(feature = "record"), allow(dead_code))]
+impl RecordFlags {
+    fn set(&mut self, flag: &str, v: Option<String>) {
+        let Some(v) = v.filter(|v| !v.is_empty()) else {
+            eprintln!("{flag} needs a value");
+            std::process::exit(2);
+        };
+        let num = |v: &str| -> u64 {
+            // Zero would mean "no limit" to a provider: refused.
+            match v.parse::<u64>() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    eprintln!("{flag} needs a positive integer");
+                    std::process::exit(2);
+                }
+            }
+        };
+        match flag {
+            "--record-provider" if v == "synthetic" => self.provider = Some(v),
+            "--record-provider" => {
+                eprintln!("--record-provider: only `synthetic` (SIMULATED) exists in this build");
+                std::process::exit(2);
+            }
+            "--recordings-dir" if v.starts_with('/') => self.dir = Some(v),
+            "--recordings-dir" => {
+                eprintln!("--recordings-dir needs an ABSOLUTE path");
+                std::process::exit(2);
+            }
+            "--record-max-seconds" => self.max_seconds = Some(num(&v)),
+            "--record-max-bytes" => self.max_bytes = Some(num(&v)),
+            "--record-min-free-bytes" => self.min_free = Some(num(&v)),
+            "--record-indicator" if v == "none" => self.indicator = None,
+            "--record-indicator" if v == "stderr" => {
+                if !cfg!(debug_assertions) {
+                    eprintln!(
+                        "--record-indicator stderr is for tests only and refused in a release build"
+                    );
+                    std::process::exit(2);
+                }
+                self.indicator = Some(v);
+            }
+            _ => {
+                eprintln!("{flag}: expected stderr|none");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    #[cfg(feature = "record")]
+    fn into_config(self) -> monio_native_host::RecordConfig {
+        use monio_native_core::record::{
+            IndicatorHook, RecordLimits, SyntheticRecorder, SystemClock,
+        };
+        use std::sync::{Arc, Mutex};
+        let mut limits = RecordLimits::default();
+        if let Some(n) = self.max_seconds {
+            limits.max_duration_s = n;
+        }
+        if let Some(n) = self.max_bytes {
+            limits.max_bytes = n;
+        }
+        if let Some(n) = self.min_free {
+            limits.min_free_bytes = n;
+        }
+        let clock = Arc::new(SystemClock);
+        let synthetic = self.provider.is_some();
+        monio_native_host::RecordConfig {
+            dir: self.dir.map(std::path::PathBuf::from),
+            limits,
+            indicator: self.indicator.map(|_| {
+                Arc::new(|e| eprintln!("monio-host record-indicator {e:?}")) as IndicatorHook
+            }),
+            provider: synthetic.then(|| {
+                Arc::new(Mutex::new(SyntheticRecorder::new(clock.clone())))
+                    as monio_native_host::SharedRecorder
+            }),
+            provider_name: if synthetic { "synthetic" } else { "none" },
+            simulated: synthetic,
+            clock,
         }
     }
 }
