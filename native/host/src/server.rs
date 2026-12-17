@@ -31,6 +31,13 @@ pub enum Approve {
     Apps(Vec<String>),
 }
 
+/// Capabilities whose backend is not compiled into this build. They are refused at `session.open` even when the
+/// operator passed `--grant` or a policy would allow them (a cut build must not advertise or grant what it lacks).
+#[cfg(feature = "audio")]
+const NOT_COMPILED_IN: &[&str] = &[];
+#[cfg(not(feature = "audio"))]
+const NOT_COMPILED_IN: &[&str] = &["audio.system"];
+
 /// Decides which of the requested capabilities a session may have: `(client label, requested) -> allowed`.
 /// The label is self-declared and untrusted. A panic denies everything (fail closed).
 /// (kernel-observed peer, self-declared client label, capabilities still requested) -> capabilities allowed.
@@ -943,8 +950,9 @@ fn dispatch(
                     "unknown capability",
                 ));
             }
-            let (mut granted, mut denied): (Vec<String>, Vec<String>) =
-                requested.into_iter().partition(|c| allowed(c));
+            let (mut granted, mut denied): (Vec<String>, Vec<String>) = requested
+                .into_iter()
+                .partition(|c| !NOT_COMPILED_IN.contains(&c.as_str()) && allowed(c));
             if let Some(pol) = sh.policy.as_ref().filter(|_| !granted.is_empty()) {
                 let label = p.get("client").and_then(Value::as_str).unwrap_or("unknown");
                 let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
