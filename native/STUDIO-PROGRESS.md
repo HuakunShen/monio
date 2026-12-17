@@ -46,8 +46,10 @@ HostOptions / start_with (VERIFIED by `git grep` on origin/feat/native-windows):
 
 ## 3. Linux (host ufo)
 
-- ssh to ufo: NOT CHECKED. Two attempts were refused by the auto-mode classifier (a hook rewrote the command; the review did not cover the input). The call was not retried after that. Result: `/media/hk/Data2/worktrees/monio-linux` log and status unknown.
-- No origin/feat/native-linux exists (VERIFIED), so the Linux state can only be read on ufo. Status: NOT CHECKED.
+Checked by the lead (read-only ssh, 2026-12-18 early morning), not by the S00 worker (its ssh was refused by the auto-mode classifier):
+- Worktree `/media/hk/Data2/worktrees/monio-linux`, branch `feat/native-linux`, NOT pushed to origin (no such remote head). About 49 commits ahead of `feat/native-host` before the merge; head `2a47f07` merged `origin/feat/native-host` at 23:51 and added Linux peer identity via `SO_PEERCRED` (VERIFIED, `git log`).
+- Done there: session probe (LS-C), fixture windows and test WM (LS-D), host socket published by bind and rename. `native/linux/README.md` says the `x11` backend is still a placeholder and real X/XWayland/portal runs are BLOCKED (VERIFIED, README text).
+- A Claude chat worker was started there on 2026-12-18 with the parity brief (PARITY.md order P1, P2). Its results are not in this record yet.
 
 ## 4. S00..S07 status (conservative; registry names do not prove that a capability works)
 
