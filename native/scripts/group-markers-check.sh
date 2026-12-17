@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # usage: [MONIO_BUILD_DIR=DIR] [CARGO_TARGET_DIR=dev-target] group-markers-check.sh
+# (R4: also checks that only monio-record-helper carries the recorder markers.)
 # Desktop-control trimming check (design 19 §4.4 item 2): a host built WITHOUT the groups `window`, `ui-tree` and
 # `input-control` and the capture helper must not contain their OS symbols or provider code; the read-only helpers
 # (window, ui-tree) must not contain the input ACTION symbols; each group's own artifacts must (positive control, so
@@ -26,9 +27,20 @@ ACT='CGEventPostToPid|AXUIElementPerformAction|AXUIElementSetAttributeValue'
 OS="CGWindowListCopyWindowInfo|AXUIElementCopyAttributeValue|AXUIElementCreateApplication|$ACT"
 CODE='HelperWindows|SyntheticWindows|monio-window-helper|HelperUiTree|SyntheticUiTree|monio-ui-tree-helper|SnapshotStore'
 CODE="$CODE|HelperInput|SyntheticInput|monio-input-helper"
+# Group `record` (R4): the recorder and its helper carry these; no other product may (the cua profile must not contain them).
+REC='MonioRecorder|MonioRecordHelper|AVAssetWriter'
+CODE="$CODE|HelperRecorder|SyntheticRecorder|monio-record-helper"
 deny "$CUT/release/monio-host" "$OS|$CODE" "host --no-default-features"
 deny "$SB/debug/monio-capture-helper" "$OS" "monio-capture-helper"
 deny "$SB/debug/monio-window-helper" "$ACT" "monio-window-helper (no input actions)"
+for h in monio-capture-helper monio-window-helper monio-ui-tree-helper monio-input-helper; do
+  [ -f "$SB/debug/$h" ] && deny "$SB/debug/$h" "$REC" "$h (no recorder symbols)"
+done
+if [ -f "$SB/debug/monio-record-helper" ]; then
+  need "$SB/debug/monio-record-helper" "AVAssetWriter" "monio-record-helper (AVAssetWriter)"
+  need "$SB/debug/monio-record-helper" "MonioRecordHelper|MonioRecorder" "monio-record-helper (module)"
+  deny "$SB/debug/monio-record-helper" "$ACT|CGWindowListCopyWindowInfo|AXUIElementCopyAttributeValue" "monio-record-helper (no input actions or window list)"
+fi
 need "$FULL/debug/monio-host" "HelperWindows" "host default features (window)"
 need "$FULL/debug/monio-host" "HelperInput" "host default features (input-control)"
 need "$SB/debug/monio-window-helper" "CGWindowListCopyWindowInfo" "monio-window-helper"
