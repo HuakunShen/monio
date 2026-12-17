@@ -3,6 +3,7 @@
 //!   [--window-helper PATH]  group `window`: REAL window list via swift `monio-window-helper` (with `--helper`)
 //!   [--ui-tree-helper PATH] group `ui-tree`: REAL accessibility snapshots via swift `monio-ui-tree-helper`
 //!   [--input-helper PATH]   group `input-control`: REAL background input via swift `monio-input-helper`
+//!   [--display-helper PATH] group `display` (cargo feature `display`): REAL display screenshots via swift `monio-display-helper`
 //!   [--token-fd N] [--no-parent-watch]: with --token-fd the host exits cleanly when its parent (the embedder)
 //!   dies (unix, polled every 500 ms); --no-parent-watch disables that for debugging.
 //!   [--exit-when-parent-dies]: the same parent watch WITHOUT a token fd (tests and wrapper scripts); default off.
@@ -57,6 +58,7 @@ fn main() {
     let mut window_helper: Option<String> = None;
     let mut ui_tree_helper: Option<String> = None;
     let mut input_helper: Option<String> = None;
+    let mut display_helper: Option<String> = None;
     #[allow(unused_mut, unused_variables)]
     let mut rec = RecordFlags::default();
     #[allow(unused_mut, unused_variables)]
@@ -143,6 +145,13 @@ fn main() {
                     std::process::exit(2);
                 }
                 input_helper = a.next();
+            }
+            "--display-helper" => {
+                if !cfg!(feature = "display") {
+                    eprintln!("--display-helper: group display is not compiled into this host");
+                    std::process::exit(2);
+                }
+                display_helper = a.next();
             }
             "--record-provider"
             | "--record-helper"
@@ -279,6 +288,24 @@ fn main() {
             None
         };
     }
+    #[cfg(feature = "display")]
+    {
+        use monio_native_core::display::{DisplayProvider, SyntheticDisplays};
+        desktop.display = if synthetic {
+            Some(std::sync::Arc::new(SyntheticDisplays::lab())
+                as std::sync::Arc<dyn DisplayProvider>)
+        } else if let Some(p) = &display_helper {
+            match monio_native_host::line_helper::HelperDisplay::spawn(std::path::Path::new(p)) {
+                Ok(d) => Some(std::sync::Arc::new(d)),
+                Err(e) => {
+                    eprintln!("cannot start display helper {p}: {e}");
+                    std::process::exit(3);
+                }
+            }
+        } else {
+            None
+        };
+    }
     #[cfg(feature = "record")]
     {
         desktop.record = Some(rec.into_config());
@@ -287,7 +314,12 @@ fn main() {
     {
         desktop.trajectory = Some(traj.into_config());
     }
-    let _ = (&window_helper, &ui_tree_helper, &input_helper);
+    let _ = (
+        &window_helper,
+        &ui_tree_helper,
+        &input_helper,
+        &display_helper,
+    );
     match monio_native_host::start_with(
         HostConfig {
             runtime_dir: runtime_dir.clone(),

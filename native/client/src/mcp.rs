@@ -194,6 +194,10 @@ impl Server {
         {
             router += Self::input_router();
         }
+        #[cfg(feature = "display")]
+        {
+            router += Self::display_router();
+        }
         #[cfg(feature = "record")]
         {
             router += Self::record_router();
@@ -530,6 +534,103 @@ async fn session_tool(
     })
 }
 
+/// A refusal of a display tool as the typed JSON text every group tool uses (code and reason, never the message).
+#[cfg(feature = "display")]
+fn display_err(tool: &str, e: ClientError) -> String {
+    let (code, reason) = match e {
+        ClientError::Rpc(r) => (serde_json::json!(r.code), r.reason),
+        _ => (serde_json::json!("internal"), Some("transport".to_string())),
+    };
+    serde_json::json!({"tool": tool, "code": code, "reason": reason}).to_string()
+}
+
+/// Arguments of `monio_screenshot_display`. Closed set. `region` is in display-local PIXELS, top-left origin.
+#[cfg(feature = "display")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ScreenshotArgs {
+    /// display id from monio_list_displays
+    display_id: String,
+    /// optional crop {x,y,w,h} in whole pixels of that display's bitmap, origin top-left; must lie inside the display (never clamped)
+    #[serde(default)]
+    region: Option<serde_json::Value>,
+    /// png (default) or jpeg
+    #[serde(default)]
+    format: Option<String>,
+    /// largest image in bytes (default and maximum 180000: the image travels inline)
+    #[serde(default)]
+    max_bytes: Option<u64>,
+}
+
+#[cfg(feature = "display")]
+#[tool_router(router = display_router)]
+impl Server {
+    #[tool(
+        description = "List the displays: id, primary flag, frame in global points, pixel size, scale and whether this session approved the display. Region coordinates of monio_screenshot_display are pixels of these displays, top-left origin."
+    )]
+    async fn monio_list_displays(&self) -> Result<CallToolResult, ErrorData> {
+        let inner = self.inner.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            inner.with_client(|c| {
+                c.call("display.list", serde_json::json!({}))
+                    .map_err(|e| display_err("monio_list_displays", e))
+            })
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(match r {
+            Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
+            Err(e) => err_result(e),
+        })
+    }
+    #[tool(
+        description = "One-shot screenshot of a whole display or a pixel region of it (group display, capability screen.display.read). The host asks its owner to approve the display; nothing is saved by the host. Returns an image. Refusals are tool errors with code and reason (e.g. consentNeeded/screenRecordingNotGranted, badRequest/regionOutsideDisplay, resourceLimit/maxBytesExceeded)."
+    )]
+    async fn monio_screenshot_display(
+        &self,
+        Parameters(a): Parameters<ScreenshotArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let inner = self.inner.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            inner.with_client(|c| {
+                const T: &str = "monio_screenshot_display";
+                c.call(
+                    "display.pick",
+                    serde_json::json!({"displayId": a.display_id}),
+                )
+                .map_err(|e| display_err(T, e))?;
+                let mut p = serde_json::json!({"displayId": a.display_id});
+                if let Some(r) = a.region {
+                    p["region"] = r;
+                }
+                if let Some(f) = a.format {
+                    p["format"] = f.into();
+                }
+                if let Some(n) = a.max_bytes {
+                    p["maxBytes"] = n.into();
+                }
+                c.call("display.capture", p).map_err(|e| display_err(T, e))
+            })
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(match r {
+            Ok(mut v) => {
+                let data = v
+                    .as_object_mut()
+                    .and_then(|o| o.remove("dataB64"))
+                    .unwrap_or_default();
+                let mime = v["mime"].as_str().unwrap_or("image/png").to_string();
+                CallToolResult::success(vec![
+                    ContentBlock::image(data.as_str().unwrap_or_default().to_string(), mime),
+                    ContentBlock::text(v.to_string()),
+                ])
+            }
+            Err(e) => err_result(e),
+        })
+    }
+}
+
 /// Arguments of `monio_record_start`. Closed set: an unknown field (a path, a directory) is refused by name.
 #[cfg(feature = "record")]
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -802,6 +903,24 @@ const INPUT_TOOLS: &[ToolEntry] = &[
 ];
 #[cfg(not(feature = "input-control"))]
 const INPUT_TOOLS: &[ToolEntry] = &[];
+/// Display tools (G7): compiled with feature `display`, off until named. Reading a display needs `screen.display.read`.
+#[cfg(feature = "display")]
+const DISPLAY_TOOLS: &[ToolEntry] = &[
+    (
+        "monio_list_displays",
+        "display",
+        &["screen.display.read"],
+        false,
+    ),
+    (
+        "monio_screenshot_display",
+        "display",
+        &["screen.display.read"],
+        false,
+    ),
+];
+#[cfg(not(feature = "display"))]
+const DISPLAY_TOOLS: &[ToolEntry] = &[];
 /// Recording tools (R0): compiled with feature `record`, off until named; the host does not serve them yet.
 #[cfg(feature = "record")]
 const RECORD_TOOLS: &[ToolEntry] = &[
@@ -850,6 +969,8 @@ pub const COMPILED_GROUPS: &[&str] = &[
     "ui-tree",
     #[cfg(feature = "input-control")]
     "input-control",
+    #[cfg(feature = "display")]
+    "display",
     #[cfg(feature = "record")]
     "record",
     #[cfg(feature = "trajectory")]
@@ -862,6 +983,7 @@ pub fn tools() -> impl Iterator<Item = &'static ToolEntry> {
         .chain(WINDOW_TOOLS)
         .chain(UI_TREE_TOOLS)
         .chain(INPUT_TOOLS)
+        .chain(DISPLAY_TOOLS)
         .chain(RECORD_TOOLS)
         .chain(TRAJECTORY_TOOLS)
 }

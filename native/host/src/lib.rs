@@ -3,8 +3,15 @@
 //! capture hub. No TCP, no network, no models.
 #![allow(clippy::result_large_err)]
 pub mod approval;
+#[cfg(feature = "display")]
+pub mod display;
 pub mod helper;
-#[cfg(any(feature = "window", feature = "ui-tree", feature = "input-control"))]
+#[cfg(any(
+    feature = "window",
+    feature = "ui-tree",
+    feature = "input-control",
+    feature = "display"
+))]
 pub mod line_helper;
 pub mod parent_watch;
 pub mod peer;

@@ -17,6 +17,8 @@ input-control = []
 # MCP tools of groups `record` and `trajectory`: compiled but off by default; their handlers answer a typed
 # notCompiledIn refusal until the host serves the group (slice R2).
 record = []
+# MCP tools of group `display` (monio_list_displays, monio_screenshot_display): off unless named in --tools.
+display = []
 trajectory = []
 
 [dependencies]
