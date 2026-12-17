@@ -165,3 +165,9 @@ Tried to repoint the existing OBS Browser Source "Monio" at a fresh demo URL and
 - OBS's Properties dialog is not the key window, so background and foreground keystrokes are refused or land on the main OBS window. Use the Sample's "Add to OBS" on a fresh source name (needs obs-websocket on) or remove the old source first, rather than editing the URL by hand.
 - Click coordinates for cua-driver are pixels of the LAST screenshot taken (its size depends on `max_dimension`), not window points.
 The earlier recording was deleted. The source-side result (median -13 ms) above stands; end-to-end through OBS is still unmeasured.
+
+### End-to-end through real OBS (2026-12-17, OBS 33.0.3, SIMULATED sources, GUI-driven): PASS
+Method that worked: OBS WebSocket enabled via Tools menu (own password), old "Monio" source removed in the OBS GUI, `monio-obs-demo --obs-add Scene` created the Browser Source with the live URL (the page connected: moving bar + frame counter, no "reconnecting"), Start/Stop Recording via the OBS buttons (25.6 s, h264 + AAC). Afterwards the WebSocket server was switched off again (port 4455 closed) and the demo stopped.
+Result with `native/scripts/obs-recording-sync.py` (flash strip luma vs 1 kHz click onset in the recorded file): 26 flashes, 26 clicks, 26 pairs; audio-minus-video offset min +1 / median +2 / max +5 ms (60 fps container, so one frame is 16.7 ms). Audio peak 0.95, no black frames. This is the figure to quote for the bridge + OBS Browser Source path with the shared 120 ms play-out delay; it replaces the stale 117 ms.
+Not claimed: real camera/mic physical latency (needs an external stimulus), and this is OBS's recorded timeline, not glass-to-glass.
+The recording shows the owner's screen (OBS scene also has Screen Capture), so it was deleted after measuring; only numbers are kept.
