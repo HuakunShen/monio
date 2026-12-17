@@ -11,8 +11,8 @@ import AppKit
 import QuartzCore
 
 public struct CursorStyle: Sendable {
-  public var color: NSColor = NSColor(calibratedRed: 0.30, green: 0.62, blue: 1.0, alpha: 1)
-  public var size: CGFloat = 30
+  public var color: NSColor = NSColor(calibratedRed: 0.28, green: 0.66, blue: 1.0, alpha: 1)
+  public var size: CGFloat = 40
   public var halo = true
   public var float = true
   public var rotateWithHeading = true
@@ -29,7 +29,7 @@ public final class AgentCursor {
   private let panel: NSPanel
   private let root = CALayer()
   private let arrow = CAShapeLayer()
-  private let halo = CAShapeLayer()
+  private let halo = CAGradientLayer()
   private var timer: Timer?
   private var tip = Pt(0, 0)  // current tip, y-down global points
   private var visible = false
@@ -70,22 +70,18 @@ public final class AgentCursor {
   private func cocoa(_ p: Pt) -> NSPoint { NSPoint(x: p.x, y: primaryHeight - p.y) }
 
   private func spritePath(_ s: CGFloat) -> CGPath {
-    // Rounded, slightly tilted arrowhead (not the system cursor shape): three rounded corners, tip at (0,0),
-    // pointing up-left like a pointer, defined in a y-up layer space with the tip at the layer origin.
+    // A soft, rounded arrowhead (triangle with a shallow notch in its base), tip at the origin, pointing up in a
+    // y-up layer space. The rounding comes from stroking with a round join (see `rebuildSprite`). The whole sprite
+    // leans up-left at rest (`restTilt`).
     let p = CGMutablePath()
-    let tipPt = CGPoint(x: 0, y: 0)
-    let a = CGPoint(x: s * 0.62, y: -s * 0.30)
-    let b = CGPoint(x: s * 0.28, y: -s * 0.34)
-    let c = CGPoint(x: s * 0.30, y: -s * 0.78)
-    let r = s * 0.12
-    p.move(to: CGPoint(x: tipPt.x + r * 0.4, y: tipPt.y - r * 0.8))
-    p.addArc(tangent1End: tipPt, tangent2End: a, radius: r)
-    p.addArc(tangent1End: a, tangent2End: b, radius: r)
-    p.addArc(tangent1End: b, tangent2End: c, radius: r * 1.4)
-    p.addArc(tangent1End: c, tangent2End: tipPt, radius: r)
+    p.move(to: CGPoint(x: 0, y: 0))
+    p.addLine(to: CGPoint(x: s * 0.34, y: -s * 0.86))
+    p.addLine(to: CGPoint(x: 0, y: -s * 0.66))
+    p.addLine(to: CGPoint(x: -s * 0.34, y: -s * 0.86))
     p.closeSubpath()
     return p
   }
+  private let restTilt: Double = 0.5  // radians counter-clockwise (tip leans up-left)
 
   private func rebuildSprite() {
     let s = style.size
@@ -99,20 +95,25 @@ public final class AgentCursor {
     }
     var move = CGAffineTransform(translationX: center.x, y: center.y)
     arrow.path = spritePath(s).copy(using: &move)
-    arrow.fillColor = style.color.cgColor
-    arrow.strokeColor = NSColor.white.withAlphaComponent(0.92).cgColor
-    arrow.lineWidth = 2.2
+    // Dark navy core, bright blue rim (round joins give the rounded corners), blue glow around it.
+    let w = s * 0.13
+    arrow.fillColor = NSColor(calibratedRed: 0.04, green: 0.10, blue: 0.26, alpha: 1).cgColor
+    arrow.strokeColor = style.color.cgColor
+    arrow.lineWidth = w
     arrow.lineJoin = .round
-    arrow.shadowColor = NSColor.black.cgColor
-    arrow.shadowOpacity = 0.35
-    arrow.shadowRadius = 3
-    arrow.shadowOffset = CGSize(width: 0, height: -1.5)
-    halo.path = CGPath(ellipseIn: CGRect(x: -s * 0.2, y: -s * 0.9, width: s * 1.1, height: s * 1.1), transform: &move)
-    halo.fillColor = style.color.withAlphaComponent(0.20).cgColor
+    arrow.shadowColor = style.color.cgColor
+    arrow.shadowOpacity = 0.95
+    arrow.shadowRadius = s * 0.45
+    arrow.shadowOffset = .zero
+    // Soft radial halo centred on the body of the arrow (about 0.45 s below the tip, before tilt).
+    halo.type = .radial
+    let r = s * 1.7
+    let cyUnit = (center.y - s * 0.45) / panel.frame.height
+    halo.startPoint = CGPoint(x: 0.5, y: cyUnit)
+    halo.endPoint = CGPoint(x: 0.5 + r / panel.frame.width, y: cyUnit + r / panel.frame.height)
+    halo.colors = [style.color.withAlphaComponent(0.55).cgColor, style.color.withAlphaComponent(0.22).cgColor, style.color.withAlphaComponent(0).cgColor]
+    halo.locations = [0, 0.45, 1]
     halo.isHidden = !style.halo
-    halo.shadowColor = style.color.cgColor
-    halo.shadowOpacity = 0.6
-    halo.shadowRadius = 10
   }
 
   // MARK: public API
@@ -249,7 +250,7 @@ public final class AgentCursor {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     // layer rotation is counter-clockwise in a y-up layer; our heading is clockwise from "up".
-    let rot = -(heading + floatTilt)
+    let rot = -(heading + floatTilt) + restTilt
     arrow.setAffineTransform(CGAffineTransform(rotationAngle: CGFloat(rot)))
     halo.setAffineTransform(CGAffineTransform(rotationAngle: CGFloat(rot)))
     CATransaction.commit()
