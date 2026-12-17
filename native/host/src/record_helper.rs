@@ -184,14 +184,26 @@ impl Active {
         id: &str,
         exit_grace: Duration,
     ) -> Result<Self, RecordError> {
-        let mut child = Command::new(path)
-            .args(["--source", source, "--recordings-dir"])
-            .arg(dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|_| RecordError::SourceFailed)?;
+        // A freshly written executable can be "text file busy" (ETXTBSY) for a few ms while a
+        // concurrent fork in this process still holds its write descriptor. Retry only that case.
+        let mut attempt = 0;
+        let mut child = loop {
+            match Command::new(path)
+                .args(["--source", source, "--recordings-dir"])
+                .arg(dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+            {
+                Ok(c) => break c,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 20 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => return Err(RecordError::SourceFailed),
+            }
+        };
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
