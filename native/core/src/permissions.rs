@@ -20,6 +20,12 @@ pub const CAPABILITIES: &[&str] = &[
     "window.manage",
     "trajectory.record",
     "artifact.export",
+    // Groups input-hook / input-inject (G14): global hook and injection. Never implied by input.control or screen.*.
+    "input.hook.listen",
+    "input.hook.listen.keys",
+    "input.hook.grab",
+    "input.inject",
+    "input.inject.keys",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -17,6 +17,9 @@ input-control = ["ui-tree"]
 # Recording groups (R0: registry only; nothing implemented, so no code is compiled behind these yet).
 record = []
 trajectory = []
+# G14 groups (default off): hook/inject types, policy, redaction, SIMULATED providers.
+input-hook = []
+input-inject = []
 
 [dependencies]
 serde.workspace = true

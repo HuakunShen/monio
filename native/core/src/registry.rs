@@ -91,6 +91,31 @@ pub const GROUPS: &[Group] = &[
             "monio_record_stop",
             "monio_record_state",
         ]),
+    // G14: global input hook and injection. Default off, never in a profile by default, NO MCP tools (embedder-only
+    // RPC); `input.hook.listen.keys` (printable key content) and `input.hook.grab` (blocking) are separate grants.
+    g(
+        "input-hook",
+        &[
+            "input.hook.listen",
+            "input.hook.listen.keys",
+            "input.hook.grab",
+        ],
+        Some("input-hook"),
+        "observe",
+    )
+    .methods(&[
+        "inputhook.start",
+        "inputhook.stop",
+        "inputhook.state",
+        "inputhook.poll",
+    ]),
+    g(
+        "input-inject",
+        &["input.inject", "input.inject.keys"],
+        Some("input-inject"),
+        "act",
+    )
+    .methods(&["inputinject.send", "inputinject.state"]),
     g("obs", &[], None, "export"),
     g("cursor", &[], None, "none"),
     g("mcp", &[], None, "none"),
@@ -148,6 +173,21 @@ mod tests {
                 assert!(CAPABILITIES.contains(c), "{c} in group {} is unknown", g.id);
             }
         }
+    }
+
+    /// G14: hook and inject are separate groups, own no MCP tool, and are never part of another group's grants.
+    #[test]
+    fn input_hook_and_inject_are_separate_and_never_mcp() {
+        let h = GROUPS.iter().find(|g| g.id == "input-hook").unwrap();
+        let i = GROUPS.iter().find(|g| g.id == "input-inject").unwrap();
+        assert!(h.mcp_tools.is_empty() && i.mcp_tools.is_empty());
+        assert_eq!(h.cargo_feature, Some("input-hook"));
+        assert_eq!(i.cargo_feature, Some("input-inject"));
+        for c in h.capabilities.iter().chain(i.capabilities) {
+            assert_ne!(group_of(c).unwrap().id, "input-control", "{c}");
+        }
+        assert_eq!(group_of("input.hook.listen.keys").unwrap().id, "input-hook");
+        assert_eq!(group_of("input.inject.keys").unwrap().id, "input-inject");
     }
 
     #[test]
