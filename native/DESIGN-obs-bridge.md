@@ -44,3 +44,9 @@ are BLOCKED on TCC grants for one.monio.sample (user must grant); obs-websocket 
   not transport; expose a single offset knob and re-measure with a loopback device before trusting the number. Frame rate 60 fps container; no black frames.
 - Listener lifetime: process exit closes the socket (lsof: 1 during, 0 after). The Sample now stops the server when the last publication ends
   (`BridgeServer.isListening`); in-app automation of this check is still TODO.
+
+## Real window + system audio through the bridge (2026-12-17, REAL capture, no camera/mic)
+`monio-obs-demo --window OBS --system-audio` (Screen Recording is inherited from the host terminal app, so it needs no Sample grant):
+PASS via `DEMO_ARGS="--window OBS --system-audio" node native/scripts/obs-bridge-check.mjs`: JPEG frames of the real OBS window and SCK system audio with a played system sound
+(peak ~0.36) arrive over the bridge; the same URL in the OBS Browser Source showed the captured OBS window live (infinite-mirror picture). Bandwidth for a large window is high (~44 Mbit/s JPEG);
+H.264 is the planned fix. Camera and microphone remain BLOCKED on TCC for the Sample.
