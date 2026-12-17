@@ -24,6 +24,7 @@ let package = Package(
     // Media (optional; a screenshot-only consumer never links these): core types + hub, and the OBS browser-source bridge.
     .library(name: "MonioMediaCore", targets: ["MonioMediaCore"]),
     .library(name: "MonioOBSBridge", targets: ["MonioOBSBridge"]),
+    .library(name: "MonioOBSControl", targets: ["MonioOBSControl"]),
     .library(name: "MonioMic", targets: ["MonioMic"]),
     .library(name: "MonioCamera", targets: ["MonioCamera"]),
     .library(name: "MonioScreenTrack", targets: ["MonioScreenTrack"]),
@@ -50,7 +51,8 @@ let package = Package(
     .target(name: "MonioConsent"),
     .target(name: "MonioMediaCore"),
     .target(name: "MonioOBSBridge", dependencies: ["MonioMediaCore"]),
-    .executableTarget(name: "MonioOBSDemo", dependencies: ["MonioMediaCore", "MonioOBSBridge", "MonioCapture", "MonioScreenTrack", "MonioSystemAudio"]),
+    .executableTarget(name: "MonioOBSDemo", dependencies: ["MonioMediaCore", "MonioOBSBridge", "MonioCapture", "MonioScreenTrack", "MonioSystemAudio", "MonioOBSControl"]),
+    .target(name: "MonioOBSControl"),
     .target(name: "MonioMic", dependencies: ["MonioMediaCore"]),
     .target(name: "MonioCamera", dependencies: ["MonioMediaCore"]),
     .target(name: "MonioScreenTrack", dependencies: ["MonioMediaCore", "MonioCapture", "MonioConsent"]),
@@ -68,6 +70,7 @@ let package = Package(
     .testTarget(name: "MonioInputTests", dependencies: ["MonioInput"]),
     .testTarget(name: "MonioConsentTests", dependencies: ["MonioConsent"]),
     .testTarget(name: "MonioMediaCoreTests", dependencies: ["MonioMediaCore"]),
+    .testTarget(name: "MonioOBSControlTests", dependencies: ["MonioOBSControl"]),
     .testTarget(name: "MonioAgentCursorTests", dependencies: ["MonioAgentCursor"]),
   ]
 )
