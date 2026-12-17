@@ -1,24 +1,36 @@
 #!/usr/bin/env python3
 """Mutation check for native/cursor-motion: every mutant of src/lib.rs must make the tests fail.
 
-The script copies the native workspace to a work directory (never the live worktree), applies
-one textual mutant at a time to the copy's src/lib.rs, runs `cargo test -p monio-cursor-motion`,
-and restores the file. A mutant is KILLED when the test run fails. It is SURVIVED when all tests
-pass, and BUILD-ERROR when the mutant does not compile (those do not count as kills).
+What it does:
+  1. Refuses unsafe paths before touching anything (see `check_paths`).
+  2. Creates one new directory under --work with tempfile.mkdtemp and copies the native
+     workspace into it. The live tree is never written.
+  3. Runs the unmutated tests in the copy. If they do not pass (or ran fewer than 10 tests),
+     it stops with exit status 2 and reports no mutant result.
+  4. Applies one textual mutant at a time to the copy's src/lib.rs, runs the tests, and
+     restores the file. KILLED: tests fail. SURVIVED: tests pass. BUILD-ERROR: no compile.
+  5. Deletes only the directory it created in step 2, and only after checking its marker.
 
 Usage:
-  run_mutants.py --native-dir <repo>/native --work <tmp dir outside $HOME>
+  run_mutants.py --native-dir <repo>/native --work <existing directory outside $HOME>
 
-Set CARGO_TARGET_DIR and CARGO_HOME to directories outside $HOME before running.
+The script sets CARGO_TARGET_DIR itself, inside its run directory. Set CARGO_HOME and TMPDIR
+to directories outside $HOME before running.
 Equivalent mutants (no observable change for any input) are not in this list by design.
 """
 
 import argparse
 import os
 import pathlib
+import re
+import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
+
+OWNER_MARKER = "OWNED-BY-cursor-motion-run_mutants"
+MIN_BASELINE_TESTS = 10
 
 # (id, description, old, new). Each `old` must occur exactly once in src/lib.rs.
 MUTANTS = [
@@ -56,7 +68,68 @@ MUTANTS = [
     ("M32", "normal vector sign flipped", "Pt::new(-line.y / d, line.x / d)", "Pt::new(line.y / d, -line.x / d)"),
     ("M33", "arc size clamp upper 1 -> 2", "params.arc_size.clamp(0.0, 1.0)", "params.arc_size.clamp(0.0, 2.0)"),
     ("M34", "straight style keeps the bulge", "if params.style == MotionStyle::Straight {", "if false {"),
+    ("M35", "min_ms ignored, default 280 kept (review 21)", "ms = ms.max(params.min_ms).min(params.max_ms);", "ms = ms.max(280.0).min(params.max_ms);"),
+    ("M36", "max_ms ignored, default 1100 kept (review 21)", "ms = ms.max(params.min_ms).min(params.max_ms);", "ms = ms.max(params.min_ms).min(1100.0);"),
 ]
+
+
+class Refusal(Exception):
+    """A path or input is unsafe; nothing has been deleted or written."""
+
+
+def is_within(child: pathlib.Path, parent: pathlib.Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def check_paths(native_arg: pathlib.Path, work_arg: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Return (native, work) as resolved paths, or raise Refusal. Pure checks, no writes."""
+    if native_arg.is_symlink():
+        raise Refusal(f"--native-dir is a symlink: {native_arg}")
+    if not native_arg.is_dir():
+        raise Refusal(f"--native-dir is not a directory: {native_arg}")
+    if work_arg.is_symlink():
+        raise Refusal(f"--work is a symlink: {work_arg}")
+    if not work_arg.is_dir():
+        raise Refusal(f"--work must be an existing directory: {work_arg}")
+
+    native = native_arg.resolve(strict=True)
+    work = work_arg.resolve(strict=True)
+
+    if work == native:
+        raise Refusal("--work is the same directory as --native-dir")
+    if is_within(work, native):
+        raise Refusal("--work is inside --native-dir")
+    if is_within(native, work):
+        raise Refusal("--work is an ancestor of --native-dir (this includes the repository root)")
+
+    for dirpath, dirnames, filenames in os.walk(native, followlinks=False):
+        for name in dirnames + filenames:
+            if (pathlib.Path(dirpath) / name).is_symlink():
+                raise Refusal(f"symlink inside --native-dir: {pathlib.Path(dirpath) / name}")
+    return native, work
+
+
+def run_tests(cwd: pathlib.Path, env: dict) -> tuple[int, int, str]:
+    """Return (exit code, passed test count, combined output) for `cargo test` in cwd."""
+    proc = subprocess.run(
+        ["cargo", "test", "-p", "monio-cursor-motion", "--locked", "--quiet"],
+        cwd=cwd, capture_output=True, text=True, env=env,
+    )
+    out = proc.stdout + proc.stderr
+    passed = sum(int(m) for m in re.findall(r"test result: ok\. (\d+) passed", out))
+    return proc.returncode, passed, out
+
+
+def run_build_only(cwd: pathlib.Path, env: dict) -> int:
+    proc = subprocess.run(
+        ["cargo", "test", "-p", "monio-cursor-motion", "--locked", "--no-run", "--quiet"],
+        cwd=cwd, capture_output=True, text=True, env=env,
+    )
+    return proc.returncode
 
 
 def main() -> int:
@@ -65,60 +138,82 @@ def main() -> int:
     parser.add_argument("--work", required=True, type=pathlib.Path)
     args = parser.parse_args()
 
-    work = args.work / "native"
-    if work.exists():
-        shutil.rmtree(work)
-    shutil.copytree(args.native_dir, work, ignore=shutil.ignore_patterns("target"))
-    # A private target directory: the copy has the same package hash as the live tree, so a
-    # shared target could reuse a mutant's binary for the live tree (stale mtime after restore).
-    env = dict(os.environ, CARGO_TARGET_DIR=str(args.work / "mutant-target"))
-    lib = work / "cursor-motion" / "src" / "lib.rs"
-    original = lib.read_text(encoding="utf-8")
-
-    if len(MUTANTS) != 34:
-        print(f"expected 34 mutants, have {len(MUTANTS)}", file=sys.stderr)
+    if len(MUTANTS) != 36:
+        print(f"expected 36 mutants, have {len(MUTANTS)}", file=sys.stderr)
         return 2
     ids = [m[0] for m in MUTANTS]
     if len(set(ids)) != len(ids):
         print("duplicate mutant id", file=sys.stderr)
         return 2
 
-    killed = survived = build_error = 0
-    rows = []
-    for mid, desc, old, new in MUTANTS:
-        count = original.count(old)
-        if count != 1:
-            print(f"{mid}: pattern occurs {count} times, need exactly 1: {old!r}", file=sys.stderr)
-            return 2
-        lib.write_text(original.replace(old, new, 1), encoding="utf-8")
-        try:
-            build = subprocess.run(
-                ["cargo", "test", "-p", "monio-cursor-motion", "--no-run", "--quiet"],
-                cwd=work, capture_output=True, text=True, env=env,
-            )
-            if build.returncode != 0:
-                status = "BUILD-ERROR"
-                build_error += 1
-            else:
-                run = subprocess.run(
-                    ["cargo", "test", "-p", "monio-cursor-motion", "--quiet"],
-                    cwd=work, capture_output=True, text=True, env=env,
-                )
-                if run.returncode != 0:
-                    status = "KILLED"
-                    killed += 1
-                else:
-                    status = "SURVIVED"
-                    survived += 1
-        finally:
-            lib.write_text(original, encoding="utf-8")
-        rows.append(f"{mid}  {status:<11} {desc}")
+    try:
+        native, work = check_paths(args.native_dir, args.work)
+    except Refusal as exc:
+        print(f"REFUSED: {exc}. Nothing was written or deleted.", file=sys.stderr)
+        return 3
 
-    shutil.rmtree(work)
-    shutil.rmtree(args.work / "mutant-target", ignore_errors=True)
-    print("\n".join(rows))
-    print(f"total {len(MUTANTS)} killed {killed} survived {survived} build-error {build_error}")
-    return 0 if survived == 0 and build_error == 0 else 1
+    # The only directory this script creates and later deletes. mkdtemp fails if the name
+    # exists, so an existing directory is never adopted.
+    run_root = pathlib.Path(tempfile.mkdtemp(prefix="cm-mutants-run-", dir=work))
+    marker = run_root / OWNER_MARKER
+    token = secrets.token_hex(16)
+    try:
+        marker.write_text(token, encoding="utf-8")
+        env = dict(os.environ, CARGO_TARGET_DIR=str(run_root / "target"))
+        copy = run_root / "native"
+        shutil.copytree(native, copy, symlinks=False)
+        lib = copy / "cursor-motion" / "src" / "lib.rs"
+        original = lib.read_text(encoding="utf-8")
+
+        code, passed, out = run_tests(copy, env)
+        if code != 0 or passed < MIN_BASELINE_TESTS:
+            print("BASELINE FAILED: unmutated tests must pass before any mutant is applied.")
+            print(f"exit {code}, passed {passed} (need at least {MIN_BASELINE_TESTS}). No mutant result is reported.")
+            print(out[-2000:])
+            return 2
+        print(f"baseline: unmutated tests pass ({passed} tests)")
+
+        killed = survived = build_error = 0
+        rows = []
+        for mid, desc, old, new in MUTANTS:
+            count = original.count(old)
+            if count != 1:
+                print(f"{mid}: pattern occurs {count} times, need exactly 1: {old!r}", file=sys.stderr)
+                return 2
+            lib.write_text(original.replace(old, new, 1), encoding="utf-8")
+            try:
+                if run_build_only(copy, env) != 0:
+                    status = "BUILD-ERROR"
+                    build_error += 1
+                else:
+                    run_code, _, _ = run_tests(copy, env)
+                    if run_code != 0:
+                        status = "KILLED"
+                        killed += 1
+                    else:
+                        status = "SURVIVED"
+                        survived += 1
+            finally:
+                lib.write_text(original, encoding="utf-8")
+            if lib.read_text(encoding="utf-8") != original:
+                print("internal error: copy's lib.rs was not restored", file=sys.stderr)
+                return 2
+            rows.append(f"{mid}  {status:<11} {desc}")
+
+        print("\n".join(rows))
+        print(f"total {len(MUTANTS)} killed {killed} survived {survived} build-error {build_error}")
+        return 0 if survived == 0 and build_error == 0 else 1
+    finally:
+        # Delete only run_root, and only if it is still our directory: a real directory,
+        # not a symlink, directly under --work, with our marker holding our token.
+        if run_root.is_symlink() or not run_root.is_dir():
+            print(f"cleanup skipped, unexpected state at {run_root}", file=sys.stderr)
+        elif not is_within(run_root.resolve(strict=True), work) or run_root.resolve(strict=True).parent != work:
+            print(f"cleanup skipped, {run_root} is not directly under --work", file=sys.stderr)
+        elif not marker.is_file() or marker.read_text(encoding="utf-8") != token:
+            print(f"cleanup skipped, marker changed in {run_root}", file=sys.stderr)
+        else:
+            shutil.rmtree(run_root)
 
 
 if __name__ == "__main__":

@@ -34,19 +34,31 @@ Fitts range `min_ms..=max_ms` (280..=1100 by default). `Some(100.0)` gives 280 m
   The file holds 464 sample lines: 16 per case.
 - `examples/golden_vectors.rs`: regenerates the file from the Rust port
   (`cargo run -p monio-cursor-motion --example golden_vectors > native/cursor-motion/testdata/golden-vectors.txt`).
-- `tools/mutation/run_mutants.py`: 34 single-line mutants of `src/lib.rs`. Each must make the
-  tests fail. It runs on a copy in a work directory with a private target directory, and never
-  edits the live tree. Run it with `CARGO_TARGET_DIR` and `CARGO_HOME` on Data2:
+- `tools/mutation/run_mutants.py`: 36 single-line mutants of `src/lib.rs` (34 written for review 19 plus
+  M35 and M36 from review 21: min or max limit ignored, default kept). Each mutant must make the
+  tests fail. Before any mutant, it runs the unmutated tests on its copy; if they fail or run
+  fewer than 10 tests, it stops with exit status 2 and reports no mutant results.
+
+  It never writes to the live tree. It creates one new directory with `mkdtemp` under `--work`
+  (which must already exist and must not be a symlink), copies `native/` there, and deletes only
+  that directory, after checking its marker. It refuses (exit 3, nothing written or deleted)
+  when `--work` is the same as, inside, or an ancestor of `--native-dir` (so the repository root
+  is refused), when either path is a symlink, or when `native/` contains a symlink. Run it from a
+  Data2 scratch area, with `TMPDIR` and `CARGO_HOME` outside `$HOME`:
 
   ```sh
   python3 native/cursor-motion/tools/mutation/run_mutants.py \
-    --native-dir "$PWD/native" --work <tmp dir outside $HOME>
+    --native-dir <copy-or-tree>/native --work <existing scratch directory>
   ```
 
-  Equivalent mutants are excluded by design, because no test can kill them. Two were found:
-  the heading fade starting at 0.6 instead of 0.65 (the fade term is 0 at its start, so both
-  versions give 1 there), and removing the distance check inside `sample` (`plan` already sets
-  the duration to 0 for distances under 0.5).
+  `tools/mutation/test_run_mutants.py` (10 tests) checks the refusals, the baseline stop, and
+  cleanup on sentinel-marked throwaway copies under `$TMPDIR`. Run it with `TMPDIR` on Data2.
+  Against the previous runner (commit f048f12) all 10 tests fail.
+
+  Equivalent mutants (no observable change for any input) are not in this list by design.
+  Two were found: the heading fade starting at 0.6 instead of 0.65 (the fade term is 0 at its
+  start, so both versions give 1 there), and removing the distance check inside `sample`
+  (`plan` already sets the duration to 0 for distances under 0.5).
 
 ## Swift cross-check (Mac)
 
