@@ -2,9 +2,12 @@
 //!
 //! Usage: `cargo run -p monio-cursor-motion --example golden_vectors > native/cursor-motion/testdata/golden-vectors.txt`
 //!
-//! The file holds inputs (`case`) and expected outputs (`plan`, `sample`). The Rust test
-//! and the Swift check tool (`tools/swift/main.swift`) both read the same file, so the
-//! inputs are never duplicated by hand on the Swift side.
+//! The file holds inputs (`case`, and the sample times in each `sample` line) and expected
+//! outputs (`plan`, `sample`). The Rust test and the Swift check tool (`tools/swift/main.swift`)
+//! both read the same file. A sample line uses either `s` (absolute seconds) or `f` (a fraction
+//! of the planned travel time). A fraction is multiplied by each implementation's own travel
+//! time, so `f 1.0` is exactly the end of the travel in both languages and does not depend on
+//! whether the two maths libraries agree in the last bit.
 
 use monio_cursor_motion::{MotionParams, MotionPlanner, MotionStyle, Pt};
 
@@ -20,7 +23,10 @@ struct Case {
     max_ms: f64,
 }
 
-const SAMPLE_SECONDS: [f64; 8] = [-0.5, 0.0, 0.1, 0.25, 0.5, 1.0, 1.2, 2.0];
+/// Absolute times in seconds (inputs, decimal literals).
+const ABS_SECONDS: [f64; 8] = [-0.5, 0.0, 0.1, 0.25, 0.5, 1.0, 1.2, 2.0];
+/// Fractions of the planned travel time (inputs). 1.0 is the exact end of travel.
+const TRAVEL_FRACTIONS: [f64; 8] = [-0.5, 0.0, 0.25, 0.5, 0.67, 0.8, 1.0, 2.0];
 
 fn case(id: &'static str) -> Case {
     let d = MotionParams::default();
@@ -123,6 +129,66 @@ fn cases() -> Vec<Case> {
             to: Pt::new(-10.0, -40.0),
             ..case("negative_coordinates")
         },
+        // R-11 additions (review 19, MF-1).
+        Case {
+            to: Pt::new(500.0, 0.0),
+            fixed_ms: Some(100.0),
+            min_ms: 50.0,
+            ..case("custom_min_50_fixed_100")
+        },
+        Case {
+            to: Pt::new(500.0, 0.0),
+            fixed_ms: Some(0.0),
+            min_ms: 0.0,
+            ..case("fixed_0_at_least_1ms")
+        },
+        Case {
+            to: Pt::new(500.0, 0.0),
+            fixed_ms: Some(900.0),
+            max_ms: 700.0,
+            ..case("custom_max_700_fixed_900")
+        },
+        Case {
+            to: Pt::new(500.0, 0.0),
+            fixed_ms: Some(900.0),
+            min_ms: 600.0,
+            max_ms: 500.0,
+            ..case("reversed_limits_max_wins")
+        },
+        Case {
+            to: Pt::new(60.0, 0.0),
+            target_width: 0.0,
+            ..case("target_width_0_short_move")
+        },
+        Case {
+            to: Pt::new(0.4, 0.0),
+            ..case("distance_0_4_below_half_point")
+        },
+        Case {
+            to: Pt::new(0.6, 0.0),
+            ..case("distance_0_6_above_half_point")
+        },
+        Case {
+            to: Pt::new(100.0, 0.0),
+            style: MotionStyle::SpringSettle,
+            fixed_ms: Some(900.0),
+            ..case("settle_below_cap_100_spring")
+        },
+        Case {
+            to: Pt::new(-500.0, 0.0),
+            style: MotionStyle::Straight,
+            ..case("straight_left_500")
+        },
+        Case {
+            to: Pt::new(0.0, -500.0),
+            style: MotionStyle::Straight,
+            ..case("straight_up_500")
+        },
+        Case {
+            to: Pt::new(0.0, 500.0),
+            style: MotionStyle::Straight,
+            ..case("straight_down_500")
+        },
     ]
 }
 
@@ -154,18 +220,23 @@ fn fixed_text(v: Option<f64>) -> String {
 }
 
 fn main() {
-    println!("# monio cursor-motion golden vectors, format v1");
+    println!("# monio cursor-motion golden vectors, format v2");
     println!("# generator: monio-cursor-motion Rust port (examples/golden_vectors.rs)");
-    println!("# Swift cross-check: pending Mac run of tools/swift (see README.md); the Rust port");
-    println!(
-        "#   is the only generator so far, so this file detects Rust regressions, not Swift drift."
-    );
+    println!("# Swift cross-check: the v1 file (18 cases) passed on a Mac: checks 918 failures 0");
+    println!("#   (MBP report task_191212ae3479). The cases added in v2 are NOT yet cross-checked");
+    println!("#   by Swift; that run is pending (see README.md).");
     println!(
         "# case <id> <style> <from_x> <from_y> <to_x> <to_y> <arc_size> <fixed_ms|none> <target_width> <min_ms> <max_ms>"
     );
     println!("# plan <id> <travel_seconds> <settle_seconds> <total_seconds>");
     println!(
-        "# sample <id> <seconds> <pos_x> <pos_y> <heading> <speed> <arrived 0|1> <finished 0|1>"
+        "# sample <id> s <seconds> <pos_x> <pos_y> <heading> <speed> <arrived 0|1> <finished 0|1>"
+    );
+    println!(
+        "# sample <id> f <travel_fraction> <pos_x> <pos_y> <heading> <speed> <arrived 0|1> <finished 0|1>"
+    );
+    println!(
+        "#   f: seconds = travel_fraction * the plan's travel_seconds, computed by each implementation"
     );
     for c in cases() {
         println!(
@@ -190,19 +261,27 @@ fn main() {
             tr.settle_seconds,
             tr.total_seconds()
         );
-        for t in SAMPLE_SECONDS {
-            let s = tr.sample(t);
-            println!(
-                "sample {} {:?} {:?} {:?} {:?} {:?} {} {}",
-                c.id,
-                t,
-                s.pos.x,
-                s.pos.y,
-                s.heading,
-                s.speed,
-                u8::from(s.arrived),
-                u8::from(s.finished)
-            );
+        for t in ABS_SECONDS {
+            print_sample(c.id, "s", t, tr.sample(t));
+        }
+        for f in TRAVEL_FRACTIONS {
+            let s = tr.sample(f * tr.travel_seconds);
+            print_sample(c.id, "f", f, s);
         }
     }
+}
+
+fn print_sample(id: &str, mode: &str, value: f64, s: monio_cursor_motion::Sample) {
+    println!(
+        "sample {} {} {:?} {:?} {:?} {:?} {:?} {} {}",
+        id,
+        mode,
+        value,
+        s.pos.x,
+        s.pos.y,
+        s.heading,
+        s.speed,
+        u8::from(s.arrived),
+        u8::from(s.finished)
+    );
 }

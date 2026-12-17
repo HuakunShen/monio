@@ -112,27 +112,33 @@ fn golden_vectors_match_rust_port() {
             }
             "sample" => {
                 samples += 1;
-                assert_eq!(fields.len(), 9, "sample line: {line}");
+                assert_eq!(fields.len(), 10, "sample line: {line}");
                 let id = fields[1];
                 let tr = plan_of(&specs, id);
-                let s = tr.sample(parse_f(fields[2]));
-                let what = |k: &str| format!("{id} t={} {k}", fields[2]);
-                assert_close(&what("x"), s.pos.x, parse_f(fields[3]));
-                assert_close(&what("y"), s.pos.y, parse_f(fields[4]));
-                assert_close(&what("heading"), s.heading, parse_f(fields[5]));
-                assert_close(&what("speed"), s.speed, parse_f(fields[6]));
-                assert_eq!(s.arrived, fields[7] == "1", "{}", what("arrived"));
-                assert_eq!(s.finished, fields[8] == "1", "{}", what("finished"));
+                let value = parse_f(fields[3]);
+                let seconds = match fields[2] {
+                    "s" => value,
+                    "f" => value * tr.travel_seconds,
+                    other => panic!("unknown sample mode {other:?}"),
+                };
+                let s = tr.sample(seconds);
+                let what = |k: &str| format!("{id} {}={} {k}", fields[2], fields[3]);
+                assert_close(&what("x"), s.pos.x, parse_f(fields[4]));
+                assert_close(&what("y"), s.pos.y, parse_f(fields[5]));
+                assert_close(&what("heading"), s.heading, parse_f(fields[6]));
+                assert_close(&what("speed"), s.speed, parse_f(fields[7]));
+                assert_eq!(s.arrived, fields[8] == "1", "{}", what("arrived"));
+                assert_eq!(s.finished, fields[9] == "1", "{}", what("finished"));
             }
             other => panic!("unknown vector keyword {other:?}"),
         }
     }
-    assert!(specs.len() >= 15, "too few cases: {}", specs.len());
+    assert_eq!(specs.len(), 29, "golden file must hold the 29 v2 cases");
     assert_eq!(plans, specs.len(), "every case needs one plan line");
     assert_eq!(
         samples,
-        specs.len() * 8,
-        "every case needs eight sample lines"
+        specs.len() * 16,
+        "every case needs 8 absolute and 8 fraction sample lines"
     );
 }
 
