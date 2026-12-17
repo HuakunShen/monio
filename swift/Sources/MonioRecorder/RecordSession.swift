@@ -186,6 +186,7 @@ public final class RecordSession: @unchecked Sendable {
     var tracks: [ManifestTrack] = []
     var frames = 0, dropped = 0
     var ok = true, anyFile = false
+    var failureText = ""
     if let movie {
       frames = movie.framesWritten; dropped = movie.droppedVideo
       if movie.finish() != nil {
@@ -195,7 +196,13 @@ public final class RecordSession: @unchecked Sendable {
         if let sr = options.systemAudioSampleRate {
           tracks.append(ManifestTrack(id: "system-audio", kind: .audio, file: "video.mp4", trackIndex: 1, codec: "aac", sampleRate: sr, channels: 2, chunksDropped: movie.droppedAudio))
         }
-      } else if frames > 0 { ok = false }
+      } else if frames > 0 {
+        // Writer failed at finish: the footage may still be readable (fragments), so it is kept, never deleted.
+        ok = false
+        failureText = movie.failureDescription ?? "writer failed"
+        tracks.append(ManifestTrack(id: "video", kind: .video, file: "video.mp4", trackIndex: 0, codec: "h264", width: movie.width, height: movie.height,
+                                    fpsNominal: Double(options.fps), framesWritten: frames, framesDropped: dropped))
+      }
     }
     if let f = sysAudioFile, f.finish() != nil, let sr = options.systemAudioSampleRate {
       anyFile = true
@@ -205,7 +212,16 @@ public final class RecordSession: @unchecked Sendable {
       anyFile = true
       tracks.append(ManifestTrack(id: "mic", kind: .audio, file: "mic.m4a", codec: "aac", sampleRate: sr, channels: 1, chunksDropped: m.dropped))
     }
-    guard ok, anyFile else {
+    if !ok {
+      // Keep `.partial` as a recoverable recording with the failure reason in the manifest. It is never renamed to `.rec`.
+      let m = RecordManifest(recordingId: recordingId, completeness: .recoveredPartial, state: .failed, reason: "writerFailed: \(failureText)",
+                             createdAt: createdAt, clock: ManifestClock(t0HostNs: clock.t0HostNs.map(String.init)),
+                             durationSec: Double(lastVideoMediaNs) / 1e9, pausedSec: Double(clock.pausedTotalNs) / 1e9, tracks: tracks,
+                             droppedFrames: dropped, nonMonotonic: clock.nonMonotonic, producer: options.producer)
+      if let data = try? ManifestCodec.encode(m) { try? data.write(to: partialURL.appendingPathComponent("manifest.json")) }
+      return SessionResult(state: .failed, recURL: nil, manifest: m)
+    }
+    guard anyFile else {
       // Empty or failed: leave nothing that could be mistaken for a recording when there is nothing to keep.
       if !anyFile { try? fm.removeItem(at: partialURL) }
       return SessionResult(state: .failed, recURL: nil, manifest: nil)

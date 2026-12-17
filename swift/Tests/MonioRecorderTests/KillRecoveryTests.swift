@@ -59,3 +59,22 @@ final class KillRecoveryTests: XCTestCase {
     XCTAssertGreaterThan(i.duration, 1.5)
   }
 }
+
+/// Measurement, off by default: `MONIO_FLAKE_RUNS=60 swift test --filter FlakeLoopTests` (about 3.5 s per run).
+/// `MONIO_REORDER=1` reintroduces the -16341 cause (B-frame reordering) as the negative control.
+final class FlakeLoopTests: XCTestCase {
+  func testFragmentedRealTimeRunsNeverFailAtFinish() throws {
+    guard let n = ProcessInfo.processInfo.environment["MONIO_FLAKE_RUNS"].flatMap(Int.init) else { throw XCTSkip("set MONIO_FLAKE_RUNS=<n> to measure") }
+    let probe = try XCTUnwrap(killProbeURL())
+    let dir = try makeTempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+    var failures = 0
+    for i in 0..<n {
+      let p = Process(); p.executableURL = probe; p.arguments = ["rt-frag", dir.appendingPathComponent("r\(i).mp4").path, "3"]
+      let pipe = Pipe(); p.standardOutput = pipe; try p.run(); p.waitUntilExit()
+      let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+      if !out.contains("finished /") { failures += 1; print("flake run \(i): \(out.prefix(200))") }
+    }
+    print("FLAKE RATE: \(failures) / \(n)")
+    XCTAssertEqual(failures, 0)
+  }
+}

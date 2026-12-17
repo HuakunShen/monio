@@ -11,7 +11,10 @@ public struct MovieWriterConfig: Sendable {
   public var fragmentInterval: TimeInterval?
   public var audioSampleRate: Int?  // non-nil adds an AAC track
   public var audioChannels: Int = 2
-  public init(fps: Int = 30, bitrate: Int = 4_000_000, fragmentInterval: TimeInterval? = nil, audioSampleRate: Int? = nil, audioChannels: Int = 2) {
+  /// H.264 B-frame reordering. Must stay false with fragments: with it on, about 45% of 3 s real-time runs fail at finish (-16341).
+  public var allowFrameReordering = false
+  public init(fps: Int = 30, bitrate: Int = 4_000_000, fragmentInterval: TimeInterval? = nil, audioSampleRate: Int? = nil, audioChannels: Int = 2, allowFrameReordering: Bool = false) {
+    self.allowFrameReordering = allowFrameReordering
     self.fps = fps; self.bitrate = bitrate; self.fragmentInterval = fragmentInterval
     self.audioSampleRate = audioSampleRate; self.audioChannels = audioChannels
   }
@@ -38,8 +41,12 @@ public final class MovieWriter: @unchecked Sendable {
   public private(set) var droppedAudio = 0
   public private(set) var width = 0
   public private(set) var height = 0
+  /// The real AVFoundation error (writer.error) once a write or finish failed; nil otherwise.
+  public private(set) var failureDescription: String?
 
   /// Test seam: when set and returning false, the matching input is treated as not ready.
+  /// Test seam: make `finish()` report failure after the file was finished.
+  var failFinishForTesting = false
   public var videoReadyOverride: (@Sendable () -> Bool)?
   public var audioReadyOverride: (@Sendable () -> Bool)?
 
@@ -60,7 +67,9 @@ public final class MovieWriter: @unchecked Sendable {
     let settings: [String: Any] = [
       AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: ew, AVVideoHeightKey: eh,
       AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: config.bitrate, AVVideoMaxKeyFrameIntervalKey: config.fps * 2,
-                                        AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel],
+                                        AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+                                        // Root cause of the fragmented-writer flake (-16341): B-frame reordering. See FRAGMENT-RESULTS.md.
+                                        AVVideoAllowFrameReorderingKey: config.allowFrameReordering],
     ]
     let vi = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
     vi.expectsMediaDataInRealTime = true
@@ -91,10 +100,12 @@ public final class MovieWriter: @unchecked Sendable {
     }
     guard let vi = videoInput, let ad = adaptor else { return false }
     let ready = videoReadyOverride?() ?? vi.isReadyForMoreMediaData
+    if let w = writer, w.status != .writing, failureDescription == nil { failureDescription = "writer status \(w.status.rawValue) at video frame \(framesWritten) (mediaNs \(mediaNs)): \(String(describing: w.error))" }
     guard ready, writer?.status == .writing, Int64(mediaNs) > lastVideoNs else { droppedVideo += 1; return false }
     let t = CMTime(value: CMTimeValue(mediaNs), timescale: 1_000_000_000)
     if ad.append(pixelBuffer, withPresentationTime: t) { framesWritten += 1; lastVideoNs = Int64(mediaNs); return true }
     droppedVideo += 1
+    if failureDescription == nil, let e = writer?.error { failureDescription = "video append: \(e)" }
     return false
   }
 
@@ -127,7 +138,12 @@ public final class MovieWriter: @unchecked Sendable {
     let sem = DispatchSemaphore(value: 0)
     wr.finishWriting { sem.signal() }
     sem.wait()
-    if wr.status != .completed { try? FileManager.default.removeItem(at: url); return nil }
+    if failFinishForTesting || wr.status != .completed {
+      // Keep the file: a fragmented mp4 that failed at finish is usually still readable up to the last fragment.
+      failureDescription = "finish: \(failFinishForTesting ? "injected failure" : String(describing: wr.error))"
+      return nil
+    }
     return url
   }
 }
+

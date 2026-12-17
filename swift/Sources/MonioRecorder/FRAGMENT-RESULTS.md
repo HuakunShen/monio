@@ -37,3 +37,36 @@ by `RecordSession`; `AudioFileWriter.Container.caf` stays available for later. T
 A clean finish writes the final `moov`, so a finished file is an ordinary mp4/m4a.
 
 NOT verified: kill timing finer than the table, ffprobe on the m4a/mp4 beyond the rows marked (both were checked at 3.5 s), real ScreenCaptureKit input, sleep/wake, Intel.
+
+## Flake investigation (R3-fix, 2026-12-18)
+
+Symptom (found by R4): a fragmented mp4 sometimes fails at `finishWriting` with AVFoundation -11800 / OSStatus **-16341** once the
+recording passes a fragment boundary, and `RecordSession` deleted the partial.
+
+Measurement: `monio-recorder-kill-probe rt-frag <file> 3` (pre-generated 640x360 BGRA frames, 30 fps deadline pacing, 48 kHz stereo audio,
+1 s fragments, finish after 3 s), 60 runs per row (3 rows ran 3 in parallel). `FlakeLoopTests` repeats it
+(`MONIO_FLAKE_RUNS=60 swift test --filter FlakeLoopTests`; `MONIO_REORDER=1` reintroduces the cause).
+Observations: the writer status stays `.writing` until finish, so the error only surfaces there; failures happen with 0 dropped frames, so
+backpressure is a symptom at most.
+
+| Change tried (one at a time) | Failed / 60 |
+|---|---|
+| Baseline (H.264 High, default reordering) | 27 |
+| Video-only (no audio track) | 16 |
+| Video timescale 90000 instead of 1e9 | 23 |
+| `endSession(atSourceTime:)` before finish | 25 |
+| `expectsMediaDataInRealTime = false` | 24 |
+| 0.5 s wait before `markAsFinished` | 23 |
+| Fragment interval 2 s (fewer boundaries) | 3 |
+| **`AVVideoAllowFrameReorderingKey: false`** | **0** |
+| Fixed code, confirmation run | **0 / 100** |
+| Negative control: reordering back on (`MONIO_REORDER=1`) | 18 / 40 |
+
+Cause: H.264 B-frame reordering (the High profile default) gives the encoder out-of-order output with composition offsets; the fragment writer cannot
+close a fragment cleanly in some timings. It is independent of audio, timescale and finish ordering. Fix: `MovieWriterConfig.allowFrameReordering`
+(default false) is passed as `AVVideoAllowFrameReorderingKey`. Cost: slightly lower compression, irrelevant for a recorder.
+
+Also changed: `MovieWriter.failureDescription` surfaces the real `writer.error`; `finish()` no longer deletes the file when the writer failed
+(a fragmented file is usually readable); `RecordSession` on a writer failure with frames written keeps `<id>.partial` (never renamed to `.rec`) and writes
+`manifest.json` with `completeness: recoveredPartial`, `state: failed`, `reason: "writerFailed: <error>"`.
+Residual: none measured at 3 s (0/160 fixed runs); longer runs (minutes) are NOT verified.
