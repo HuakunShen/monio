@@ -709,7 +709,6 @@ fn write_manifest(
     let mut v = json!({
         "schema": "monio.recording", "version": 1, "recordingId": h.id,
         "complete": complete, "recovered": !complete && m.state() == RecordState::Failed,
-        "completeness": if complete { "complete" } else { "recoveredPartial" },
         "state": state,
         "createdAt": "1970-01-01T00:00:00Z",
         "durationSec": dur_ms as f64 / 1000.0, "pausedSec": paused_ms as f64 / 1000.0,
@@ -1335,7 +1334,7 @@ mod tests {
         let o = r.stop(&h).unwrap();
         let ours = manifest_of(&o.dir);
         let gold: serde_json::Value = serde_json::from_str(include_str!(
-            "../../record-manifest/tests/fixtures/complete.json"
+            "../../record-manifest/shared-fixtures/complete.json"
         ))
         .unwrap();
         for k in [
@@ -1344,7 +1343,6 @@ mod tests {
             "recordingId",
             "complete",
             "recovered",
-            "completeness",
             "state",
             "createdAt",
             "durationSec",
@@ -1508,7 +1506,6 @@ mod tests {
             (m["complete"].clone(), m["recovered"].clone()),
             (false.into(), true.into())
         );
-        assert_eq!(m["completeness"], "recoveredPartial");
         assert_eq!(m["reason"], "crash");
         assert!(!final_dir(&d, &h.id).exists());
         let o = r.stop(&h).unwrap();
