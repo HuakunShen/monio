@@ -21,6 +21,10 @@ for p in $PRODUCTS; do
   if [ -n "$BAD" ]; then n=$( { nm -a "$SB/debug/$p" 2>/dev/null; strings -a "$SB/debug/$p"; } | grep -Ec "$BAD" || true); else n=0; fi
   if [ "$n" = 0 ]; then echo "PASS  $1/$p: 0 denied markers"; else echo "FAIL  $1/$p: $n denied markers"; fail=1; fi
 done
+# Consistency: a profile must not both allow (usage_*) and deny (deny_plist_keys) the same Info.plist key.
+for k in $(python3 -c "import json;print(' '.join(json.loads('$(cfg deny_plist_keys)')))"); do
+  if grep -q "^usage_$k " "$P"; then echo "FAIL  $1: usage_$k is also denied"; fail=1; fi
+done
 APP="/Volumes/Portable2TB/build/$(python3 -c "import json;print(json.loads('$(cfg app_bundle)'))")"
 for k in $(python3 -c "import json;print(' '.join(json.loads('$(cfg deny_plist_keys)')))"); do
   if /usr/libexec/PlistBuddy -c "Print :$k" "$APP/Contents/Info.plist" >/dev/null 2>&1; then echo "FAIL  $1: $APP declares $k"; fail=1; else echo "PASS  $1: $k absent from $(basename "$APP")"; fi

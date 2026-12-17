@@ -3,6 +3,7 @@ id = "cua"
 cargo_features = []                # monio-native-host --no-default-features
 swift_products = ["monio-capture-helper", "monio-demo-app", "monio-approver"]
 app_bundle = "MonioDemo.app"
+usage_NSScreenCaptureUsageDescription = "Monio Demo shows the content of the windows you choose."
 deny = ["camera", "audio-mic", "audio-system", "recorder", "obs", "listener"]
 # Markers that must be absent from every product above (nm + strings), and Info.plist keys that must be absent.
 deny_markers = ["MonioMediaCore", "MonioMic", "MonioCamera", "MonioSystemAudio", "MonioOBSBridge", "MonioScreenTrack", "AVCaptureDeviceInput", "AVCaptureVideoDataOutput", "AVAudioEngine", "NWListener"]

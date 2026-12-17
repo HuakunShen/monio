@@ -22,9 +22,7 @@ cat > "$OUT/Contents/Info.plist" <<PL
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSScreenCaptureUsageDescription</key><string>Monio Sample shows the windows you choose and can capture system audio.</string>
-<key>NSCameraUsageDescription</key><string>Monio Sample shows the camera you choose and can hand it to OBS.</string>
-<key>NSMicrophoneUsageDescription</key><string>Monio Sample meters the microphone you choose and can hand it to OBS.</string>
+$(python3 "$ROOT/native/scripts/profile-usage-plist.py" studio)
 </dict></plist>
 PL
 # Prefer a stable identity (TCC keys grants on the designated requirement, not the cdhash): $SIGN_ID, else the first
