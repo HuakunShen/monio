@@ -101,3 +101,9 @@ Launched `MonioSample.app`; video picker listed MacBook Pro Camera, OBS Virtual 
 Picked Test pattern + test tone: live preview rendered and the level meter moved. Publish to OBS showed the URL and the "Add to OBS" row (scene + password);
 lsof showed exactly 1 listener on the published port while publishing and 0 after Stop publishing (listener-lifetime check automated by hand, PASS).
 Not exercised: Ask for Camera/Microphone (a system prompt the owner must answer), Add to OBS against a live OBS (server not enabled).
+
+## DEMO1 core result: REAL camera + REAL microphone, Sample App -> OBS (2026-12-17)
+After the owner granted Camera and Microphone to `one.monio.sample`: in the Sample (driven with cua-driver) picked MacBook Pro Camera + MacBook Pro Microphone, Publish;
+a loopback viewer received 180 JPEG frames in 6 s (30 fps, max 280 KB/frame) and mic audio (peak 0.047 with a played sound); the URL in the OBS Browser Source
+showed the live camera; a 30.15 s OBS recording has h264 1920x1080 + AAC, no black frames, mic max -5.4 dB / mean -42.4 dB (room mostly quiet; played test sounds captured).
+Recording kept outside the repo (it shows the owner's face). Not yet: A/V offset for real devices, Add to OBS against a live OBS (server not enabled).
