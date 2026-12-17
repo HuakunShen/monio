@@ -1,0 +1,5 @@
+{
+  "schema": "monio.recording", "version": 1, "recordingId": "crashed01",
+  "completeness": "recoveredPartial", "state": "failed", "reason": "hostExit", "durationSec": 3.04, "pausedSec": 0,
+  "tracks": [ { "id": "video", "kind": "video", "file": "video.mp4", "codec": "h264" } ]
+}

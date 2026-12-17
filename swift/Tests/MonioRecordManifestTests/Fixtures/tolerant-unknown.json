@@ -1,0 +1,13 @@
+{
+  "schema": "monio.recording",
+  "version": 1,
+  "recordingId": "aaaa",
+  "completeness": "someFutureValue",
+  "state": "hibernating",
+  "futureTopLevel": { "x": [1, 2, 3] },
+  "clock": { "base": "hostMonotonicNs", "extraClockField": 7 },
+  "tracks": [
+    { "id": "t1", "kind": "hologram", "file": "t1.bin", "newTrackField": true },
+    { "id": "v", "kind": "video", "file": "video.mp4", "codec": "h264", "extra": "ignored" }
+  ]
+}
