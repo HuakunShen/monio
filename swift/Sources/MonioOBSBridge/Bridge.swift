@@ -25,7 +25,9 @@ public final class Publication: @unchecked Sendable {
   public let token: String
   public let spec: PublicationSpec
   public fileprivate(set) var port: UInt16 = 0
-  public var url: String { "http://127.0.0.1:\(port)/p/\(token)/" }
+  // The token lives in the URL fragment: a fragment is never sent in an HTTP request, so it stays out of logs and the
+  // Referer; the page reads it and presents it as the WebSocket subprotocol.
+  public var url: String { "http://127.0.0.1:\(port)/#\(token)" }
   fileprivate var conns: [ObjectIdentifier: WSConn] = [:]
   fileprivate init(token: String, spec: PublicationSpec) { self.token = token; self.spec = spec }
 }
@@ -34,7 +36,7 @@ public final class BridgeServer: @unchecked Sendable {
   public let hub: MediaHub
   private let q = DispatchQueue(label: "monio.obsbridge")
   private var listener: NWListener?
-  private var pubs: [String: Publication] = [:]  // by token
+  private var pubs: [String: Publication] = [:]  // by token (iteration only; lookups use constant-time `match`)
   public private(set) var port: UInt16 = 0
   /// Number of live viewer sockets across all publications.
   public var viewerCount: Int { q.sync { pubs.values.reduce(0) { $0 + $1.conns.count } } }
@@ -115,20 +117,42 @@ public final class BridgeServer: @unchecked Sendable {
     let okHosts: Set<String> = ["127.0.0.1:\(port)", "localhost:\(port)"]
     guard let host = hdr["host"], okHosts.contains(host) else { respond(c, status: "403 Forbidden", body: Data("bad host".utf8)); return }
     if let origin = hdr["origin"], origin != "http://\(host)" , origin != "null" { respond(c, status: "403 Forbidden", body: Data("bad origin".utf8)); return }
-    let path = String(parts[1])
-    let comps = path.split(separator: "?", maxSplits: 1)
-    let segs = comps[0].split(separator: "/").map(String.init)
-    guard segs.count >= 2, segs[0] == "p", let pub = pubs[segs[1]] else { respond(c, status: "404 Not Found"); return }
-    if segs.count == 2 {
-      respond(c, status: "200 OK", type: "text/html; charset=utf-8", body: Data(Self.page(video: pub.spec.video != nil, audio: pub.spec.audio != nil).utf8))
-    } else if segs.count == 3, segs[2] == "ws", (hdr["upgrade"] ?? "").lowercased() == "websocket", let key = hdr["sec-websocket-key"] {
+    let path = String(parts[1]).split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
+    if path == "/" {
+      // The page itself contains no secret and no media; the token arrives in the URL fragment, never here.
+      respond(c, status: "200 OK", type: "text/html; charset=utf-8", body: Data(BridgePage.html().utf8),
+              extra: "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline' blob:; worker-src blob:; connect-src ws://127.0.0.1:\(port); img-src blob: data:; style-src 'unsafe-inline'\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n")
+    } else if path == "/ws", (hdr["upgrade"] ?? "").lowercased() == "websocket", let key = hdr["sec-websocket-key"] {
+      // Token comes as subprotocol "monio.<token>"; compare in constant time against every live publication.
+      let offered = (hdr["sec-websocket-protocol"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+      guard let proto = offered.first(where: { $0.hasPrefix("monio.") }), let pub = match(String(proto.dropFirst(6))) else {
+        failures += 1
+        let delay = min(Double(failures) * 0.25, 2.0)
+        q.asyncAfter(deadline: .now() + delay) { self.respond(c, status: "401 Unauthorized") }
+        return
+      }
+      if pub.conns.count >= 4 { respond(c, status: "503 Service Unavailable"); return }
       let acc = Data(Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString()
-      let h = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(acc)\r\n\r\n"
+      let h = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(acc)\r\nSec-WebSocket-Protocol: \(proto)\r\n\r\n"
       c.send(content: Data(h.utf8), completion: .contentProcessed { [weak self] e in
         guard let self, e == nil else { c.cancel(); return }
         self.attach(c, pub)
       })
     } else { respond(c, status: "404 Not Found") }
+  }
+
+  private var failures = 0
+  /// Constant-time token lookup (no early exit on the first differing byte, no dictionary hit-test on the secret).
+  private func match(_ t: String) -> Publication? {
+    var found: Publication?
+    let tb = Array(t.utf8)
+    for p in pubs.values {
+      let pb = Array(p.token.utf8)
+      var diff = pb.count ^ tb.count
+      for i in 0..<min(pb.count, tb.count) { diff |= Int(pb[i] ^ tb[i]) }
+      if diff == 0 { found = p }
+    }
+    return found
   }
 
   private func attach(_ c: NWConnection, _ pub: Publication) {
@@ -145,7 +169,6 @@ public final class BridgeServer: @unchecked Sendable {
   }
 
   // MARK: page
-  static func page(video: Bool, audio: Bool) -> String { BridgePage.html(video: video, audio: audio) }
 }
 
 /// One viewer socket: latest-wins video slot, bounded audio queue, pings answered, everything else ignored.

@@ -1,0 +1,24 @@
+# Media + OBS bridge: design adjustments (2026-12-17)
+
+Source: Drive design pack 14-18 (ChatGPT) reviewed against the code by Fable 5.2 and an Xross read by a Haiku explorer.
+Where this differs from the pack, the reason is recorded here. Phase 1 is macOS only.
+
+| # | Decision | Reason |
+|---|---|---|
+| D1 | OBS output = a loopback-only HTTP+WebSocket server inside the Sample (`MonioOBSBridge`), page + JPEG video + PCM audio. NOT str0m/WebRTC. | ADR 0266 rejected WS+WebCodecs for LAN origins (no VideoDecoder on plain HTTP, no audio). Neither applies to 127.0.0.1 (secure context; PCM via AudioWorklet). This is the Sample's own adapter, not a replacement for the Xross browser door, which stays the LAN/remote path. |
+| D2 | JPEG first, H.264 (VideoToolbox + WebCodecs) later behind the same wire header. | Fastest to a working demo; OBS 33.0.2 CEF does support WebCodecs on 127.0.0.1 (ADR 0266 measured 60 fps). |
+| D3 | Token in the URL fragment, sent by the page as WebSocket subprotocol `monio.<token>`; per publication, valid only while published; reconnects allowed. | OBS stores the URL and reloads the page, so single-use breaks; a query token lands in logs. A fragment is never sent in HTTP. |
+| D4 | Phase-1 sharing is in-process: one `MediaHub` (`MonioMediaCore`) fans one capture out to preview, meters and OBS bridge. The Rust host hub is not extended yet. | The host hub deep-copies per subscriber into a depth-1 latest-wins queue, wrong for PCM/H.264; helper emits PNG only. A CUA agent on `monio-host` plus the Sample on the same window means two captures until IO03/IO04. Stated plainly, not hidden. |
+| D5 | One clock: host monotonic ns (`MediaClock`). Page plays video and audio with one shared fixed delay mapped from capture timestamps. | Simple and measurable; the flash+beep fixture reports the real offset. |
+| D6 | Media modules are separate SwiftPM targets: `MonioMediaCore` (types, hub, synthetic sources), `MonioOBSBridge` (only target that opens a listener), later `MonioMic`, `MonioCamera`, `MonioSystemAudio`. `MonioCapture` and `MonioConsent` gain no dependency on them. | So the CUA profile can be built without them (SLIM check later). |
+| D7 | System audio: protocol with two backends: ScreenCaptureKit audio first (rides Screen Recording), Core Audio process tap (14.4+, own TCC) later for audio-only. Package stays .macOS(.v13); Sample sets min 14. | Per review. Not started. |
+| D8 | obs-websocket automation (A+) only with the user enabling the server and typing the password; allowlisted requests, never StartRecord/StartStream or touching other inputs. Agents never edit OBS config. | Per review and the session's own safety rules (a config edit to enable the server was refused). |
+| D9 | Reuse from Xross by porting with origin noted: HostClock, LevelMeter, MicrophoneCatalog, MicrophoneSource, SystemAudioTap read-only path, VT/AnnexB. Write fresh: hub, camera data output (Xross has none, only MOV file output), server, page. | Xross reading: `WebcamRecorder` uses AVCaptureMovieFileOutput. Licence provenance of `ScreenCaptureSource` (mentions AGPL/GPL references) must be cleared before lifting. |
+
+Security of the loopback server (implemented in `Bridge.swift`, tested by `native/scripts/obs-bridge-check.mjs`): 127.0.0.1 only; exact Host
+check (DNS rebinding); same-origin Origin check; constant-time token match with growing delay on failures; max 4 viewers; CSP, no-store,
+nosniff, X-Frame-Options, no-referrer; read-only (client frames other than ping/close ignored); revoke on unpublish closes sockets.
+Deferred: map the peer port to a pid and check OBS's signature (DEF-obs-peer-1).
+
+Known gaps: no real devices yet (synthetic sources only), no CSP nonce hardening, `unsafe-inline` script in the page, audio sync not yet measured
+against a recording, listener-lifetime assertion (lsof) not yet automated.
