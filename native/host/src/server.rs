@@ -709,7 +709,7 @@ fn read_checked(
     latest: bool,
     timeout_ms: Option<u64>,
     max_age_ms: Option<u64>,
-) -> Result<(FrameMeta, Vec<u8>), RpcError> {
+) -> Result<(FrameMeta, Arc<[u8]>), RpcError> {
     let stopped = || RpcError::new(ErrorCode::Stopped, "capture.read", "session stopped");
     if !s.writable.load(Ordering::SeqCst) {
         return Err(stopped());

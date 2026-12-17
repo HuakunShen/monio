@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Per window: (start generation, host-side output sequence, pixel size, last valid picture).
-type LastPicture = (u64, u64, [u32; 2], Option<Vec<u8>>);
+type LastPicture = (u64, u64, [u32; 2], Option<Arc<[u8]>>);
 
 /// Largest payload accepted from the helper. Frames over the control limit (256 KiB, minus base64)
 /// are only readable through the data channel.
@@ -282,11 +282,11 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                             h.get("w").and_then(Value::as_u64).unwrap_or(0) as u32,
                             h.get("h").and_then(Value::as_u64).unwrap_or(0) as u32,
                         ],
-                        payload,
+                        Arc::<[u8]>::from(payload),
                     )
                 };
                 let out_seq = last.get(&id).filter(|l| l.0 == fgen).map_or(1, |l| l.1 + 1);
-                last.insert(id.clone(), (fgen, out_seq, size, Some(body.clone())));
+                last.insert(id.clone(), (fgen, out_seq, size, Some(Arc::clone(&body))));
                 sink(RawFrame {
                     seq: out_seq,
                     captured_at: Instant::now(),
