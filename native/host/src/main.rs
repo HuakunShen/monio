@@ -13,6 +13,7 @@ fn main() {
     let mut approval_cmd: Option<String> = None;
     let mut allow_weak_peer = false;
     let mut helper: Option<String> = None;
+    let mut helper_jpeg = false; // JPEG frames instead of PNG (much cheaper to encode and ship for live media)
     let mut helper_full = false; // full-resolution frames: readable only over the data channel
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut token: Option<String> = None;
@@ -92,6 +93,7 @@ fn main() {
             "--allow-weak-peer-requirement" => allow_weak_peer = true,
             "--helper" => helper = a.next(),
             "--helper-full" => helper_full = true,
+            "--helper-jpeg" => helper_jpeg = true,
             "--grant" => {
                 grant = a
                     .next()
@@ -122,7 +124,12 @@ fn main() {
     } else if let Some(h) = helper {
         match monio_native_host::helper::HelperProvider::spawn_with(
             std::path::Path::new(&h),
-            if helper_full { &["--full"] } else { &[] },
+            match (helper_full, helper_jpeg) {
+                (true, true) => &["--full", "--jpeg"],
+                (true, false) => &["--full"],
+                (false, true) => &["--jpeg"],
+                (false, false) => &[],
+            },
         ) {
             Ok(p) => std::sync::Arc::new(p),
             Err(e) => {

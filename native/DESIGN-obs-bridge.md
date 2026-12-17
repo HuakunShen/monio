@@ -64,3 +64,7 @@ Order: (1) helper `--format jpeg|bgra` behind the existing `--full` data channel
 (3) `MonioHostSource: MediaSource` in a new `MonioHostClient` Swift target (HMAC handshake as in `bindings/ts`); (4) Sample switches window tracks to the host when one is running.
 Until then, a CUA agent on monio-host plus the Sample on the same window means two SCStreams. Owner decision needed on one point only: whether the Sample may become a client of
 `monio-host` (adds a host dependency to the Sample) or stays standalone; default chosen: standalone, host source optional.
+
+## Host step 1 done: JPEG frames (2026-12-17)
+`monio-capture-helper --jpeg` and `monio-host --helper-jpeg` serve `image/jpeg` (q 0.7) instead of PNG; the host reports `format=image/jpeg` in `FrameMeta`.
+Verified with the real helper: `monio read 0` returned a valid 960x540 JPEG (10 KB, ageMs 100). Steps 2-4 (audio chunks, MonioHostSource, Sample using the host) remain.
