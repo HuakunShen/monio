@@ -9,6 +9,7 @@ use std::time::Duration;
 fn main() {
     let (mut dir, mut synthetic, mut approve, mut grant) = (None, false, Approve::None, vec![]);
     let mut require_challenge = false;
+    let mut peer_requirement: Option<String> = None;
     let mut helper: Option<String> = None;
     let mut helper_full = false; // full-resolution frames: readable only over the data channel
     let mut token: Option<String> = None;
@@ -50,6 +51,18 @@ fn main() {
                 }
             }
             "--require-challenge" => require_challenge = true,
+            "--peer-requirement" => {
+                // A missing value must never silently disable the gate.
+                peer_requirement = a
+                    .next()
+                    .filter(|r| !r.is_empty() && monio_native_host::peer::SUPPORTED);
+                if peer_requirement.is_none() {
+                    eprintln!(
+                        "--peer-requirement needs a code-signing requirement and is macOS only"
+                    );
+                    std::process::exit(2);
+                }
+            }
             "--helper" => helper = a.next(),
             "--helper-full" => helper_full = true,
             "--grant" => {
@@ -104,6 +117,7 @@ fn main() {
             lease_ms: 0,
             session_policy: None,
             require_challenge,
+            peer_requirement,
         },
         provider,
     ) {

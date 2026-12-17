@@ -24,6 +24,7 @@ fn cfg(d: &std::path::Path) -> HostConfig {
         lease_ms: 0,
         session_policy: None,
         require_challenge: false,
+        peer_requirement: None,
     }
 }
 fn host(tag: &str, p: Arc<dyn Provider>) -> (RunningHost, PathBuf) {

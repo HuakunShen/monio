@@ -49,6 +49,9 @@ pub struct HostConfig {
     pub session_policy: Option<SessionPolicy>,
     /// Refuse the legacy bearer-token hello; only the HMAC challenge handshake authenticates.
     pub require_challenge: bool,
+    /// macOS: code-signing requirement the connecting process must satisfy (audit-token based), e.g.
+    /// `identifier "one.monio.m02probe"`. Checked right after the same-uid check; failure closes the connection.
+    pub peer_requirement: Option<String>,
 }
 
 pub struct RunningHost {
@@ -134,6 +137,7 @@ struct Shared {
     lease: Duration,
     policy: Option<SessionPolicy>,
     require_challenge: bool,
+    peer_requirement: Option<String>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// One-time data-channel tickets: ticket -> (session id, subscription id, expiry).
     tickets: Mutex<HashMap<String, (String, String, std::time::Instant)>>,
@@ -230,6 +234,7 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
         deadlines: Mutex::new(Vec::new()),
         tickets: Mutex::new(HashMap::new()),
         require_challenge: cfg.require_challenge,
+        peer_requirement: cfg.peer_requirement,
         lease: Duration::from_millis(if cfg.lease_ms == 0 {
             15 * 60_000
         } else {
@@ -396,6 +401,9 @@ struct Req {
 fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
     if peer_uid(&c) != Some(unsafe { libc::geteuid() }) {
         return;
+    }
+    if !crate::peer::peer_allowed(&c, sh.peer_requirement.as_deref()) {
+        return; // not the signed embedder we were told to serve
     }
     let _ = c.set_write_timeout(Some(Duration::from_secs(5))); // a non-reader cannot pin us
     let slot: Arc<Mutex<Option<Arc<Session>>>> = Arc::new(Mutex::new(None));
