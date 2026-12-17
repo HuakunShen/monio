@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "host", "client"]
+members = ["core", "host", "client", "record-manifest"]
 
 [workspace.package]
 version = "0.0.1"

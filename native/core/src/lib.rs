@@ -17,6 +17,8 @@ pub mod input;
 pub mod permissions;
 pub mod protocol;
 pub mod queue;
+#[cfg(feature = "record")]
+pub mod record;
 pub mod registry;
 #[cfg(feature = "ui-tree")]
 pub mod uitree;

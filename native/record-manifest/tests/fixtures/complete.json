@@ -1,0 +1,25 @@
+{
+  "schema": "monio.recording",
+  "version": 1,
+  "recordingId": "9f2c0a11b3d4e5f6",
+  "complete": true,
+  "recovered": false,
+  "completeness": "complete",
+  "state": "done",
+  "reason": "requested",
+  "createdAt": "2026-12-18T10:00:00Z",
+  "clock": {"base": "hostMonotonicNs", "hostEpoch": "ab12cd34", "t0HostNs": "123456789", "helperOffsetNs": "-42"},
+  "durationSec": 61.2,
+  "pausedSec": 4.0,
+  "segments": [{"mediaStartSec": 0.0, "mediaEndSec": 30.1, "hostStartNs": "123456789", "hostEndNs": "30223456789"}],
+  "tracks": [
+    {"id": "video", "kind": "video", "file": "video.mp4", "trackIndex": 0, "codec": "h264", "width": 1920, "height": 1080,
+     "fpsNominal": 30.0, "framesWritten": 1830, "framesDropped": 3, "source": {"type": "window", "app": "Safari"}},
+    {"id": "system-audio", "kind": "audio", "file": "video.mp4", "trackIndex": 1, "codec": "aac", "sampleRate": 48000,
+     "channels": 2, "chunksDropped": 0, "firstHostNs": "123456800", "lastHostNs": "61323456789", "lastHostFrame": 2937600, "driftPpm": 12.0},
+    {"id": "mic", "kind": "audio", "file": "mic.m4a", "codec": "aac", "sampleRate": 48000, "channels": 1}
+  ],
+  "limits": {"maxDurationSec": 3600, "maxBytes": 4294967296},
+  "producer": {"monio": "0.0.1", "helper": "0.0.1", "os": "macOS 27.2"},
+  "extensions": {}
+}

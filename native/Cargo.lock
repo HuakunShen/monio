@@ -730,6 +730,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "monio-record-manifest"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pastey"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
