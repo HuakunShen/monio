@@ -151,3 +151,7 @@ Found on the way: with the runtime dir on the external volume `/Volumes/Portable
 
 ## Stable signing: grants survive a rebuild (2026-12-17)
 Sample signed with the Apple Development identity (designated requirement = identifier + certificate CN, not the cdhash). Owner granted Camera + Microphone once; after rebuilding and relaunching the Sample, it still shows "Camera: granted" / "Microphone: granted" without asking again. PASS.
+
+## Sync probe moved onto the shared clock (2026-12-17)
+The earlier 117 ms flash-to-click offset was partly generator phase: the video flash counted frames from its own start and the audio click counted samples from its own start. Both now key off `MediaClock` (`SyncProbe`: first 100 ms of every wall-clock second), so a perfect pipeline shows about 0 offset and any remaining offset is transport + the page's shared play-out delay. Swift tests pass (incl. new `testSyncProbeUsesTheSharedClockForVideoAndAudio`; the audio-level test listens 1.1 s because the click now follows the wall clock).
+NOT yet re-measured: the OBS recording with the new probe (the 117 ms figure is stale and should not be quoted as pipeline latency).
