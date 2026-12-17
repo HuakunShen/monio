@@ -41,6 +41,7 @@ type Pending = { resolve(v: any): void; reject(e: unknown): void };
 
 export class MonioClient implements AsyncDisposable {
   #sock: net.Socket;
+  #sockPath = "";
   #buf = Buffer.alloc(0);
   #next = 1;
   #pending = new Map<string, Pending>();
@@ -67,6 +68,7 @@ export class MonioClient implements AsyncDisposable {
       sock.once("error", rej);
     });
     const c = new MonioClient(sock);
+    c.#sockPath = path.join(opts.runtimeDir, "host.sock");
     try {
       // Challenge handshake: the token never crosses the socket and the host must prove it has it.
       const name = opts.name ?? "ts";
@@ -132,6 +134,12 @@ export class MonioClient implements AsyncDisposable {
     });
   }
 
+  /** Large-frame channel for a subscription: raw bytes, no base64, no 256 KiB limit. */
+  async openDataChannel(subscription: string): Promise<DataChannel> {
+    const t = await this.call("capture.dataChannel", { subscription });
+    return DataChannel.attach(this.#sockPath, t.ticket, t.maxFrameBytes);
+  }
+
   async openSession(request: string[] = ["metadata.list", "target.select", "screen.read"]): Promise<string> {
     return (await this.call("session.open", { purpose: "preview", request })).session;
   }
@@ -146,6 +154,74 @@ export class MonioClient implements AsyncDisposable {
   permission(capability: string) { return this.call("permissions.check", { capability }); }
 
   dispose() { this.#closed = true; this.#sock.destroy(); }
+  async [Symbol.asyncDispose]() { this.dispose(); }
+}
+
+/** Data connection bound to one session and subscription by a single-use ticket; pull model (latest wins). */
+export class DataChannel implements AsyncDisposable {
+  #sock: net.Socket;
+  #buf = Buffer.alloc(0);
+  #waiter: (() => void) | null = null;
+  #ended = false;
+  #next = 1;
+  #max: number;
+  private constructor(sock: net.Socket, max: number) {
+    this.#sock = sock; this.#max = max;
+    sock.on("data", (d) => { this.#buf = Buffer.concat([this.#buf, d]); this.#wake(); });
+    const end = () => { this.#ended = true; this.#wake(); };
+    sock.on("close", end); sock.on("error", end);
+  }
+  #wake() { const w = this.#waiter; this.#waiter = null; w?.(); }
+  async #need(n: number, signal?: AbortSignal): Promise<Buffer> {
+    while (this.#buf.length < n) {
+      if (this.#ended) throw new Error("data channel closed");
+      if (signal?.aborted) throw signal.reason;
+      await new Promise<void>((res) => {
+        this.#waiter = res;
+        signal?.addEventListener("abort", () => res(), { once: true });
+      });
+    }
+    const out = this.#buf.subarray(0, n);
+    this.#buf = this.#buf.subarray(n);
+    return out;
+  }
+  async #rpc(method: string, params: object, signal?: AbortSignal): Promise<any> {
+    const id = String(this.#next++);
+    const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    const head = Buffer.alloc(4); head.writeUInt32BE(body.length);
+    this.#sock.write(Buffer.concat([head, body]));
+    const n = (await this.#need(4, signal)).readUInt32BE(0);
+    if (n === 0 || n > MAX_FRAME) { this.#sock.destroy(); throw new Error("illegal frame length"); }
+    const msg = JSON.parse((await this.#need(n, signal)).toString("utf8"));
+    if (String(msg.id) !== id) { this.#sock.destroy(); throw new Error("id mismatch"); }
+    if (msg.error) {
+      const e = msg.error.data;
+      throw new MonioError(e.code, e.stage, e.message, e.retryable, e.nextAction ?? null, e.correlationId, e.effect);
+    }
+    return msg.result;
+  }
+  static async attach(sockPath: string, ticket: string, max: number): Promise<DataChannel> {
+    const sock = net.createConnection(sockPath);
+    await new Promise<void>((res, rej) => { sock.once("connect", () => res()); sock.once("error", rej); });
+    const d = new DataChannel(sock, max);
+    try { await d.#rpc("data.attach", { ticket }); } catch (e) { d.dispose(); throw e; }
+    return d;
+  }
+  /** Next frame; `latest: true` returns the newest without waiting. */
+  async next(opts: { timeoutMs?: number; maxAgeMs?: number; latest?: boolean; signal?: AbortSignal } = {}): Promise<Frame> {
+    try {
+      const r = await this.#rpc("data.read", { timeoutMs: opts.timeoutMs ?? 1000, maxAgeMs: opts.maxAgeMs, latest: opts.latest ?? false }, opts.signal);
+      const len = Number(r.len);
+      if (!Number.isSafeInteger(len) || len < 0 || len > this.#max) { this.#sock.destroy(); throw new Error("frame larger than advertised cap"); }
+      const payload = new Uint8Array(await this.#need(len, opts.signal));
+      return { ...r.meta, payload };
+    } catch (e) {
+      // An abort mid-read leaves the byte stream half consumed: the channel cannot be reused.
+      if (opts.signal?.aborted) this.#sock.destroy();
+      throw e;
+    }
+  }
+  dispose() { this.#sock.destroy(); }
   async [Symbol.asyncDispose]() { this.dispose(); }
 }
 
@@ -175,6 +251,8 @@ export class Subscription implements AsyncIterable<Frame>, AsyncDisposable {
     }
   }
   [Symbol.asyncIterator]() { return this.frames(); }
+  /** Open the large-frame data channel for this subscription. */
+  openDataChannel(): Promise<DataChannel> { return this.c.openDataChannel(this.id); }
   async dispose() {
     if (this.#done) return;
     this.#done = true;

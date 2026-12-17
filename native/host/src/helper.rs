@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 /// Per window: (start generation, host-side output sequence, pixel size, last valid picture).
 type LastPicture = (u64, u64, [u32; 2], Option<Vec<u8>>);
 
-const MAX_PAYLOAD: usize = 192 * 1024;
+/// Largest payload accepted from the helper. Frames over the control limit (256 KiB, minus base64)
+/// are only readable through the data channel.
+const MAX_PAYLOAD: usize = 32 * 1024 * 1024;
 
 struct Inner {
     stdin: Mutex<ChildStdin>,
@@ -42,7 +44,12 @@ pub struct HelperProvider {
 
 impl HelperProvider {
     pub fn spawn(helper: &Path) -> std::io::Result<Self> {
+        Self::spawn_with(helper, &[])
+    }
+    /// `args` go to the helper, e.g. `--full` for full-resolution frames (data channel only).
+    pub fn spawn_with(helper: &Path, args: &[&str]) -> std::io::Result<Self> {
         let mut child = Command::new(helper)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

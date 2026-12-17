@@ -71,3 +71,27 @@ test("AbortSignal ends iteration, dispose releases the subscription, bad token i
     await assert.rejects(MonioClient.connect({ runtimeDir: dir }), (e: MonioError) => e.code === "notAuthorized");
   } finally { child.kill(); }
 });
+
+test("data channel: frames arrive as raw bytes, ticket is single use, stop closes it", async () => {
+  const { dir, child } = await startHost();
+  try {
+    await using c = await MonioClient.connect({ runtimeDir: dir, name: "dc" });
+    await c.openSession();
+    const t = (await c.targets())[0];
+    await c.pick(t.target);
+    await using sub = await c.subscribe(t.target, { maxFps: 30 });
+    await using ch = await sub.openDataChannel();
+    const f = await ch.next({ timeoutMs: 2000 });
+    assert.match(marker(f.payload), /^SRC-/);
+    assert.equal(f.status, "live");
+    const g = await ch.next({ timeoutMs: 2000 });
+    assert.ok(g.seq > f.seq);
+    // a ticket cannot be replayed
+    const tk = await c.call("capture.dataChannel", { subscription: sub.id });
+    const { DataChannel } = await import("../src/index.ts");
+    await (await DataChannel.attach(path.join(dir, "host.sock"), tk.ticket, tk.maxFrameBytes)).dispose();
+    await assert.rejects(DataChannel.attach(path.join(dir, "host.sock"), tk.ticket, tk.maxFrameBytes));
+    await c.call("session.stop");
+    await assert.rejects(ch.next({ timeoutMs: 500 }));
+  } finally { child.kill(); }
+});

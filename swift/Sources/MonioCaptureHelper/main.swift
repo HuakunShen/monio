@@ -4,7 +4,7 @@
 //   {"t":"list","windows":[{"id","app","title","w","h"}]}  {"t":"frame","id","seq","w","h","len"}+PNG
 //   {"t":"error","id","msg"}  {"t":"stopped","id","msg"}
 // Frames are PNG, downscaled until they fit `maxBytes` (the host frame limit is 256 KiB and
-// base64 inflates by a third). v0 control-channel transport; a data channel is future work.
+// base64 inflates by a third). With `--full` frames are not downscaled and are meant for the data channel.
 // Never prompts: Screen Recording must already be granted to the process that launches this.
 import AppKit
 import CoreImage
@@ -23,11 +23,14 @@ func emit(_ header: [String: Any], payload: Data? = nil) {
   outLock.unlock()
 }
 
-let maxBytes = 150_000
+// `--full`: full-resolution frames (no downscale), for the host's data channel. Default keeps the
+// control-channel limit.
+let full = CommandLine.arguments.contains("--full")
+let maxBytes = full ? 24_000_000 : 150_000
 let ctx = CIContext()
 func png(_ buf: CVPixelBuffer) -> (Data, Int, Int)? {
   let ci = CIImage(cvPixelBuffer: buf)
-  var scale = min(1.0, 960.0 / Double(max(Int(ci.extent.width), 1)))
+  var scale = full ? 1.0 : min(1.0, 960.0 / Double(max(Int(ci.extent.width), 1)))
   for _ in 0..<6 {
     let img = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
     if let d = ctx.pngRepresentation(of: img, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!),

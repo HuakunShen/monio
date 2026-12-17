@@ -10,6 +10,7 @@ fn main() {
     let (mut dir, mut synthetic, mut approve, mut grant) = (None, false, Approve::None, vec![]);
     let mut require_challenge = false;
     let mut helper: Option<String> = None;
+    let mut helper_full = false; // full-resolution frames: readable only over the data channel
     let mut token: Option<String> = None;
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
@@ -50,6 +51,7 @@ fn main() {
             }
             "--require-challenge" => require_challenge = true,
             "--helper" => helper = a.next(),
+            "--helper-full" => helper_full = true,
             "--grant" => {
                 grant = a
                     .next()
@@ -78,7 +80,10 @@ fn main() {
     let provider: std::sync::Arc<dyn monio_native_core::capture::Provider> = if synthetic {
         SyntheticProvider::lab(Duration::from_millis(10))
     } else if let Some(h) = helper {
-        match monio_native_host::helper::HelperProvider::spawn(std::path::Path::new(&h)) {
+        match monio_native_host::helper::HelperProvider::spawn_with(
+            std::path::Path::new(&h),
+            if helper_full { &["--full"] } else { &[] },
+        ) {
             Ok(p) => std::sync::Arc::new(p),
             Err(e) => {
                 eprintln!("cannot start capture helper {h}: {e}");

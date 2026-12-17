@@ -1,6 +1,6 @@
 # Large-frame data channel (design, NOT built)
 
-Status: design only. Today frames are PNG, base64, inside the 256 KiB JSON-RPC control frame, and the Swift helper
+Status: BUILT with the deviations listed in README (same socket after `data.attach`, single-use ticket instead of HMAC proof, pull model). Original design text follows. Today frames are PNG, base64, inside the 256 KiB JSON-RPC control frame, and the Swift helper
 shrinks windows to stay under ~150 KB. That is the v0 limit this document removes.
 
 ## Goal

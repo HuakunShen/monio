@@ -1,5 +1,5 @@
 //! Tests closing the deferred review items (SIMULATED provider). Names carry the DEF id.
-use monio_native_client::{Client, ClientError};
+use monio_native_client::{Client, ClientError, DataChannel};
 use monio_native_core::capture::{Provider, Sink, SourceDesc, SyntheticProvider, parse_synthetic};
 use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_host::{Approve, HostConfig, RunningHost, start};
@@ -269,7 +269,7 @@ fn def_conn_8_preauth_deadline_health_and_limits() {
     use std::io::{Read, Write};
     let mut raw = std::os::unix::net::UnixStream::connect(d.join("host.sock")).unwrap();
     raw.write_all(&[0]).unwrap();
-    raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let _ = raw.set_read_timeout(Some(Duration::from_secs(3))); // may be EINVAL once the peer closed
     let t0 = Instant::now();
     let mut buf = [0u8; 1];
     assert_eq!(raw.read(&mut buf).unwrap_or(0), 0, "connection closed");
@@ -730,4 +730,160 @@ fn many_short_connections_do_not_pin_file_descriptors() {
         "fds grew from {base} to {after}: connections are pinned after close"
     );
     assert!(Client::connect(&d, "still-works").is_ok());
+}
+
+/// Wraps a provider and inflates every frame to `size` bytes of a recognisable pattern (SIMULATED).
+struct Big(Arc<SyntheticProvider>, usize);
+impl Provider for Big {
+    fn name(&self) -> &'static str {
+        "synthetic"
+    }
+    fn is_simulated(&self) -> bool {
+        true
+    }
+    fn list(&self) -> Vec<SourceDesc> {
+        self.0.list()
+    }
+    fn start(&self, id: &str, inc: u64, sink: Sink) -> Result<Box<dyn Any + Send>, RpcError> {
+        let n = self.1;
+        let inflate: Sink = Arc::new(move |mut f| {
+            let seed = f.payload.first().copied().unwrap_or(0);
+            f.payload = (0..n).map(|i| seed ^ (i % 251) as u8).collect();
+            sink(f)
+        });
+        self.0.start(id, inc, inflate)
+    }
+}
+
+fn big_setup(tag: &str, size: usize) -> (RunningHost, PathBuf, Client, String) {
+    let (h, d) = host(tag, Arc::new(Big(lab(), size)));
+    let mut c = Client::connect(&d, tag).unwrap();
+    c.open_session().unwrap();
+    let t = first_target(&mut c);
+    let sub = c.subscribe(&t, 30).unwrap();
+    (h, d, c, sub)
+}
+
+#[test]
+fn data_channel_delivers_frames_far_beyond_the_control_limit() {
+    let size = 3 * 1024 * 1024;
+    let (_h, _d, mut c, sub) = big_setup("dc-big", size);
+    // The control path cannot carry it: it fails with a typed limit error, not a dropped connection.
+    assert_eq!(
+        code(c.next_frame(&sub, 2000).unwrap_err()),
+        ErrorCode::ResourceLimit
+    );
+    let mut d = c.data_channel(&sub).unwrap();
+    let (m1, b1) = d.next(2000, None, false).unwrap();
+    assert_eq!(b1.len(), size);
+    let seed = b1[0];
+    assert!(
+        b1.iter()
+            .enumerate()
+            .all(|(i, v)| *v == seed ^ (i % 251) as u8),
+        "payload arrived intact"
+    );
+    let (m2, _) = d.next(2000, None, false).unwrap();
+    assert!(m2.seq > m1.seq, "next frame is a newer one");
+    assert_eq!(m2.status, "live");
+    // The control channel stays usable alongside it.
+    assert!(c.targets().is_ok());
+}
+
+#[test]
+fn data_channel_ticket_is_single_use_and_session_bound() {
+    let (h, d, mut c, sub) = big_setup("dc-ticket", 1024);
+    let t = c
+        .call("capture.dataChannel", json!({"subscription": sub}))
+        .unwrap();
+    let ticket = t["ticket"].as_str().unwrap().to_string();
+    assert!(DataChannel::attach(&d.join("host.sock"), "0123456789abcdef", 1 << 20).is_err());
+    assert!(DataChannel::attach(&d.join("host.sock"), &ticket, 1 << 20).is_ok());
+    assert!(
+        DataChannel::attach(&d.join("host.sock"), &ticket, 1 << 20).is_err(),
+        "a ticket cannot be replayed"
+    );
+    // Another session cannot mint a ticket for this subscription.
+    let mut other = Client::connect(&d, "other").unwrap();
+    other.open_session().unwrap();
+    assert_eq!(
+        code(
+            other
+                .call("capture.dataChannel", json!({"subscription": sub}))
+                .unwrap_err()
+        ),
+        ErrorCode::NotAuthorized
+    );
+    drop(h);
+}
+
+#[test]
+fn data_channel_closes_with_the_session_and_stalled_reader_does_not_block_stop() {
+    let (h, d, mut c, sub) = big_setup("dc-stop", 2 * 1024 * 1024);
+    let mut chan = c.data_channel(&sub).unwrap();
+    assert!(chan.next(2000, None, false).is_ok());
+    // A second client sits on a data channel without ever reading a frame.
+    let mut c2 = Client::connect(&d, "stalled").unwrap();
+    c2.open_session().unwrap();
+    let t2 = first_target(&mut c2);
+    let sub2 = c2.subscribe(&t2, 30).unwrap();
+    // Raw data connection that requests big frames and never reads them: the host blocks writing to it.
+    let tk = c2
+        .call("capture.dataChannel", json!({"subscription": sub2}))
+        .unwrap();
+    let mut raw = std::os::unix::net::UnixStream::connect(d.join("host.sock")).unwrap();
+    let send = |s: &mut std::os::unix::net::UnixStream, v: serde_json::Value| {
+        monio_native_core::wire::write_frame(s, &serde_json::to_vec(&v).unwrap()).unwrap()
+    };
+    send(
+        &mut raw,
+        json!({"jsonrpc":"2.0","id":"1","method":"data.attach","params":{"ticket":tk["ticket"]}}),
+    );
+    monio_native_core::wire::read_frame(&mut raw)
+        .unwrap()
+        .unwrap();
+    for i in 0..4 {
+        send(
+            &mut raw,
+            json!({"jsonrpc":"2.0","id":format!("r{i}"),"method":"data.read","params":{"timeoutMs":500}}),
+        );
+    }
+    std::thread::sleep(Duration::from_millis(300)); // let the host fill the socket buffer and block
+    let t0 = Instant::now();
+    c.stop().unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "stop is not queued behind data traffic"
+    );
+    assert!(
+        chan.next(500, None, false).is_err(),
+        "data channel is closed after stop"
+    );
+    assert!(h.stop_all() >= 1);
+    assert!(c2.next_frame(&sub2, 200).is_err());
+    // c2's blocked data connection is closed by the host too (its session is stopped): reading ends in EOF/error.
+    let _ = raw.set_read_timeout(Some(Duration::from_secs(3))); // may be EINVAL once the peer closed
+    let mut sink = vec![0u8; 1 << 20];
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::io::Read::read(&mut raw, &mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => assert!(Instant::now() < end, "data connection never closed"),
+        }
+    }
+}
+
+#[test]
+fn data_channel_respects_max_age_and_unsubscribe() {
+    let (_h, _d, mut c, sub) = big_setup("dc-age", 4096);
+    let mut chan = c.data_channel(&sub).unwrap();
+    assert!(chan.next(2000, Some(5000), false).is_ok());
+    assert!(
+        c.call("capture.unsubscribe", json!({"subscription": sub}))
+            .is_ok()
+    );
+    assert!(
+        chan.next(300, None, false).is_err(),
+        "no frames after the subscription is gone"
+    );
 }

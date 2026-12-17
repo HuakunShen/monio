@@ -19,6 +19,7 @@ pub enum ClientError {
 }
 
 pub struct Client {
+    sock: std::path::PathBuf,
     stream: UnixStream,
     next: u64,
     pub hello: HelloResult,
@@ -40,6 +41,7 @@ impl Client {
         let stream = UnixStream::connect(sock)?;
         verify_peer(&stream)?;
         let mut c = Client {
+            sock: sock.to_path_buf(),
             stream,
             next: 1,
             hello: HelloResult {
@@ -160,6 +162,18 @@ impl Client {
             unb64(&r.payload_b64).ok_or_else(|| ClientError::Protocol("bad payload".into()))?,
         ))
     }
+    /// Open the large-frame data channel for a subscription (raw bytes, no base64, no 256 KiB limit).
+    /// Frames are pulled: one request, one header plus exactly `len` bytes. Closing the control
+    /// connection or stopping the session closes this channel too.
+    pub fn data_channel(&mut self, sub: &str) -> Result<DataChannel, ClientError> {
+        let t = self.call("capture.dataChannel", json!({"subscription": sub}))?;
+        let ticket = t["ticket"]
+            .as_str()
+            .ok_or_else(|| ClientError::Protocol("no ticket".into()))?
+            .to_string();
+        let max = t["maxFrameBytes"].as_u64().unwrap_or(0) as usize;
+        DataChannel::attach(&self.sock, &ticket, max)
+    }
     pub fn stop(&mut self) -> Result<Value, ClientError> {
         self.call("session.stop", json!({}))
     }
@@ -217,4 +231,73 @@ fn verify_peer(s: &UnixStream) -> Result<(), ClientError> {
         ));
     }
     Ok(())
+}
+
+/// A data connection bound to one session and one subscription by a single-use ticket.
+pub struct DataChannel {
+    stream: UnixStream,
+    next: u64,
+    max: usize,
+}
+impl DataChannel {
+    /// Attach with a ticket (public so tests can present a wrong or replayed one).
+    pub fn attach(sock: &Path, ticket: &str, max: usize) -> Result<Self, ClientError> {
+        verify_private_path(sock)?;
+        let stream = UnixStream::connect(sock)?;
+        verify_peer(&stream)?;
+        let mut d = DataChannel {
+            stream,
+            next: 1,
+            max,
+        };
+        d.roundtrip("data.attach", json!({"ticket": ticket}))?;
+        Ok(d)
+    }
+    fn roundtrip(&mut self, method: &str, params: Value) -> Result<Value, ClientError> {
+        let id = self.next.to_string();
+        self.next += 1;
+        let mut req = json!({"jsonrpc":"2.0","id":id,"method":method});
+        if let (Some(o), Some(p)) = (req.as_object_mut(), params.as_object()) {
+            o.extend(p.clone());
+        }
+        req["params"] = params;
+        wire::write_frame(&mut self.stream, &serde_json::to_vec(&req).unwrap())?;
+        let raw = wire::read_frame(&mut self.stream)?
+            .ok_or_else(|| ClientError::Protocol("host closed".into()))?;
+        let v: Value =
+            serde_json::from_slice(&raw).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        if v["id"] != json!(id) {
+            return Err(ClientError::Protocol("id mismatch".into()));
+        }
+        if let Some(e) = v.get("error") {
+            return Err(serde_json::from_value::<RpcError>(e["data"].clone())
+                .map(ClientError::Rpc)
+                .unwrap_or_else(|_| ClientError::Protocol(e.to_string())));
+        }
+        Ok(v["result"].clone())
+    }
+    /// Next frame (waits up to `timeout_ms`); `latest` returns the newest without waiting.
+    pub fn next(
+        &mut self,
+        timeout_ms: u64,
+        max_age_ms: Option<u64>,
+        latest: bool,
+    ) -> Result<(FrameMeta, Vec<u8>), ClientError> {
+        let mut p = json!({"timeoutMs": timeout_ms, "latest": latest});
+        if let Some(m) = max_age_ms {
+            p["maxAgeMs"] = json!(m);
+        }
+        let r = self.roundtrip("data.read", p)?;
+        let meta: FrameMeta = serde_json::from_value(r["meta"].clone())
+            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let len = r["len"].as_u64().unwrap_or(u64::MAX) as usize;
+        if len > self.max.max(1) {
+            return Err(ClientError::Protocol(
+                "frame larger than advertised cap".into(),
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        std::io::Read::read_exact(&mut self.stream, &mut buf)?;
+        Ok((meta, buf))
+    }
 }

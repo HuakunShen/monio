@@ -16,6 +16,9 @@ const MAX_CONNECTIONS: usize = 32;
 const MAX_SUBS: usize = 8;
 const MAX_ID_LEN: usize = 64;
 const MAX_OPS: usize = 256;
+const MAX_TICKETS: usize = 64;
+/// Hard cap for one raw data-channel frame; a larger one is dropped (the reader gets an error header).
+const MAX_DATA_FRAME: usize = 64 * 1024 * 1024;
 const STALE_AFTER_MS: u64 = 2000;
 const MAX_SOCKET_PATH: usize = 100; // sun_path is ~104 bytes
 
@@ -113,6 +116,8 @@ struct Session {
     ops: Mutex<HashMap<String, (u64, Value)>>, // opId -> (params hash, result); bounded
     lease_until: Mutex<std::time::Instant>,
     hard_until: std::time::Instant, // a lease can be renewed, never past this
+    /// Attached data connections; closed when the session stops.
+    data_streams: Mutex<Vec<UnixStream>>,
 }
 
 struct Shared {
@@ -129,6 +134,8 @@ struct Shared {
     policy: Option<SessionPolicy>,
     require_challenge: bool,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// One-time data-channel tickets: ticket -> (session id, subscription id, expiry).
+    tickets: Mutex<HashMap<String, (String, String, std::time::Instant)>>,
     probe: Box<dyn PermissionProbe>,
     conns: AtomicU64,
     counters: Mutex<HashMap<(String, String), u64>>, // simulated fixture state
@@ -220,6 +227,7 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
         host_caps: cfg.granted_capabilities.clone(),
         policy: cfg.session_policy,
         deadlines: Mutex::new(Vec::new()),
+        tickets: Mutex::new(HashMap::new()),
         require_challenge: cfg.require_challenge,
         lease: Duration::from_millis(if cfg.lease_ms == 0 {
             15 * 60_000
@@ -373,6 +381,9 @@ fn stop_now(sh: &Arc<Shared>, s: &Arc<Session>) {
     s.writable.store(false, Ordering::SeqCst);
     s.released
         .fetch_add(sh.hub.release_session(&s.id), Ordering::SeqCst);
+    for d in s.data_streams.lock().unwrap().drain(..) {
+        let _ = d.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 struct Req {
@@ -401,7 +412,7 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
     // is never queued behind a blocked read on this connection.
     let (tx, rx) = std::sync::mpsc::sync_channel::<Req>(16);
     let reader = c.try_clone().ok().map(|mut rc| {
-        let (slot, sh) = (slot.clone(), sh.clone());
+        let (slot, sh, flag) = (slot.clone(), sh.clone(), authed_flag.clone());
         std::thread::spawn(move || {
             while let Ok(Some(frame)) = wire::read_frame(&mut rc) {
                 let Ok(req) = serde_json::from_slice::<Value>(&frame) else {
@@ -418,6 +429,12 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
                 if req.get("jsonrpc") != Some(&json!("2.0"))
                     || id.to_string().len() > MAX_ID_LEN + 2
                 {
+                    break;
+                }
+                if method == "data.attach" && !flag.load(Ordering::SeqCst) {
+                    // This connection becomes a data connection: the reader thread serves it to the end.
+                    let params = req.get("params").cloned().unwrap_or(json!({}));
+                    serve_data(&sh, &mut rc, &id, &params, &flag);
                     break;
                 }
                 if method == "session.stop" {
@@ -481,6 +498,154 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
         stop_now(sh, &s);
         sh.sessions.lock().unwrap().remove(&s.id);
     }
+}
+
+/// Data connection: a JSON header frame, then exactly `len` raw bytes, per request. Pull model, so a slow
+/// reader never queues frames (the hub already keeps only the latest) and never touches the control channel.
+fn serve_data(sh: &Arc<Shared>, c: &mut UnixStream, id: &Value, p: &Value, authed: &AtomicBool) {
+    let fail = |c: &mut UnixStream, e: RpcError| {
+        let _ = wire::write_frame(
+            c,
+            &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"error":e.to_json()})).unwrap(),
+        );
+    };
+    let bad = || RpcError::new(ErrorCode::NotAuthorized, "data.attach", "bad ticket");
+    let Some(ticket) = p.get("ticket").and_then(Value::as_str) else {
+        return fail(c, bad());
+    };
+    // Single use: removed whether or not it turns out valid.
+    let entry = sh.tickets.lock().unwrap().remove(ticket);
+    let Some((sid, sub_id, exp)) = entry.filter(|e| e.2 > std::time::Instant::now()) else {
+        return fail(c, bad());
+    };
+    let (Some(s), Some(sub)) = (
+        sh.sessions.lock().unwrap().get(&sid).cloned(),
+        sh.hub.subscription(&sub_id),
+    ) else {
+        return fail(c, bad());
+    };
+    let _ = exp;
+    if !s.writable.load(Ordering::SeqCst) {
+        return fail(
+            c,
+            RpcError::new(ErrorCode::Stopped, "data.attach", "session stopped"),
+        );
+    }
+    // Register for stop-time shutdown BEFORE confirming, then re-check, so a stop cannot slip between.
+    match c.try_clone() {
+        Ok(cl) => s.data_streams.lock().unwrap().push(cl),
+        Err(_) => return,
+    }
+    if !s.writable.load(Ordering::SeqCst) {
+        return fail(
+            c,
+            RpcError::new(ErrorCode::Stopped, "data.attach", "session stopped"),
+        );
+    }
+    authed.store(true, Ordering::SeqCst); // cancels the pre-auth deadline
+    if !wire::write_frame(
+        c,
+        &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"result":{"ok":true}})).unwrap(),
+    )
+    .is_ok()
+    {
+        return;
+    }
+    while let Ok(Some(frame)) = wire::read_frame(c) {
+        let Ok(req) = serde_json::from_slice::<Value>(&frame) else {
+            return;
+        };
+        let rid = req.get("id").cloned().unwrap_or(Value::Null);
+        // Keep the control session's lease alive while it is being read through the data channel.
+        {
+            let mut l = s.lease_until.lock().unwrap();
+            *l = (std::time::Instant::now() + sh.lease).min(s.hard_until);
+        }
+        let r = read_checked(
+            sh,
+            &s,
+            &sub,
+            req.get("latest").and_then(Value::as_bool).unwrap_or(false),
+            req.get("timeoutMs").and_then(Value::as_u64),
+            req.get("maxAgeMs").and_then(Value::as_u64),
+        );
+        let sent = match r {
+            Ok((meta, pl)) if pl.len() <= MAX_DATA_FRAME => {
+                let h = json!({"jsonrpc":"2.0","id":rid,"result":{"meta":meta,"len":pl.len()}});
+                let ok = wire::write_frame(c, &serde_json::to_vec(&h).unwrap()).is_ok();
+                ok && std::io::Write::write_all(c, &pl).is_ok()
+            }
+            Ok(_) => wire::write_frame(
+                c,
+                &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":rid,"error":
+                    RpcError::new(ErrorCode::ResourceLimit, "data.read", "frame exceeds the data-channel cap").to_json()}))
+                .unwrap(),
+            )
+            .is_ok(),
+            Err(e) => wire::write_frame(
+                c,
+                &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":rid,"error":e.to_json()})).unwrap(),
+            )
+            .is_ok(),
+        };
+        if !sent || !s.writable.load(Ordering::SeqCst) {
+            return;
+        }
+    }
+}
+
+/// Shared by `capture.next|latest` (base64 on the control channel) and the data channel (raw bytes).
+/// Order matters: stop wins, the source is re-resolved before and after any wait, age is stamped last.
+fn read_checked(
+    sh: &Arc<Shared>,
+    s: &Arc<Session>,
+    sub: &monio_native_core::capture::Subscription,
+    latest: bool,
+    timeout_ms: Option<u64>,
+    max_age_ms: Option<u64>,
+) -> Result<(FrameMeta, Vec<u8>), RpcError> {
+    let stopped = || RpcError::new(ErrorCode::Stopped, "capture.read", "session stopped");
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    // Re-validate the source at read time: closed or replaced => stale, no pixels.
+    sh.hub.resolve(&s.id, sub.target())?;
+    let frame = if latest {
+        sub.latest().map(|(m, pl)| (m, pl, 0))
+    } else {
+        sub.take(Duration::from_millis(
+            timeout_ms.unwrap_or(1000).min(10_000),
+        ))
+    };
+    // Stop wins over everything else (it also purges this session's refs).
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    // Re-check after any wait: a frame that raced a close/replace is not returned.
+    sh.hub.resolve(&s.id, sub.target())?;
+    let (mut meta, pl, dropped) = frame.ok_or_else(|| {
+        RpcError::new(ErrorCode::FreshUnavailable, "capture.read", "no frame yet").retryable()
+    })?;
+    meta.dropped_before = dropped;
+    let born: u64 = meta.capture_monotonic_ns.parse().unwrap_or(0);
+    meta.age_ms = monio_native_core::capture::now_ns().saturating_sub(born) / 1_000_000;
+    // A frame is only "live" while recent; a heartbeat or old cache is never presented as fresh.
+    meta.status = if meta.age_ms > STALE_AFTER_MS {
+        "stale".into()
+    } else {
+        "live".into()
+    };
+    if let Some(max) = max_age_ms
+        && meta.age_ms > max
+    {
+        return Err(RpcError::new(
+            ErrorCode::StaleFrame,
+            "capture.read",
+            "newest frame is older than maxAgeMs",
+        )
+        .retryable());
+    }
+    Ok((meta, pl))
 }
 
 fn require(s: &Session, cap: &str, stage: &str) -> Result<(), RpcError> {
@@ -640,6 +805,7 @@ fn dispatch(
                 denied.extend(drop);
             }
             let s = Arc::new(Session {
+                data_streams: Mutex::new(Vec::new()),
                 id: random_hex(8),
                 generation: AtomicU64::new(1),
                 writable: AtomicBool::new(true),
@@ -781,64 +947,49 @@ fn dispatch(
             let sub = sh.hub.subscription(sid).ok_or_else(|| {
                 RpcError::new(ErrorCode::NotFound, "capture.read", "subscription gone")
             })?;
-            // Stopped sessions get `stopped`, not a misleading stale/unknown.
-            if !s.writable.load(Ordering::SeqCst) {
-                return Err(RpcError::new(
-                    ErrorCode::Stopped,
-                    "capture.read",
-                    "session stopped",
-                ));
-            }
-            // Re-validate the source at read time: closed or replaced => stale, no pixels.
-            sh.hub.resolve(&s.id, sub.target())?;
-            let frame = if method == "capture.latest" {
-                sub.latest().map(|(m, pl)| (m, pl, 0))
-            } else {
-                let ms = p
-                    .get("timeoutMs")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1000)
-                    .min(10_000);
-                sub.take(Duration::from_millis(ms))
-            };
-            // Stop wins over everything else (it also purges this session's refs).
-            if !s.writable.load(Ordering::SeqCst) {
-                return Err(RpcError::new(
-                    ErrorCode::Stopped,
-                    "capture.read",
-                    "session stopped",
-                ));
-            }
-            // Re-check after any wait: a frame that raced a close/replace is not returned.
-            sh.hub.resolve(&s.id, sub.target())?;
-            let (mut meta, pl, dropped) = frame.ok_or_else(|| {
-                RpcError::new(ErrorCode::FreshUnavailable, "capture.read", "no frame yet")
-                    .retryable()
-            })?;
-            meta.dropped_before = dropped;
-            let born: u64 = meta.capture_monotonic_ns.parse().unwrap_or(0);
-            meta.age_ms = monio_native_core::capture::now_ns().saturating_sub(born) / 1_000_000;
-            // A frame is only "live" while recent; a heartbeat or old cache is never presented as fresh.
-            meta.status = if meta.age_ms > STALE_AFTER_MS {
-                "stale".into()
-            } else {
-                "live".into()
-            };
-            if let Some(max) = p.get("maxAgeMs").and_then(Value::as_u64)
-                && meta.age_ms > max
-            {
-                return Err(RpcError::new(
-                    ErrorCode::StaleFrame,
-                    "capture.read",
-                    "newest frame is older than maxAgeMs",
-                )
-                .retryable());
-            }
+            let (meta, pl) = read_checked(
+                sh,
+                &s,
+                &sub,
+                method == "capture.latest",
+                p.get("timeoutMs").and_then(Value::as_u64),
+                p.get("maxAgeMs").and_then(Value::as_u64),
+            )?;
             Ok(serde_json::to_value(FrameReply {
                 meta,
                 payload_b64: b64(&pl),
             })
             .unwrap())
+        }
+        "capture.dataChannel" => {
+            let s = need_session(session)?;
+            require(&s, "screen.read", "capture.dataChannel")?;
+            let sid = param(&p, "subscription")?;
+            if sh.hub.session_of(sid).as_deref() != Some(&s.id)
+                || !s.writable.load(Ordering::SeqCst)
+            {
+                return Err(RpcError::new(
+                    ErrorCode::NotAuthorized,
+                    "capture.dataChannel",
+                    "unknown subscription",
+                ));
+            }
+            let mut t = sh.tickets.lock().unwrap();
+            let now = std::time::Instant::now();
+            t.retain(|_, v| v.2 > now);
+            if t.len() >= MAX_TICKETS {
+                return Err(RpcError::new(
+                    ErrorCode::ResourceLimit,
+                    "capture.dataChannel",
+                    "too many outstanding tickets",
+                ));
+            }
+            let ticket = random_hex(24);
+            t.insert(
+                ticket.clone(),
+                (s.id.clone(), sid.to_string(), now + Duration::from_secs(10)),
+            );
+            Ok(json!({"ticket": ticket, "maxFrameBytes": MAX_DATA_FRAME, "expiresInMs": 10_000}))
         }
         "capture.unsubscribe" => {
             let s = need_session(session)?;
