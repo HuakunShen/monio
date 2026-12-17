@@ -6,7 +6,7 @@ import MonioPermissionGuide
 
 let args = CommandLine.arguments
 
-// Icon: dark navy rounded square, a glowing scalloped cloud (white rim, blue-violet core) and a play triangle.
+// Icon: dark navy rounded square, a glowing scalloped cloud (white rim, blue-violet core) with a mouse cursor in the middle.
 func cloudPath(center c: NSPoint, size s: CGFloat) -> NSBezierPath {
   let p = NSBezierPath()
   let lobes = 9
@@ -44,19 +44,22 @@ func icon(_ size: CGFloat) -> NSImage {
       NSColor(srgbRed: 0.42, green: 0.35, blue: 0.98, alpha: 1), NSColor(srgbRed: 0.45, green: 0.62, blue: 1.0, alpha: 1),
       NSColor(srgbRed: 0.88, green: 0.94, blue: 1.0, alpha: 1),
     ], atLocations: [0, 0.55, 1], colorSpace: .sRGB)!.draw(in: inner, relativeCenterPosition: .zero)
-    // Play triangle, slightly right of centre so it looks optically centred.
-    let t = size * 0.105
-    let tri = NSBezierPath()
-    tri.move(to: NSPoint(x: c.x - t * 0.7, y: c.y + t * 1.05))
-    tri.line(to: NSPoint(x: c.x + t * 1.25, y: c.y))
-    tri.line(to: NSPoint(x: c.x - t * 0.7, y: c.y - t * 1.05))
-    tri.close()
-    tri.lineJoinStyle = .round
-    tri.lineWidth = size * 0.03
+    // Mouse cursor (classic pointer arrow), centred on the cloud.
+    let h = size * 0.30  // cursor height
+    let pts: [(CGFloat, CGFloat)] = [(0, 0), (0, 0.86), (0.2, 0.68), (0.34, 1.0), (0.48, 0.94), (0.34, 0.62), (0.62, 0.62)]
+    let ox = c.x - 0.31 * h, oy = c.y + 0.5 * h  // bbox is 0.62 wide, 1.0 tall (y grows downward in `pts`)
+    let cur = NSBezierPath()
+    for (i, q) in pts.enumerated() {
+      let pt = NSPoint(x: ox + q.0 * h, y: oy - q.1 * h)
+      if i == 0 { cur.move(to: pt) } else { cur.line(to: pt) }
+    }
+    cur.close()
+    cur.lineJoinStyle = .round
+    cur.lineWidth = size * 0.028
     NSColor(srgbRed: 0.07, green: 0.10, blue: 0.28, alpha: 1).setFill()
     NSColor(srgbRed: 0.07, green: 0.10, blue: 0.28, alpha: 1).setStroke()
-    tri.fill()
-    tri.stroke()
+    cur.fill()
+    cur.stroke()
     return true
   }
 }
