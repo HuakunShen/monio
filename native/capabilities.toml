@@ -99,6 +99,17 @@ cargo_feature = "input-inject"
 rpc_methods = ["inputinject.send", "inputinject.state"]
 risk = "act"
 
+# display (G7): one-shot screenshot of a whole display or a region (`display.capture`), distinct from `screen.read`
+# (frames of an approved window). Reading a display shows everything on it, so besides the grant the host needs a
+# per-session approval of that display id (`display.pick`, same consent model as `targets.pick`). Cargo feature
+# `display` is off by default; the MCP tools are off unless named in `--tools`.
+[group.display]
+capabilities = ["screen.display.read"]
+cargo_feature = "display"
+rpc_methods = ["display.list", "display.pick", "display.capture"]
+mcp_tools = ["monio_list_displays", "monio_screenshot_display"]
+risk = "read"
+
 [group.obs]
 capabilities = []
 risk = "export"

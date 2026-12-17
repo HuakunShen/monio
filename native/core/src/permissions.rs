@@ -26,6 +26,7 @@ pub const CAPABILITIES: &[&str] = &[
     "input.hook.grab",
     "input.inject",
     "input.inject.keys",
+    "screen.display.read",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -45,6 +45,9 @@ pub struct DesktopBackends {
     /// start a recording; only the `record.start` RPC does.
     #[cfg(feature = "record")]
     pub record: Option<crate::record::RecordConfig>,
+    /// Group `display`: screenshot provider (SIMULATED with `--synthetic`, REAL `monio-display-helper`).
+    #[cfg(feature = "display")]
+    pub display: Option<Arc<dyn monio_native_core::display::DisplayProvider>>,
     /// Group `trajectory`: directory, limits, retention and export policy (host-owner settings). Nothing here can
     /// start a trajectory; only the `trajectory.start` RPC does.
     #[cfg(feature = "trajectory")]
@@ -93,6 +96,14 @@ fn group_state(sh: &Shared, id: &str) -> &'static str {
         #[cfg(feature = "record")]
         "record" => {
             if sh.record.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "display")]
+        "display" => {
+            if sh.display.available() {
                 "available"
             } else {
                 "backendUnavailable"
@@ -177,6 +188,10 @@ fn describe(sh: &Shared) -> Value {
             {
                 v["provider"] = json!(u.name());
                 v["simulated"] = json!(u.is_simulated());
+            }
+            #[cfg(feature = "display")]
+            if g.id == "display" {
+                sh.display.describe(&mut v);
             }
             #[cfg(feature = "record")]
             if g.id == "record" {
@@ -374,12 +389,19 @@ struct Shared {
     conns: AtomicU64,
     counters: Mutex<HashMap<(String, String), u64>>, // simulated fixture state
     #[cfg_attr(
-        not(any(feature = "window", feature = "ui-tree", feature = "input-control")),
+        not(any(
+            feature = "window",
+            feature = "ui-tree",
+            feature = "input-control",
+            feature = "display"
+        )),
         allow(dead_code)
     )]
     desktop: DesktopBackends,
     #[cfg(feature = "ui-tree")]
     snapshots: monio_native_core::uitree::SnapshotStore,
+    #[cfg(feature = "display")]
+    display: crate::display::DisplayHost,
     #[cfg(feature = "record")]
     record: crate::record::RecordHost,
     #[cfg(feature = "trajectory")]
@@ -484,6 +506,8 @@ pub fn start_with(
     let record = crate::record::RecordHost::new(desktop.record.clone());
     #[cfg(any(feature = "input-hook", feature = "input-inject"))]
     let hook = crate::input_hook::InputHookHost::new(desktop.input_hook.clone());
+    #[cfg(feature = "display")]
+    let display = crate::display::DisplayHost::new(desktop.display.clone());
     let shared = Arc::new(Shared {
         streams: Mutex::new(HashMap::new()),
         next_conn: AtomicU64::new(1),
@@ -515,6 +539,8 @@ pub fn start_with(
         desktop,
         #[cfg(feature = "ui-tree")]
         snapshots: monio_native_core::uitree::SnapshotStore::with_prefix(&hub.host_epoch),
+        #[cfg(feature = "display")]
+        display,
         #[cfg(feature = "record")]
         record,
         #[cfg(feature = "trajectory")]
@@ -681,6 +707,8 @@ fn forget_session(sh: &Shared, id: &str) {
     sh.sessions.lock().unwrap().remove(id);
     #[cfg(feature = "ui-tree")]
     sh.snapshots.forget_session(id);
+    #[cfg(feature = "display")]
+    sh.display.forget_session(id);
     #[cfg(feature = "record")]
     sh.record.forget_owner(id);
 }
@@ -1718,6 +1746,10 @@ fn dispatch(
                 .collect();
             Ok(json!({"windows": v, "provider": wp.name(), "simulated": wp.is_simulated()}))
         }
+        #[cfg(feature = "display")]
+        "display.list" | "display.pick" | "display.capture" => {
+            display_call(sh, session, method, &p)
+        }
         #[cfg(feature = "ui-tree")]
         "ui.snapshot" => {
             use monio_native_core::uitree::{UiLimits, enforce, parents};
@@ -1999,6 +2031,28 @@ fn negotiate_version(p: &Value, hello: Option<(u32, u32)>) -> Result<(u32, u32),
         )));
     }
     Ok(v)
+}
+
+/// Group `display` (G7): capability, write gate, then the group's own refusals (see `crate::display`).
+#[cfg(feature = "display")]
+fn display_call(
+    sh: &Arc<Shared>,
+    session: &Option<Arc<Session>>,
+    method: &str,
+    p: &Value,
+) -> Result<Value, RpcError> {
+    let s = need_session(session)?;
+    require(&s, crate::display::NEEDS, method)?;
+    let stopped = || RpcError::new(ErrorCode::Stopped, method, "session stopped");
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let r = sh.display.call(method, &s.id, &sh.approve, p);
+    // Stop wins: an image taken while the session was being stopped is dropped, never delivered.
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    r
 }
 
 #[cfg(feature = "record")]

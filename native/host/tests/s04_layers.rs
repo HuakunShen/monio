@@ -28,6 +28,7 @@ const ROWS: &[(&str, Option<&str>)] = &[
     ("record", None),
     ("input-hook", None),
     ("input-inject", None),
+    ("display", Some("display.list")),
     ("obs", None),
     ("cursor", None),
     ("mcp", None),
@@ -44,6 +45,7 @@ fn compiled(id: &str) -> bool {
         "input-control" => cfg!(feature = "input-control"),
         "input-hook" => cfg!(feature = "input-hook"),
         "input-inject" => cfg!(feature = "input-inject"),
+        "display" => cfg!(feature = "display"),
         // Registry groups this build does not implement at all (no cargo feature yet).
         "audio-mic" | "audio-playback" | "camera" | "input-observe" | "trajectory" | "record"
         | "obs" | "cursor" | "mcp" => false,
@@ -79,7 +81,7 @@ fn host_all_granted() -> Host {
 fn probe_params(method: &str, target: &str) -> Value {
     match method {
         "capture.subscribe" | "ui.snapshot" => json!({ "target": target }),
-        "window.list" | "audio.subscribe" => json!({}),
+        "window.list" | "audio.subscribe" | "display.list" => json!({}),
         "input.act" => json!({"op": "click", "target": target, "x": 1, "y": 1}),
         "action.commit" => {
             json!({"opId": "s04-probe", "target": target, "color": "blue", "generation": 1})
@@ -93,6 +95,7 @@ fn success_key(method: &str) -> &'static str {
     match method {
         "capture.subscribe" | "audio.subscribe" => "subscription",
         "window.list" => "windows",
+        "display.list" => "displays",
         "ui.snapshot" => "elements",
         "input.act" => "delivery",
         "action.commit" => "counter",
@@ -250,12 +253,12 @@ fn mcp_tool_list_is_the_compiled_default_set_plus_what_is_named() {
     }
     let cli = monio_cli();
     let h = host_all_granted();
+    // Tools that are compiled but off until named: the acting ones, and (G7) the display screenshot tools.
     let acting: Vec<&str> = GROUPS
         .iter()
-        .find(|g| g.id == "input-control")
-        .unwrap()
-        .mcp_tools
-        .to_vec();
+        .filter(|g| matches!(g.id, "input-control" | "display"))
+        .flat_map(|g| g.mcp_tools.iter().copied())
+        .collect();
     // Default launch: every compiled tool except the acting (input-control) tools, which need a name in --tools.
     let mut want_default: Vec<String> = GROUPS
         .iter()

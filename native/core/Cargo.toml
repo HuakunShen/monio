@@ -16,6 +16,8 @@ ui-tree = []
 input-control = ["ui-tree"]
 # Recording groups (R0: registry only; nothing implemented, so no code is compiled behind these yet).
 record = []
+# Group `display` (G7): one-shot display and region screenshot. Off by default.
+display = []
 trajectory = []
 # G14 groups (default off): hook/inject types, policy, redaction, SIMULATED providers.
 input-hook = []
