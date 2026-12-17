@@ -20,7 +20,7 @@ final class MonioHostClientTests: XCTestCase {
     dir = "/Volumes/Portable2TB/tmp/mhc-\(UUID().uuidString.prefix(8))"
     let p = Process()
     p.executableURL = URL(fileURLWithPath: Self.hostBin)
-    p.arguments = ["--runtime-dir", dir, "--synthetic", "--approve", "all", "--grant", "screen.read"]
+    p.arguments = ["--runtime-dir", dir, "--synthetic", "--approve", "all", "--grant", "screen.read,audio.system"]
     p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
     try p.run(); proc = p
     for _ in 0..<100 {
@@ -62,6 +62,69 @@ final class MonioHostClientTests: XCTestCase {
     }
     XCTAssertGreaterThanOrEqual(seqs.count, 3)
     XCTAssertEqual(seqs, seqs.sorted())
+  }
+
+  /// SIMULATED tone: the client reads audio through the host's bounded FIFO, in order, with host-clock timestamps.
+  func testAudioChunksInOrderFromSyntheticHost() throws {
+    let c = try MonioHostClient.connect(runtimeDir: dir)
+    defer { c.close() }
+    let o = try c.openSessionGranted(request: ["audio.system"])
+    XCTAssertEqual(o.granted, ["audio.system"])
+    let sub = try c.audioSubscribe()
+    let ch = try c.openAudioChannel(subscription: sub)
+    defer { ch.close() }
+    var last: HostAudioChunk?
+    var peak: Float = 0
+    for _ in 0..<15 {
+      let k = try ch.next(timeoutMs: 2000)
+      XCTAssertEqual(k.format, "audio/f32le-interleaved")
+      XCTAssertEqual([k.sampleRate, k.channels, k.frames, k.payload.count], [48000, 2, 960, 960 * 8])
+      if let l = last, k.droppedBefore == 0 {
+        XCTAssertEqual(k.seq, l.seq + 1)
+        XCTAssertEqual(k.ptsNs - l.ptsNs, 20_000_000)
+      }
+      last = k
+      peak = max(peak, AudioChunk(seq: k.seq, ptsNs: k.ptsNs, sampleRate: 48000, channels: 2, frames: k.frames, data: k.payload).levels().peak)
+    }
+    XCTAssertEqual(peak, 0.5, accuracy: 0.05)
+    c.audioUnsubscribe(sub)
+  }
+
+  func testAudioDeniedWithoutTheGrantOnTheSession() throws {
+    let c = try MonioHostClient.connect(runtimeDir: dir)
+    defer { c.close() }
+    _ = try c.openSession()  // screen.read only: no audio.system requested
+    XCTAssertThrowsError(try c.audioSubscribe()) { e in
+      XCTAssertEqual((e as? MonioHostError)?.code, "notAuthorized")
+    }
+  }
+
+  /// SIMULATED tone through HostAudioSource: AudioChunk values reach the MediaSource callback.
+  func testHostAudioSourceEmitsChunksAndStops() throws {
+    let src = HostAudioSource(runtimeDir: dir)
+    let got = AudioBox()
+    try src.start(video: { _ in }, audio: { got.add($0) })
+    Thread.sleep(forTimeInterval: 0.7)
+    src.stop()
+    let chunks = got.all()
+    XCTAssertGreaterThanOrEqual(chunks.count, 10)
+    XCTAssertEqual(chunks.map(\.seq), chunks.map(\.seq).sorted())
+    XCTAssertEqual(chunks.map { $0.levels().peak }.max() ?? 0, 0.5, accuracy: 0.05)
+  }
+
+  /// REAL (only with MONIO_REAL_HOST_DIR and a host started with --grant audio.system): prints the max peak of received chunks.
+  func testRealHostAudio() throws {
+    guard let real = ProcessInfo.processInfo.environment["MONIO_REAL_HOST_DIR"] else { throw XCTSkip("set MONIO_REAL_HOST_DIR") }
+    let secs = Double(ProcessInfo.processInfo.environment["MONIO_REAL_AUDIO_SECS"] ?? "") ?? 6
+    let src = HostAudioSource(runtimeDir: real)
+    let got = AudioBox()
+    try src.start(video: { _ in }, audio: { got.add($0) })
+    Thread.sleep(forTimeInterval: secs)
+    src.stop()
+    let c = got.all()
+    let peak = c.map { $0.levels().peak }.max() ?? 0
+    print("REAL audio chunks=\(c.count) maxPeak=\(peak) firstPtsNs=\(c.first?.ptsNs ?? 0)")
+    XCTAssertFalse(c.isEmpty)
   }
 
   func testWrongTokenFails() throws {
@@ -116,4 +179,10 @@ final class FirstFrame: @unchecked Sendable {
   private let l = NSLock(); private var f: VideoFrame?
   func set(_ v: VideoFrame) { l.lock(); if f == nil { f = v }; l.unlock() }
   func get() -> VideoFrame? { l.lock(); defer { l.unlock() }; return f }
+}
+
+final class AudioBox: @unchecked Sendable {
+  private let l = NSLock(); private var a: [AudioChunk] = []
+  func add(_ c: AudioChunk) { l.lock(); a.append(c); l.unlock() }
+  func all() -> [AudioChunk] { l.lock(); defer { l.unlock() }; return a }
 }

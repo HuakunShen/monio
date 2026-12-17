@@ -49,6 +49,17 @@ public struct HostFrame: Sendable {
   public let payload: Data
 }
 
+/// One block of host system audio: float32 little-endian, interleaved. `ptsNs` is on the host monotonic clock.
+public struct HostAudioChunk: Sendable {
+  public let seq: UInt64
+  public let ptsNs: UInt64
+  public let sampleRate: Int, channels: Int, frames: Int
+  /// Chunks the host dropped (oldest first) because this reader was too slow since its previous read.
+  public let droppedBefore: UInt64
+  public let format: String
+  public let payload: Data
+}
+
 /// HMAC-SHA256 over labelled, length-prefixed parts (must match monio-native-core `proof`).
 func monioProof(token: String, label: String, parts: [String]) -> String {
   var h = HMAC<SHA256>(key: SymmetricKey(data: Data(token.utf8)))
@@ -208,6 +219,26 @@ public final class MonioHostClient: @unchecked Sendable {
     guard let s = r?["session"] as? String else { throw MonioHostClientError.protocolViolation("no session") }
     return s
   }
+  /// Like `openSession`, but also returns the capabilities the host actually granted (the host may grant fewer).
+  public func openSessionGranted(request: [String]) throws -> (session: String, granted: [String]) {
+    let r = try call("session.open", ["purpose": "audio", "request": request]) as? [String: Any]
+    guard let s = r?["session"] as? String else { throw MonioHostClientError.protocolViolation("no session") }
+    return (s, r?["granted"] as? [String] ?? [])
+  }
+  /// System audio (needs the `audio.system` session grant). The host starts ONE capture shared by all subscribers.
+  public func audioSubscribe() throws -> String {
+    guard let r = try call("audio.subscribe") as? [String: Any], let s = r["subscription"] as? String else {
+      throw MonioHostClientError.protocolViolation("no audio subscription")
+    }
+    return s
+  }
+  public func audioUnsubscribe(_ subscription: String) { _ = try? call("audio.unsubscribe", ["subscription": subscription]) }
+  public func openAudioChannel(subscription: String) throws -> HostAudioChannel {
+    guard let t = try call("audio.dataChannel", ["subscription": subscription]) as? [String: Any],
+          let ticket = t["ticket"] as? String else { throw MonioHostClientError.protocolViolation("no ticket") }
+    let max = (t["maxFrameBytes"] as? NSNumber)?.intValue ?? 64 << 20
+    return try HostAudioChannel.attach(path: sockPath, ticket: ticket, maxFrameBytes: max)
+  }
   public func targets() throws -> [HostTarget] {
     guard let r = try call("targets.list") as? [String: Any], let arr = r["targets"] as? [[String: Any]] else {
       throw MonioHostClientError.protocolViolation("bad targets")
@@ -267,6 +298,47 @@ public final class HostDataChannel: @unchecked Sendable {
       format: m["format"] as? String ?? "", width: size.first?.intValue ?? 0, height: size.count > 1 ? size[1].intValue : 0,
       status: m["status"] as? String ?? "")
     return HostFrame(meta: meta, payload: payload)
+  }
+  public func close() { sock.close() }
+}
+
+/// Data connection bound to one audio subscription: a FIFO read, never latest-wins.
+public final class HostAudioChannel: @unchecked Sendable {
+  private let sock: FramedSocket
+  private let max: Int
+  private let lock = NSLock()
+  private var next = 1
+  private init(sock: FramedSocket, max: Int) { self.sock = sock; self.max = max }
+
+  static func attach(path: String, ticket: String, maxFrameBytes: Int) throws -> HostAudioChannel {
+    let d = HostAudioChannel(sock: try FramedSocket(path: path), max: maxFrameBytes)
+    do {
+      let id = "1"
+      try d.sock.sendRequest(id: id, method: "data.attach", params: ["ticket": ticket])
+      _ = try d.sock.readReply(id: id)
+      d.next = 2
+    } catch { d.close(); throw error }
+    return d
+  }
+  /// Oldest unread chunk. Throws MonioHostError(code "freshUnavailable") when nothing arrived within `timeoutMs`.
+  public func next(timeoutMs: Int = 1000) throws -> HostAudioChunk {
+    lock.lock(); defer { lock.unlock() }
+    let id = String(next); next += 1
+    try sock.sendRequest(id: id, method: "data.readAudio", params: ["timeoutMs": timeoutMs])
+    guard let r = try sock.readReply(id: id) as? [String: Any], let m = r["meta"] as? [String: Any] else {
+      throw MonioHostClientError.protocolViolation("bad data.readAudio")
+    }
+    let len = (r["len"] as? NSNumber)?.intValue ?? -1
+    guard len >= 0, len <= max else { sock.close(); throw MonioHostClientError.protocolViolation("chunk larger than advertised cap") }
+    let payload = try sock.readExact(len)
+    let ch = (m["channels"] as? NSNumber)?.intValue ?? 0, frames = (m["frames"] as? NSNumber)?.intValue ?? 0
+    guard ch > 0, frames > 0, payload.count == frames * ch * 4 else {
+      throw MonioHostClientError.protocolViolation("audio payload does not match its meta")
+    }
+    return HostAudioChunk(
+      seq: (m["seq"] as? NSNumber)?.uint64Value ?? 0, ptsNs: UInt64("\(m["ptsNs"] ?? "0")") ?? 0,
+      sampleRate: (m["sampleRate"] as? NSNumber)?.intValue ?? 0, channels: ch, frames: frames,
+      droppedBefore: (m["droppedBefore"] as? NSNumber)?.uint64Value ?? 0, format: m["format"] as? String ?? "", payload: payload)
   }
   public func close() { sock.close() }
 }

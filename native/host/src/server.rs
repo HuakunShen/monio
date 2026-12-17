@@ -442,12 +442,16 @@ fn serve_data(sh: &Arc<Shared>, c: &mut Stream, id: &Value, p: &Value, authed: &
     let Some((sid, sub_id, exp)) = entry.filter(|e| e.2 > std::time::Instant::now()) else {
         return fail(c, bad());
     };
-    let (Some(s), Some(sub)) = (
+    let (Some(s), sub, asub) = (
         sh.sessions.lock().unwrap().get(&sid).cloned(),
         sh.hub.subscription(&sub_id),
+        sh.hub.audio.get(&sub_id),
     ) else {
         return fail(c, bad());
     };
+    if sub.is_none() && asub.is_none() {
+        return fail(c, bad());
+    }
     let _ = exp;
     if !s.writable.load(Ordering::SeqCst) {
         return fail(
@@ -513,10 +517,57 @@ fn serve_data(sh: &Arc<Shared>, c: &mut Stream, id: &Value, p: &Value, authed: &
             let mut l = s.lease_until.lock().unwrap();
             *l = (std::time::Instant::now() + sh.lease).min(s.hard_until);
         }
+        if req.get("method").and_then(Value::as_str) == Some("data.readAudio") {
+            // Audio is a FIFO, never latest-wins; a ticket for pictures cannot read audio and vice versa.
+            let r = match &asub {
+                Some(a) => {
+                    audio_read_checked(sh, &s, a, rp.get("timeoutMs").and_then(Value::as_u64))
+                }
+                None => Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "data.readAudio",
+                    "this data channel is not bound to an audio subscription",
+                )),
+            };
+            let sent = match r {
+                Ok((meta, pl)) => {
+                    let h = json!({"jsonrpc":"2.0","id":rid,"result":{"meta":meta,"len":pl.len()}});
+                    wire::write_frame(c, &serde_json::to_vec(&h).unwrap()).is_ok()
+                        && std::io::Write::write_all(c, &pl).is_ok()
+                }
+                Err(e) => wire::write_frame(
+                    c,
+                    &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":rid,"error":e.to_json()}))
+                        .unwrap(),
+                )
+                .is_ok(),
+            };
+            if !sent || !s.writable.load(Ordering::SeqCst) {
+                return;
+            }
+            continue;
+        }
+        let Some(sub) = &sub else {
+            let e = RpcError::new(
+                ErrorCode::BadRequest,
+                "data.read",
+                "this data channel is not bound to a capture subscription",
+            );
+            if wire::write_frame(
+                c,
+                &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":rid,"error":e.to_json()}))
+                    .unwrap(),
+            )
+            .is_err()
+            {
+                return;
+            }
+            continue;
+        };
         let r = read_checked(
             sh,
             &s,
-            &sub,
+            sub,
             rp.get("latest").and_then(Value::as_bool).unwrap_or(false),
             rp.get("timeoutMs").and_then(Value::as_u64),
             rp.get("maxAgeMs").and_then(Value::as_u64),
@@ -598,6 +649,48 @@ fn read_checked(
         .retryable());
     }
     Ok((meta, pl))
+}
+
+/// Next audio chunk of this subscriber's FIFO (waits up to `timeout_ms`, max 10 s). Stop wins.
+fn audio_read_checked(
+    sh: &Arc<Shared>,
+    s: &Arc<Session>,
+    sub: &monio_native_core::audio::AudioSubscription,
+    timeout_ms: Option<u64>,
+) -> Result<(monio_native_core::audio::AudioMeta, Vec<u8>), RpcError> {
+    use monio_native_core::audio::{AUDIO_FORMAT, AudioMeta};
+    let stopped = || RpcError::new(ErrorCode::Stopped, "audio.read", "session stopped");
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let got = sub.take(Duration::from_millis(
+        timeout_ms.unwrap_or(1000).min(10_000),
+    ));
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let Some((c, dropped)) = got else {
+        return Err(if sub.is_closed() {
+            RpcError::new(ErrorCode::NotFound, "audio.read", "subscription ended")
+        } else {
+            RpcError::new(ErrorCode::FreshUnavailable, "audio.read", "no audio yet").retryable()
+        });
+    };
+    let age_ms = monio_native_core::capture::now_ns().saturating_sub(c.pts_ns) / 1_000_000;
+    Ok((
+        AudioMeta {
+            host_epoch: sh.hub.host_epoch.clone(),
+            seq: c.seq,
+            pts_ns: c.pts_ns.to_string(),
+            sample_rate: c.sample_rate,
+            channels: c.channels,
+            frames: c.frames,
+            dropped_before: dropped,
+            age_ms,
+            format: AUDIO_FORMAT.into(),
+        },
+        c.payload,
+    ))
 }
 
 fn require(s: &Session, cap: &str, stage: &str) -> Result<(), RpcError> {
@@ -694,10 +787,19 @@ fn dispatch(
                 minor: PROTOCOL_MINOR.min(h.minor),
                 host_epoch: sh.hub.host_epoch.clone(),
                 host_proof,
-                features: vec![format!(
-                    "capture.{name}{}",
-                    if sim { ".simulated" } else { "" }
-                )],
+                features: {
+                    let mut f = vec![format!(
+                        "capture.{name}{}",
+                        if sim { ".simulated" } else { "" }
+                    )];
+                    if sh.hub.provider_supports_audio() {
+                        f.push(format!(
+                            "audio.system{}",
+                            if sim { ".simulated" } else { "" }
+                        ));
+                    }
+                    f
+                },
                 limits: Limits {
                     max_frame_bytes: MAX_FRAME,
                     max_subscriptions_per_session: MAX_SUBS,
@@ -944,6 +1046,80 @@ fn dispatch(
                 (s.id.clone(), sid.to_string(), now + Duration::from_secs(10)),
             );
             Ok(json!({"ticket": ticket, "maxFrameBytes": MAX_DATA_FRAME, "expiresInMs": 10_000}))
+        }
+        "audio.subscribe" => {
+            let s = need_session(session)?;
+            require(&s, "audio.system", "audio.subscribe")?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(RpcError::new(
+                    ErrorCode::Stopped,
+                    "audio.subscribe",
+                    "session stopped",
+                ));
+            }
+            if sh.hub.audio.session_count(&s.id) >= MAX_SUBS {
+                return Err(RpcError::new(
+                    ErrorCode::ResourceLimit,
+                    "audio.subscribe",
+                    "too many subscriptions",
+                ));
+            }
+            let sub = sh.hub.audio_subscribe(&s.id)?;
+            // A stop that raced this subscribe must not leave a capture behind for a stopped session.
+            if !s.writable.load(Ordering::SeqCst) {
+                sh.hub.audio.unsubscribe(sub.id());
+                return Err(RpcError::new(
+                    ErrorCode::Stopped,
+                    "audio.subscribe",
+                    "session stopped",
+                ));
+            }
+            Ok(
+                json!({"subscription": sub.id(), "queueLimitMs": monio_native_core::audio::QUEUE_CAP_MS,
+                "delivery": "fifo", "format": monio_native_core::audio::AUDIO_FORMAT}),
+            )
+        }
+        "audio.dataChannel" => {
+            let s = need_session(session)?;
+            require(&s, "audio.system", "audio.dataChannel")?;
+            let sid = param(&p, "subscription")?;
+            if sh.hub.audio.session_of(sid).as_deref() != Some(&s.id)
+                || !s.writable.load(Ordering::SeqCst)
+            {
+                return Err(RpcError::new(
+                    ErrorCode::NotAuthorized,
+                    "audio.dataChannel",
+                    "unknown subscription",
+                ));
+            }
+            let mut t = sh.tickets.lock().unwrap();
+            let now = std::time::Instant::now();
+            t.retain(|_, v| v.2 > now);
+            if t.len() >= MAX_TICKETS {
+                return Err(RpcError::new(
+                    ErrorCode::ResourceLimit,
+                    "audio.dataChannel",
+                    "too many outstanding tickets",
+                ));
+            }
+            let ticket = random_hex(24);
+            t.insert(
+                ticket.clone(),
+                (s.id.clone(), sid.to_string(), now + Duration::from_secs(10)),
+            );
+            Ok(json!({"ticket": ticket, "maxFrameBytes": MAX_DATA_FRAME, "expiresInMs": 10_000}))
+        }
+        "audio.unsubscribe" => {
+            let s = need_session(session)?;
+            let sid = param(&p, "subscription")?;
+            if sh.hub.audio.session_of(sid).as_deref() != Some(&s.id) {
+                return Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    "audio.unsubscribe",
+                    "unknown subscription",
+                ));
+            }
+            Ok(json!({"released": sh.hub.audio.unsubscribe(sid)}))
         }
         "capture.unsubscribe" => {
             let s = need_session(session)?;

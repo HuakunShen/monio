@@ -77,3 +77,16 @@ Verified with the real helper: `monio read 0` returned a valid 960x540 JPEG (10 
 `monio-host --helper ... --helper-jpeg` running, `DEMO_ARGS="--host-dir RT" node native/scripts/obs-bridge-check.mjs` PASS (16 real JPEG frames of a real window through
 host -> Swift client -> MediaHub -> bridge -> WebSocket; audio in that run was the synthetic tone). So the same SCStream now serves the host's clients and the OBS bridge.
 Still open: audio chunks through the host (step 2), Sample UI picker for host targets without the env var.
+
+## Host step 2: system audio through the host (2026-12-17)
+New capability `audio.system` (separate from `audio.playback`; default denied, granted by `--grant`/approval exactly like `screen.read`). Helper commands `audio_start`/`audio_stop`
+(ScreenCaptureKit, `excludesCurrentProcessAudio`, 20 ms chunks of float32 interleaved 48 kHz stereo); the helper refuses without Screen Recording via MonioConsent and never prompts
+(the host reports `consentNeeded`). Host: ONE helper capture shared by all subscribers (started on the first, stopped on the last), a bounded FIFO per subscriber (500 ms cap,
+drop-oldest, `droppedBefore` counts discarded chunks since the previous read), NOT the depth-1 picture queue. RPC: `audio.subscribe`, `audio.unsubscribe`, `audio.dataChannel`
+(ticket) and, on the data channel, `data.readAudio` (meta: seq, ptsNs string u64, sampleRate, channels, frames, droppedBefore, ageMs, format `audio/f32le-interleaved`).
+`ptsNs` is on the host monotonic clock: the helper's presentation time is re-based with a fixed offset taken at the first chunk of each start (so jitter is one arrival delay, order is exact).
+Swift: `MonioHostClient.openSessionGranted/audioSubscribe/openAudioChannel`, `HostAudioSource: MediaSource`. TS and Rust clients unchanged.
+Verified: cargo test (host+core) all pass, incl. denial without grant, in-order chunks, shared single capture, slow reader sees `droppedBefore>0` with a bounded backlog (SIMULATED tone);
+XCTest `MonioHostClientTests` against `monio-host --synthetic` (SIMULATED). REAL: `monio-host --helper ... --helper-jpeg --approve all --grant screen.read,audio.system`
+launched from the agent shell, `afplay Submarine.aiff` x4 while `HostAudioSource` read 6 s: 302 chunks (about 50/s), max peak 0.359. Started under an `hc` terminal the helper had no
+Screen Recording and the host correctly refused (`consentNeeded`): permission follows the launching process. Not done: the Sample/obs-demo do not yet use `HostAudioSource` (still own SCStream for audio).

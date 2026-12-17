@@ -2,7 +2,8 @@
 //! on macOS) speaking a line-JSON + raw-payload protocol over stdio. The helper never prompts;
 //! Screen Recording must already be granted to the responsible process. Frames are PNG and
 //! travel over the control channel in v0 (a data channel is future work).
-use monio_native_core::capture::{Provider, RawFrame, Sink, SourceDesc};
+use monio_native_core::audio::{AudioChunk, AudioSink};
+use monio_native_core::capture::{Provider, RawFrame, Sink, SourceDesc, now_ns};
 use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_core::permissions::Status;
 use serde_json::{Value, json};
@@ -35,6 +36,18 @@ struct Inner {
     list_lock: Mutex<()>,
     incs: Mutex<HashMap<String, u64>>,
     next_inc: AtomicU64,
+    /// The one shared system-audio capture: (start generation, sink, next seq, helper->host clock offset).
+    audio: Mutex<Option<AudioRun>>,
+    /// Helper's answer to `audio_start`: Ok(()) or the refusal reason.
+    audio_ack: Mutex<Option<(u64, Result<(), String>)>>,
+    audio_cv: Condvar,
+}
+struct AudioRun {
+    agen: u64,
+    sink: AudioSink,
+    seq: u64,
+    /// host_ns - helper_ns, fixed at the first chunk of this start so pts stays monotonic.
+    offset: Option<i128>,
 }
 
 pub struct HelperProvider {
@@ -77,6 +90,9 @@ impl HelperProvider {
             list_lock: Mutex::new(()),
             incs: Mutex::new(HashMap::new()),
             next_inc: AtomicU64::new(1),
+            audio: Mutex::new(None),
+            audio_ack: Mutex::new(None),
+            audio_cv: Condvar::new(),
         });
         let i2 = inner.clone();
         std::thread::spawn(move || read_loop(i2, stdout));
@@ -153,6 +169,68 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                         .unwrap()
                         .insert(c.into(), h["status"].clone());
                     i.perm_cv.notify_all();
+                }
+            }
+            Some("audio_started") | Some("audio_error") => {
+                let agen = h.get("gen").and_then(Value::as_u64).unwrap_or(0);
+                let r = if h.get("t").and_then(Value::as_str) == Some("audio_started") {
+                    Ok(())
+                } else {
+                    Err(h
+                        .get("msg")
+                        .and_then(Value::as_str)
+                        .unwrap_or("helper refused system audio")
+                        .chars()
+                        .take(200)
+                        .collect())
+                };
+                *i.audio_ack.lock().unwrap() = Some((agen, r));
+                i.audio_cv.notify_all();
+            }
+            Some("audio_stopped") => {
+                let agen = h.get("gen").and_then(Value::as_u64).unwrap_or(0);
+                let mut a = i.audio.lock().unwrap();
+                if a.as_ref().is_some_and(|r| r.agen == agen) {
+                    *a = None; // delivery ended; subscribers see no new audio
+                }
+                eprintln!("monio-host: helper: {h}");
+            }
+            Some("audio") => {
+                let agen = h.get("gen").and_then(Value::as_u64).unwrap_or(0);
+                let helper_ns = h.get("ptsNs").and_then(Value::as_u64).unwrap_or(0) as i128;
+                let (frames, sr, ch) = (
+                    h.get("frames").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    h.get("sr").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    h.get("ch").and_then(Value::as_u64).unwrap_or(0) as u32,
+                );
+                // Reject anything that does not describe its payload: float32 interleaved.
+                if frames == 0
+                    || sr == 0
+                    || ch == 0
+                    || payload.len() != frames as usize * ch as usize * 4
+                {
+                    continue;
+                }
+                let sink = {
+                    let mut a = i.audio.lock().unwrap();
+                    match a.as_mut().filter(|r| r.agen == agen) {
+                        Some(run) => {
+                            let off = *run.offset.get_or_insert(now_ns() as i128 - helper_ns);
+                            run.seq += 1;
+                            Some((run.sink.clone(), run.seq, (helper_ns + off).max(0) as u64))
+                        }
+                        None => None,
+                    }
+                };
+                if let Some((sink, seq, pts_ns)) = sink {
+                    sink(AudioChunk {
+                        seq,
+                        pts_ns,
+                        sample_rate: sr,
+                        channels: ch,
+                        frames,
+                        payload,
+                    });
                 }
             }
             Some("frame") | Some("idle") => {
@@ -233,7 +311,9 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
     }
     i.dead.store(true, Ordering::SeqCst);
     i.sinks.lock().unwrap().clear();
+    *i.audio.lock().unwrap() = None;
     i.cv.notify_all();
+    i.audio_cv.notify_all();
     i.perm_cv.notify_all();
 }
 
@@ -262,7 +342,75 @@ impl Drop for Guard {
     }
 }
 
+/// Stops the shared audio capture in the helper when the last subscriber leaves.
+struct AudioGuard {
+    i: Arc<Inner>,
+    agen: u64,
+}
+impl Drop for AudioGuard {
+    fn drop(&mut self) {
+        let mut a = self.i.audio.lock().unwrap();
+        if a.as_ref().is_some_and(|r| r.agen == self.agen) {
+            *a = None;
+        }
+        drop(a);
+        send(&self.i, json!({"cmd": "audio_stop", "gen": self.agen}));
+    }
+}
+
 impl Provider for HelperProvider {
+    fn supports_audio(&self) -> bool {
+        true
+    }
+    fn start_audio(&self, sink: AudioSink) -> Result<Box<dyn Any + Send>, RpcError> {
+        let unsupported = |m: &str| RpcError::new(ErrorCode::Unsupported, "audio.subscribe", m);
+        if self.inner.dead.load(Ordering::SeqCst) {
+            return Err(unsupported("capture helper is not running"));
+        }
+        let agen = self.inner.start_gen.fetch_add(1, Ordering::SeqCst);
+        *self.inner.audio_ack.lock().unwrap() = None;
+        *self.inner.audio.lock().unwrap() = Some(AudioRun {
+            agen,
+            sink,
+            seq: 0,
+            offset: None,
+        });
+        let fail = |e: RpcError| {
+            *self.inner.audio.lock().unwrap() = None;
+            e
+        };
+        if !send(&self.inner, json!({"cmd": "audio_start", "gen": agen})) {
+            return Err(fail(unsupported("capture helper is not running")));
+        }
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut ack = self.inner.audio_ack.lock().unwrap();
+        loop {
+            if let Some((g, r)) = ack.take_if(|(g, _)| *g == agen) {
+                let _ = g;
+                drop(ack);
+                return match r {
+                    Ok(()) => Ok(Box::new(AudioGuard {
+                        i: self.inner.clone(),
+                        agen,
+                    })),
+                    Err(msg) => Err(fail(
+                        RpcError::new(ErrorCode::ConsentNeeded, "audio.subscribe", msg)
+                            .next("openSettings"),
+                    )),
+                };
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.inner.dead.load(Ordering::SeqCst) {
+                drop(ack);
+                // Make sure a late start in the helper cannot outlive this failed attempt.
+                send(&self.inner, json!({"cmd": "audio_stop", "gen": agen}));
+                return Err(fail(unsupported(
+                    "capture helper did not start system audio",
+                )));
+            }
+            ack = self.inner.audio_cv.wait_timeout(ack, left).unwrap().0;
+        }
+    }
     fn name(&self) -> &'static str {
         "screencapturekit"
     }
