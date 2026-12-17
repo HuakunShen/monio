@@ -55,6 +55,9 @@ let package = Package(
     // AppKit overlay, ScreenCaptureKit frame provider and the demo that drives them (S06).
     .library(name: "MonioPickerUI", targets: ["MonioPickerUI"]),
     .executable(name: "monio-picker-demo", targets: ["MonioPickerDemo"]),
+    // Glass and material design kit for Studio and demo apps (UI-1), and its gallery window.
+    .library(name: "MonioDesignKit", targets: ["MonioDesignKit"]),
+    .executable(name: "monio-design-gallery", targets: ["MonioDesignGallery"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -94,5 +97,8 @@ let package = Package(
     .target(name: "MonioPickerUI", dependencies: ["MonioPicker"]),
     .executableTarget(name: "MonioPickerDemo", dependencies: ["MonioPickerUI", "MonioPicker"], exclude: ["README.md"]),
     .testTarget(name: "MonioPickerUITests", dependencies: ["MonioPickerUI", "MonioPicker"]),
+    .target(name: "MonioDesignKit", exclude: ["README.md"]),
+    .executableTarget(name: "MonioDesignGallery", dependencies: ["MonioDesignKit"]),
+    .testTarget(name: "MonioDesignKitTests", dependencies: ["MonioDesignKit"]),
   ]
 )
