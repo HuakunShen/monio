@@ -30,7 +30,8 @@ final class Model: ObservableObject {
   @Published var viewers = 0
   @Published var status = ""
   @Published var obsScene = "Scene"
-  @Published var obsPassword = ""
+  /// MONIO_OBS_PASSWORD pre-fills the field (headless/automated runs); the password is still never stored.
+  @Published var obsPassword = ProcessInfo.processInfo.environment["MONIO_OBS_PASSWORD"] ?? ""
   @Published var obsNote = ""
   private var obsInput: String?
   private var obsClient: OBSClient?

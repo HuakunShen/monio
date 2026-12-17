@@ -18,7 +18,7 @@ default = ["audio"]
 audio = ["monio-native-core/audio"]
 
 [dependencies]
-monio-native-core = { workspace = true, default-features = false }
+monio-native-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
