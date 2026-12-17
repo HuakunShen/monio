@@ -108,7 +108,7 @@ fn actions_deliver_and_refuse_simulated() {
     let r = act(&mut c, json!({"op": "click", "elementToken": tok(&s, 2)})).unwrap();
     assert_eq!(
         r["delivery"],
-        json!({"mode": "ax", "effect": "confirmed"}),
+        json!({"mode": "ax", "effect": "unverifiable"}),
         "{r}"
     );
     assert_eq!(r["simulated"], true);
@@ -427,7 +427,10 @@ async fn mcp_input_tools_are_off_by_default_and_act_when_selected_simulated() {
         .unwrap();
     assert_ne!(r.is_error, Some(true), "{r:?}");
     let v: Value = serde_json::from_str(&text(&r)).unwrap();
-    assert_eq!(v["delivery"], json!({"mode": "ax", "effect": "confirmed"}));
+    assert_eq!(
+        v["delivery"],
+        json!({"mode": "ax", "effect": "unverifiable"})
+    );
     let bad = c
         .call_tool(call(
             "monio_type_text",

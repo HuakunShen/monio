@@ -1,5 +1,9 @@
 // monio-fixture-window: two solid-color windows in one process (A red, B blue) so capture
 // tests never touch real user content. Prints "A=<windowNumber> B=<windowNumber>" then runs.
+// `--controls`: window A also holds a "Press" button, a "Name" text field and a "Password" secure field (input-control
+// tests). The fixture prints what it observes: "clicked N", "text=<value>", "secure-changed" (never the secret),
+// "active=<bool>" when its activation changes, so a test can tell what landed and whether it was raised.
+// `--first-mouse` (with --controls): the button accepts the first click of an inactive window.
 import AppKit
 
 // `--big`: 700x500 windows (fits a laptop screen) whose background is incompressible noise (a PNG of several MB) with a
@@ -42,6 +46,54 @@ func make(_ title: String, _ color: NSColor, x: CGFloat) -> NSWindow {
   return w
 }
 let a = make("Monio Fixture A", NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1), x: 80)
+let controls = CommandLine.arguments.contains("--controls")
+
+final class Target: NSObject {
+  var clicks = 0
+  @objc func pressed(_ sender: Any?) {
+    clicks += 1
+    print("clicked \(clicks)")
+    fflush(stdout)
+  }
+}
+let target = Target()
+/// `--first-mouse`: the button takes the click that would otherwise only activate an inactive window (AppKit's
+/// acceptsFirstMouse), to tell "event never arrived" from "arrived and swallowed by the first-click rule".
+final class FirstMouseButton: NSButton {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+let firstMouse = CommandLine.arguments.contains("--first-mouse")
+var observers: [Any] = []
+if controls {
+  let v = a.contentView!
+  let button =
+    firstMouse
+    ? FirstMouseButton(title: "Press", target: target, action: #selector(Target.pressed(_:)))
+    : NSButton(title: "Press", target: target, action: #selector(Target.pressed(_:)))
+  button.frame = NSRect(x: 20, y: 180, width: 100, height: 30)
+  let name = NSTextField(frame: NSRect(x: 20, y: 130, width: 200, height: 24))
+  name.placeholderString = "Name"
+  name.setAccessibilityTitle("Name")
+  let secret = NSSecureTextField(frame: NSRect(x: 20, y: 90, width: 200, height: 24))
+  secret.setAccessibilityTitle("Password")
+  for c in [button, name, secret] { v.addSubview(c) }
+  // Poll: AX value changes do not send controlTextDidChange, and the poll sees both paths.
+  final class Seen: @unchecked Sendable { var name = ""; var secret = "" }
+  let seen = Seen()
+  Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
+    MainActor.assumeIsolated {
+      let n = name.currentEditor()?.string ?? name.stringValue
+      if n != seen.name { seen.name = n; print("text=\(n)"); fflush(stdout) }
+      let s = secret.currentEditor()?.string ?? secret.stringValue
+      if s != seen.secret { seen.secret = s; print("secure-changed"); fflush(stdout) }
+    }
+  }
+  for (n, on) in [(NSApplication.didBecomeActiveNotification, true), (NSApplication.didResignActiveNotification, false)] {
+    observers.append(NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { _ in
+      print("active=\(on)"); fflush(stdout)
+    })
+  }
+}
 let b = make("Monio Fixture B", NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1), x: big ? 740 : 440)
 print("A=\(a.windowNumber) B=\(b.windowNumber)")
 fflush(stdout)

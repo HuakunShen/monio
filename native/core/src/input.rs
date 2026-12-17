@@ -211,7 +211,7 @@ impl InputProvider for SyntheticInput {
                         "click",
                         format!("press {}", e.element.label.clone().unwrap_or_default()),
                     );
-                    Ok(d("ax", "confirmed"))
+                    Ok(d("ax", "unverifiable"))
                 }
                 (Some(e), _) => pixel(centre(&e.element), format!("{} x{}", a.button, a.count)),
                 (None, Some(p)) => pixel(p, format!("{} x{}", a.button, a.count)),
