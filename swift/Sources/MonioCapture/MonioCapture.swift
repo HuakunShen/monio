@@ -71,6 +71,7 @@ public final class MonioWindowStream: NSObject, SCStreamOutput, SCStreamDelegate
     cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, maxFps)))
     cfg.queueDepth = 3
     cfg.showsCursor = false
+    cfg.pixelFormat = kCVPixelFormatType_32BGRA  // callers read BGRA; do not rely on the default
     self.handler = handler
     let s = SCStream(filter: filter, configuration: cfg, delegate: self)
     do {

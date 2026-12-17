@@ -6,6 +6,7 @@
 import Foundation
 import MonioCapture
 import AppKit
+import CoreImage
 import CoreVideo
 import MonioConsent
 
@@ -32,6 +33,11 @@ do {
       }
       let stream = MonioWindowStream()
       try await stream.start(windowID: id, maxFps: 15) { f in
+        if got.items.isEmpty, let j = args.firstIndex(of: "--dump"), j + 1 < args.count {
+          // Fixture windows only: lets a human see what the stream actually delivered.
+          let ci = CIImage(cvPixelBuffer: f.buffer)
+          try? CIContext().writePNGRepresentation(of: ci, to: URL(fileURLWithPath: args[j + 1]), format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+        }
         got.add("\(f.seq) \(f.pixelSize.width)x\(f.pixelSize.height) \(centerRGB(f.buffer))")
       }
       try await Task.sleep(nanoseconds: 1_500_000_000)
@@ -39,8 +45,12 @@ do {
       print("frames:", got.items.count, got.items.prefix(3))
       if got.items.isEmpty {
         print("RESULT FAIL (no frames)")
-      } else if let e = expect, let last = got.items.last, !last.hasSuffix("\(e.0),\(e.1),\(e.2)") {
-        print("RESULT FAIL (center pixel \(last) != expected \(e))")
+      } else if let e = expect, let last = got.items.last,
+        let rgb = last.split(separator: " ").last?.split(separator: ",").compactMap({ Int($0) }), rgb.count == 3,
+        // Display colour spaces (P3 vs sRGB) shift exact values; identity is the dominant colour.
+        zip(rgb, [e.0, e.1, e.2]).contains(where: { abs($0 - $1) > 60 })
+      {
+        print("RESULT FAIL (center pixel \(last) too far from expected \(e))")
       } else {
         print("RESULT PASS")
       }
