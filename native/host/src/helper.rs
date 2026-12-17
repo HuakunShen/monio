@@ -170,15 +170,20 @@ struct Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         let mut sinks = self.i.sinks.lock().unwrap();
-        // Only remove our own registration: a newer start of the same id keeps its sink and stream.
+        // Remove only our own registration; a newer start of the same id keeps its sink.
         if sinks
             .get(&self.id)
             .is_some_and(|(g, _)| *g == self.start_gen)
         {
             sinks.remove(&self.id);
-            drop(sinks);
-            send(&self.i, json!({"cmd": "stop", "id": self.id}));
         }
+        drop(sinks);
+        // Always stop OUR generation (the helper ignores a mismatch), so a stream cannot
+        // outlive its guard even if the sink registration is already gone.
+        send(
+            &self.i,
+            json!({"cmd": "stop", "id": self.id, "gen": self.start_gen}),
+        );
     }
 }
 
