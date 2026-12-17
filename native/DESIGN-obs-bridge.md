@@ -158,3 +158,10 @@ NOT yet re-measured: the OBS recording with the new probe (the 117 ms figure is 
 
 ### Stream-level re-measurement (2026-12-17, SIMULATED sources, no OBS)
 `node native/scripts/stream-sync-check.mjs` reads the bridge websocket for 10 s and pairs each flash's first video frame pts with the first audio chunk pts whose peak > 0.3: 10 flashes, 10 clicks, 10 pairs, audio-minus-video offset min -13.3 / median -13.2 / max -12.9 ms (stable; one 30 fps frame is 33 ms, so source alignment is within one frame). This replaces the stale 117 ms as the SOURCE-side figure. The end-to-end figure through OBS (page play-out delay + OBS capture) is still not re-measured.
+
+### End-to-end OBS re-measurement attempt (2026-12-17): NOT completed
+Tried to repoint the existing OBS Browser Source "Monio" at a fresh demo URL and record. Findings for the next attempt:
+- Setting the URL field with cua-driver `set_value` shows the new value in the AX readback but Qt/OBS does not commit it: after OK the source still pointed at the old URL and the 28.8 s recording showed "Monio: reconnecting" (no flashes, no clicks). A recording made this way proves nothing.
+- OBS's Properties dialog is not the key window, so background and foreground keystrokes are refused or land on the main OBS window. Use the Sample's "Add to OBS" on a fresh source name (needs obs-websocket on) or remove the old source first, rather than editing the URL by hand.
+- Click coordinates for cua-driver are pixels of the LAST screenshot taken (its size depends on `max_dimension`), not window points.
+The earlier recording was deleted. The source-side result (median -13 ms) above stands; end-to-end through OBS is still unmeasured.
