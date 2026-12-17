@@ -70,6 +70,8 @@ let package = Package(
     .library(name: "MonioRecordManifest", targets: ["MonioRecordManifest"]),
     .library(name: "MonioRecorder", targets: ["MonioRecorder"]),
     .executable(name: "monio-recorder-kill-probe", targets: ["MonioRecorderKillProbe"]),
+    // Optional editor (R9/R10): pure edit-decision-list model and the AVFoundation export. Runs in the embedding app; nothing here depends on it.
+    .library(name: "MonioEditorCore", targets: ["MonioEditorCore"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -126,5 +128,7 @@ let package = Package(
     .executableTarget(name: "MonioRecorderKillProbe", dependencies: ["MonioRecorder"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioRecordManifestTests", dependencies: ["MonioRecordManifest"], resources: [.copy("Fixtures")]),
     .testTarget(name: "MonioRecorderTests", dependencies: ["MonioRecorder", "MonioRecordManifest", "MonioRecorderKillProbe"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .target(name: "MonioEditorCore", dependencies: ["MonioRecordManifest"], exclude: ["README.md"]),
+    .testTarget(name: "MonioEditorCoreTests", dependencies: ["MonioEditorCore", "MonioRecordManifest"], resources: [.copy("Fixtures")]),
   ]
 )
