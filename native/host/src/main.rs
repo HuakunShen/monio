@@ -17,6 +17,11 @@
 //!   group `trajectory` (cargo feature `trajectory`): [--trajectory-dir ABS_DIR] [--trajectory-max-turns N]
 //!   [--trajectory-max-bytes N] [--trajectory-retain none|session] [--trajectory-export allow|deny (default deny)].
 //!   None of them starts a trajectory (only the `trajectory.start` RPC does).
+//!   groups `input-hook` / `input-inject` (cargo features, OFF by default; G14): [--input-hook-policy ABS_FILE]
+//!   (JSON host-owner policy; without it both groups are `policyMissing`) [--input-hook-indicator stderr|none]
+//!   (`stderr` is debug/test only, refused in release builds). None of them installs a hook or injects; only the
+//!   `inputhook.start` / `inputinject.send` RPCs do. Real providers: macOS only (monio CGEventTap/CGEventPost);
+//!   other OSes report `backendUnavailable` + `platformNotImplemented`. No MCP tool exists for these groups.
 //! `--synthetic` uses SIMULATED providers for capture and for every compiled desktop-control group.
 //! A desktop-control flag for a group this build lacks exits with an error (never ignored).
 use monio_native_core::capture::SyntheticProvider;
@@ -61,6 +66,10 @@ fn main() {
     let mut rec = RecordFlags::default();
     #[allow(unused_mut, unused_variables)]
     let mut traj = TrajFlags::default();
+    #[allow(unused_mut, unused_variables)]
+    let mut hook_policy: Option<String> = None;
+    #[allow(unused_mut, unused_variables)]
+    let mut hook_indicator = false;
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
         match x.as_str() {
@@ -169,6 +178,35 @@ fn main() {
                     std::process::exit(2);
                 }
                 traj.set(&x, a.next());
+            }
+            "--input-hook-policy" | "--input-hook-indicator" => {
+                if !cfg!(any(feature = "input-hook", feature = "input-inject")) {
+                    eprintln!(
+                        "{x}: groups input-hook/input-inject are not compiled into this host"
+                    );
+                    std::process::exit(2);
+                }
+                let v = a.next().filter(|v| !v.is_empty()).unwrap_or_else(|| {
+                    eprintln!("{x} needs a value");
+                    std::process::exit(2)
+                });
+                match (x.as_str(), v.as_str()) {
+                    ("--input-hook-policy", _) => hook_policy = Some(v),
+                    ("--input-hook-indicator", "none") => hook_indicator = false,
+                    ("--input-hook-indicator", "stderr") => {
+                        if !cfg!(debug_assertions) {
+                            eprintln!(
+                                "--input-hook-indicator stderr is for tests only and refused in a release build"
+                            );
+                            std::process::exit(2);
+                        }
+                        hook_indicator = true;
+                    }
+                    _ => {
+                        eprintln!("{x}: expected stderr|none");
+                        std::process::exit(2);
+                    }
+                }
             }
             "--grant" => {
                 grant = a
@@ -286,6 +324,16 @@ fn main() {
     #[cfg(feature = "trajectory")]
     {
         desktop.trajectory = Some(traj.into_config());
+    }
+    #[cfg(not(any(feature = "input-hook", feature = "input-inject")))]
+    let _ = (hook_policy, hook_indicator);
+    #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+    {
+        desktop.input_hook = Some(input_hook_config(
+            synthetic,
+            hook_policy.as_deref(),
+            hook_indicator,
+        ));
     }
     let _ = (&window_helper, &ui_tree_helper, &input_helper);
     match monio_native_host::start_with(
@@ -552,5 +600,78 @@ impl TrajFlags {
                     as monio_native_host::ExportPolicy
             }),
         }
+    }
+}
+
+/// Groups `input-hook` / `input-inject`: policy (an invalid or insecure file is a launch error, exit 2), providers
+/// (SIMULATED with `--synthetic`, REAL on macOS, `platformNotImplemented` elsewhere) and the indicator.
+#[cfg(any(feature = "input-hook", feature = "input-inject"))]
+fn input_hook_config(
+    synthetic: bool,
+    policy: Option<&str>,
+    indicator: bool,
+) -> monio_native_host::InputHookConfig {
+    use monio_native_core::inputhook::{
+        InputHookProvider, InputInjectProvider, SyntheticInputHook, SyntheticInputInject,
+        UnimplementedPlatform,
+    };
+    use std::sync::Arc;
+    let policy =
+        policy.map(
+            |p| match monio_native_host::input_hook::load_policy(std::path::Path::new(p)) {
+                Ok(p) => Arc::new(p),
+                Err(e) => {
+                    eprintln!("--input-hook-policy rejected: {e}");
+                    std::process::exit(2);
+                }
+            },
+        );
+    // Each provider is constructed only when its own feature is on, so a single-group build links only that
+    // group's OS code (e.g. an inject-only build has no CGEventTap code).
+    let synth_hook = synthetic.then(|| Arc::new(SyntheticInputHook::lab()));
+    #[allow(unused_variables)]
+    let real = !synthetic;
+    #[cfg(feature = "input-hook")]
+    let hook: Option<Arc<dyn InputHookProvider>> = Some(match &synth_hook {
+        Some(h) => h.clone(),
+        #[cfg(target_os = "macos")]
+        None => Arc::new(monio_native_host::input_hook::mac::MacInputHook::default()),
+        #[cfg(not(target_os = "macos"))]
+        None => Arc::new(UnimplementedPlatform),
+    });
+    #[cfg(not(feature = "input-hook"))]
+    let hook: Option<Arc<dyn InputHookProvider>> = None;
+    #[cfg(feature = "input-inject")]
+    let inject: Option<Arc<dyn InputInjectProvider>> = Some(if real {
+        #[cfg(target_os = "macos")]
+        {
+            Arc::new(monio_native_host::input_hook::mac::MacInputInject)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Arc::new(UnimplementedPlatform)
+        }
+    } else {
+        // Linked to the SIMULATED hook only when that group is compiled in.
+        Arc::new(SyntheticInputInject::new(
+            synth_hook.clone().filter(|_| cfg!(feature = "input-hook")),
+        ))
+    });
+    #[cfg(not(feature = "input-inject"))]
+    let inject: Option<Arc<dyn InputInjectProvider>> = None;
+    let _ = (
+        &synth_hook,
+        UnimplementedPlatform,
+        &SyntheticInputInject::new,
+    );
+    monio_native_host::InputHookConfig {
+        policy,
+        hook,
+        inject,
+        indicator: indicator.then(|| {
+            Arc::new(monio_native_host::StderrIndicator)
+                as Arc<dyn monio_native_host::HookIndicator>
+        }),
+        clock: Arc::new(monio_native_core::inputhook::SystemHookClock),
     }
 }

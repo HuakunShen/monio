@@ -836,6 +836,15 @@ const TRAJECTORY_TOOLS: &[ToolEntry] = &[
 #[cfg(not(feature = "trajectory"))]
 const TRAJECTORY_TOOLS: &[ToolEntry] = &[];
 
+/// Groups that never own an MCP tool, in any build (G14).
+pub const NEVER_MCP_GROUPS: &[&str] = &["input-hook", "input-inject"];
+
+/// A requested tool name that would belong to a never-MCP group (by group or by name).
+fn never_mcp(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("hook") || n.contains("inject") || n.contains("keylog") || n.contains("grab")
+}
+
 fn on_by_default(t: &ToolEntry) -> bool {
     t.3
 }
@@ -885,6 +894,12 @@ impl Server {
     /// typo cannot silently expose or hide something.
     pub fn select_tools(mut self, names: &[String]) -> Result<Self, String> {
         for n in names {
+            // G14: a global input hook (a keylogger-class surface) or injection never reaches an LLM tool surface.
+            if never_mcp(n) {
+                return Err(format!(
+                    "unknown tool {n}: global input hook and inject (groups input-hook, input-inject) are never exposed over MCP; use the embedder RPC"
+                ));
+            }
             if !tools().any(|t| t.0 == n) {
                 // A tool the registry owns but this build does not compile: say so, not "unknown".
                 if let Some(g) = GROUPS.iter().find(|g| g.mcp_tools.contains(&n.as_str())) {
@@ -1012,6 +1027,29 @@ mod tests {
                 assert!(CAPABILITIES.contains(c), "{} asks unknown {c}", t.0);
             }
         }
+    }
+
+    #[test]
+    fn input_hook_and_inject_never_have_mcp_tools() {
+        for g in NEVER_MCP_GROUPS {
+            let reg = GROUPS.iter().find(|x| x.id == *g).unwrap();
+            assert!(reg.mcp_tools.is_empty(), "{g} owns MCP tools");
+            assert!(tools().all(|t| t.1 != *g), "{g} tool compiled");
+        }
+        for t in tools() {
+            assert!(!never_mcp(t.0), "{} looks like a hook/inject tool", t.0);
+            assert!(
+                !t.2.iter()
+                    .any(|c| c.starts_with("input.hook") || c.starts_with("input.inject")),
+                "{} asks a hook/inject capability",
+                t.0
+            );
+        }
+        let e = Server::new(Path::new("/nonexistent"))
+            .select_tools(&["monio_input_hook_start".to_string()])
+            .err()
+            .unwrap();
+        assert!(e.contains("never exposed over MCP"), "{e}");
     }
 
     #[test]

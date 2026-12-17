@@ -28,6 +28,10 @@ input-control = ["ui-tree", "monio-native-core/input-control"]
 # agent audit folder, off by default, started only by the `trajectory.start` RPC). Neither may enlarge the default build.
 record = ["monio-native-core/record"]
 trajectory = ["monio-native-core/trajectory"]
+# G14 groups `input-hook` (global listen/grab) and `input-inject` (simulate). Off by default and never in a default
+# profile; the monio library (CGEventTap/CGEventPost) is linked ONLY with one of them. No MCP tools exist for either.
+input-hook = ["monio-native-core/input-hook", "dep:monio"]
+input-inject = ["monio-native-core/input-inject", "dep:monio"]
 
 [dependencies]
 monio-native-core.workspace = true
@@ -36,6 +40,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 libc.workspace = true
 getrandom.workspace = true
+monio = { path = "../..", optional = true, default-features = false }
 
 [dev-dependencies]
 monio-native-client.workspace = true

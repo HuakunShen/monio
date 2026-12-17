@@ -41,6 +41,17 @@ if [ -f "$SB/debug/monio-record-helper" ]; then
   need "$SB/debug/monio-record-helper" "MonioRecordHelper|MonioRecorder" "monio-record-helper (module)"
   deny "$SB/debug/monio-record-helper" "$ACT|CGWindowListCopyWindowInfo|AXUIElementCopyAttributeValue" "monio-record-helper (no input actions or window list)"
 fi
+# G14 groups input-hook / input-inject (cargo features, off by default): neither the cut host nor the DEFAULT host may
+# contain the hook/inject host code, the SIMULATED providers or the monio library's OS hook symbols; a host built with
+# both features must (positive control, its own target dir so features never unify with the builds above).
+HOOK='InputHookHost|SyntheticInputHook|SyntheticInputInject|MacInputHook|MacInputInject|CGEventTapCreate|CGPreflightListenEventAccess|IsSecureEventInputEnabled'
+IH="$BUILD_ROOT/monio-profile-inputhook"
+CARGO_TARGET_DIR="$IH" cargo build -q --manifest-path "$ROOT/native/Cargo.toml" -p monio-native-host --features input-hook,input-inject --bin monio-host
+deny "$CUT/release/monio-host" "$HOOK" "host --no-default-features (no input-hook/inject)"
+deny "$FULL/debug/monio-host" "$HOOK" "host default features (no input-hook/inject)"
+need "$IH/debug/monio-host" "InputHookHost" "host --features input-hook,input-inject (host code)"
+need "$IH/debug/monio-host" "CGEventTapCreate" "host --features input-hook,input-inject (monio CGEventTap)"
+need "$IH/debug/monio-host" "IsSecureEventInputEnabled" "host --features input-hook,input-inject (secure-input probe)"
 need "$FULL/debug/monio-host" "HelperWindows" "host default features (window)"
 need "$FULL/debug/monio-host" "HelperInput" "host default features (input-control)"
 need "$SB/debug/monio-window-helper" "CGWindowListCopyWindowInfo" "monio-window-helper"

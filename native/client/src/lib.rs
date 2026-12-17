@@ -2,6 +2,8 @@
 //! control connection = one session; dropping it releases everything it owns.
 #![allow(clippy::result_large_err)]
 pub mod handle;
+#[cfg(any(feature = "input-hook", feature = "input-inject"))]
+pub mod inputhook;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 use monio_native_core::error::RpcError;

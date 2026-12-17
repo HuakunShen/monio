@@ -4,6 +4,8 @@
 #![allow(clippy::result_large_err)]
 pub mod approval;
 pub mod helper;
+#[cfg(any(feature = "input-hook", feature = "input-inject"))]
+pub mod input_hook;
 #[cfg(any(feature = "window", feature = "ui-tree", feature = "input-control"))]
 pub mod line_helper;
 pub mod parent_watch;
@@ -15,6 +17,8 @@ pub mod record_helper;
 pub mod server;
 #[cfg(feature = "trajectory")]
 pub mod trajectory;
+#[cfg(any(feature = "input-hook", feature = "input-inject"))]
+pub use input_hook::{HookIndicator, HookIndicatorEvent, InputHookConfig, StderrIndicator};
 pub use peer::PeerInfo;
 #[cfg(feature = "record")]
 pub use record::{RecordConfig, SharedRecorder};

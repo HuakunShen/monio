@@ -18,6 +18,9 @@ input-control = []
 # notCompiledIn refusal until the host serves the group (slice R2).
 record = []
 trajectory = []
+# G14 client methods (embedder-only RPC; there are NO MCP tools for these groups, in any build).
+input-hook = []
+input-inject = []
 
 [dependencies]
 rmcp = { version = "3", optional = true, default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
@@ -31,3 +34,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 libc.workspace = true
+
+[[example]]
+name = "input_hook_demo"
+required-features = ["input-hook", "input-inject"]

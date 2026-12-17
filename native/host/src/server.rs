@@ -49,6 +49,10 @@ pub struct DesktopBackends {
     /// start a trajectory; only the `trajectory.start` RPC does.
     #[cfg(feature = "trajectory")]
     pub trajectory: Option<crate::trajectory::TrajectoryConfig>,
+    /// Groups `input-hook` / `input-inject` (G14): policy, providers, indicator. Nothing here installs a hook or
+    /// injects; only the `inputhook.start` / `inputinject.send` RPCs do.
+    #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+    pub input_hook: Option<crate::input_hook::InputHookConfig>,
 }
 
 /// State of a capability group in this running host, derived from the group registry (`capabilities.toml`):
@@ -103,12 +107,21 @@ fn group_state(sh: &Shared, id: &str) -> &'static str {
                 "backendUnavailable"
             }
         }
+        #[cfg(feature = "input-hook")]
+        "input-hook" => sh.hook.hook_group_state(),
+        #[cfg(feature = "input-inject")]
+        "input-inject" => sh.hook.inject_group_state(),
         _ => "notCompiledIn",
     }
 }
 
 /// Why a capability cannot be granted by this build (None: the build can grant it).
 fn missing_reason(sh: &Shared, capability: &str) -> Option<&'static str> {
+    // G14: policyMissing, indicatorMissing, consentNeeded or `policy` (keys/grab not allowed by the host owner).
+    #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+    if let Some(r) = sh.hook.missing_reason(capability) {
+        return r;
+    }
     match monio_native_core::registry::group_of(capability) {
         None => Some("notCompiledIn"),
         Some(g) => match group_state(sh, g.id) {
@@ -172,6 +185,14 @@ fn describe(sh: &Shared) -> Value {
             #[cfg(feature = "trajectory")]
             if g.id == "trajectory" {
                 sh.traj.describe(&mut v);
+            }
+            #[cfg(feature = "input-hook")]
+            if g.id == "input-hook" {
+                sh.hook.describe(g.id, &mut v);
+            }
+            #[cfg(feature = "input-inject")]
+            if g.id == "input-inject" {
+                sh.hook.describe(g.id, &mut v);
             }
             v
         })
@@ -287,6 +308,9 @@ impl RunningHost {
         // Unexported trajectories are deleted at a clean exit (a kill -9 leaves a recoverable .partial).
         #[cfg(feature = "trajectory")]
         self.shared.traj.host_exit();
+        // A global hook (and any grab) never outlives its host.
+        #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+        self.shared.hook.host_exit();
         self.stop.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&self.socket); // unblock accept
         if let Some(t) = self.thread.take() {
@@ -364,6 +388,8 @@ struct Shared {
     /// names a recording on disk was minted by an earlier host process: `stopped` + `hostRestarted`.
     #[cfg(feature = "record")]
     minted_recordings: Mutex<HashSet<String>>,
+    #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+    hook: crate::input_hook::InputHookHost,
 }
 
 fn secure_dir(p: &Path) -> std::io::Result<()> {
@@ -456,6 +482,8 @@ pub fn start_with(
     let traj = crate::trajectory::TrajHost::new(desktop.trajectory.clone());
     #[cfg(feature = "record")]
     let record = crate::record::RecordHost::new(desktop.record.clone());
+    #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+    let hook = crate::input_hook::InputHookHost::new(desktop.input_hook.clone());
     let shared = Arc::new(Shared {
         streams: Mutex::new(HashMap::new()),
         next_conn: AtomicU64::new(1),
@@ -493,6 +521,8 @@ pub fn start_with(
         traj,
         #[cfg(feature = "record")]
         minted_recordings: Mutex::new(HashSet::new()),
+        #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+        hook,
     });
     let shared_for_host = shared.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -641,6 +671,9 @@ fn stop_now(sh: &Arc<Shared>, s: &Arc<Session>) {
     // An unexported trajectory never outlives its session.
     #[cfg(feature = "trajectory")]
     sh.traj.session_ended(&s.id);
+    // Session stop, lease expiry and disconnect all end this session's hook and release a grab.
+    #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+    sh.hook.session_ended(&s.id);
 }
 
 /// A session ended: drop it and everything bound to it (snapshots and their element tokens).
@@ -1827,6 +1860,29 @@ fn dispatch(
             let s = need_session(session)?;
             sh.traj.call(method, &traj_caller(&s), &p)
         }
+        // The ONLY path that installs a global input hook (test inputhook_one_call_site.rs).
+        #[cfg(feature = "input-hook")]
+        "inputhook.start" => {
+            let s = need_session(session)?;
+            sh.hook.start_hook(&hook_caller(&s), &p)
+        }
+        #[cfg(feature = "input-hook")]
+        "inputhook.stop" | "inputhook.state" | "inputhook.poll" => {
+            let s = need_session(session)?;
+            sh.hook.call(method, &hook_caller(&s), &p)
+        }
+        // The ONLY path that injects input (test inputhook_one_call_site.rs).
+        #[cfg(feature = "input-inject")]
+        "inputinject.send" => {
+            let s = need_session(session)?;
+            let resolve = |t: &str| inject_target(sh, &s, t);
+            sh.hook.send_inject(&hook_caller(&s), &p, &resolve)
+        }
+        #[cfg(feature = "input-inject")]
+        "inputinject.state" => {
+            let s = need_session(session)?;
+            sh.hook.inject_state(&hook_caller(&s))
+        }
         _ => Err(match monio_native_core::registry::group_of_method(method) {
             // A known method of a group this build lacks: say which kind of "missing" it is.
             Some(g) => RpcError::new(
@@ -1952,6 +2008,49 @@ fn record_caller(s: &Session) -> crate::record::Caller<'_> {
         caps: &s.caps,
         writable: &s.writable,
     }
+}
+
+#[cfg(any(feature = "input-hook", feature = "input-inject"))]
+fn hook_caller(s: &Session) -> crate::input_hook::Caller<'_> {
+    crate::input_hook::Caller {
+        session: &s.id,
+        caps: &s.caps,
+        writable: &s.writable,
+    }
+}
+
+/// Injection scope: a target approved for THIS session -> (native window id, size, screen origin when the window
+/// group knows the frame).
+#[cfg(feature = "input-inject")]
+#[allow(clippy::type_complexity)]
+fn inject_target(
+    sh: &Shared,
+    s: &Session,
+    t: &str,
+) -> Result<(String, [u32; 2], Option<[f64; 2]>), RpcError> {
+    let r = TargetRef(t.into());
+    if !s.approved.lock().unwrap().contains(&r) {
+        return Err(RpcError::new(
+            ErrorCode::NotAuthorized,
+            "inputinject.send",
+            "target not approved for this session",
+        )
+        .reason("targetNotApproved")
+        .next("targets.pick"));
+    }
+    let d = sh.hub.resolve(&s.id, &r)?;
+    #[allow(unused_mut)]
+    let mut origin = None;
+    #[cfg(feature = "window")]
+    if let Some(w) = &sh.desktop.windows
+        && let Ok(ws) = w.windows()
+    {
+        origin = ws
+            .iter()
+            .find(|w| w.id == d.id)
+            .map(|w| [w.frame[0], w.frame[1]]);
+    }
+    Ok((d.id, d.size, origin))
 }
 
 #[cfg(feature = "trajectory")]
