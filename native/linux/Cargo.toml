@@ -9,3 +9,17 @@ description = "Monio native host Linux providers (LS-0 skeleton: empty, Linux-on
 # Linux dependencies go in the target table below, never in [dependencies], so that the crate
 # pulls nothing on macOS or Windows (MF-11 rule 3). LS-0 adds none.
 [target.'cfg(target_os = "linux")'.dependencies]
+
+# Sample binary that proves the rule in README.md (review 26, MF-1). It has a `main` for Linux and a
+# second `main` for every other OS, so `--all-features` builds on every target (no missing `main`, E0601).
+[features]
+test-bins = []
+
+[[bin]]
+name = "monio-linux-sample"
+path = "src/bin/sample.rs"
+required-features = ["test-bins"]
+
+[[test]]
+name = "sample_bin"
+required-features = ["test-bins"]
