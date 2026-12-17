@@ -887,3 +887,23 @@ fn data_channel_respects_max_age_and_unsubscribe() {
         "no frames after the subscription is gone"
     );
 }
+
+#[test]
+fn data_channel_fds_are_released_per_connection_and_capped() {
+    let (_h, _d, mut c, sub) = big_setup("dc-leak", 1024);
+    let base = std::fs::read_dir("/dev/fd").map(|r| r.count()).unwrap_or(0);
+    for _ in 0..30 {
+        let mut ch = c.data_channel(&sub).unwrap();
+        assert!(ch.next(2000, None, false).is_ok());
+    } // each dropped here: the host must forget its clone, not keep it until session stop
+    std::thread::sleep(Duration::from_millis(400));
+    let after = std::fs::read_dir("/dev/fd").map(|r| r.count()).unwrap_or(0);
+    assert!(after <= base + 6, "fds grew from {base} to {after}");
+    // At most 4 open at once per session.
+    let open: Vec<_> = (0..4).map(|_| c.data_channel(&sub).unwrap()).collect();
+    assert!(
+        c.data_channel(&sub).is_err(),
+        "fifth concurrent data channel refused"
+    );
+    drop(open);
+}

@@ -257,9 +257,6 @@ impl DataChannel {
         let id = self.next.to_string();
         self.next += 1;
         let mut req = json!({"jsonrpc":"2.0","id":id,"method":method});
-        if let (Some(o), Some(p)) = (req.as_object_mut(), params.as_object()) {
-            o.extend(p.clone());
-        }
         req["params"] = params;
         wire::write_frame(&mut self.stream, &serde_json::to_vec(&req).unwrap())?;
         let raw = wire::read_frame(&mut self.stream)?

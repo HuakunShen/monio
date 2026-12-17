@@ -95,3 +95,20 @@ test("data channel: frames arrive as raw bytes, ticket is single use, stop close
     await assert.rejects(ch.next({ timeoutMs: 500 }));
   } finally { child.kill(); }
 });
+
+test("data channel honours maxAgeMs and latest sent by the TS client", async () => {
+  const { dir, child } = await startHost();
+  try {
+    await using c = await MonioClient.connect({ runtimeDir: dir, name: "dc2" });
+    await c.openSession();
+    const t = (await c.targets())[0];
+    await c.pick(t.target);
+    await using sub = await c.subscribe(t.target, { maxFps: 30 });
+    await using ch = await sub.openDataChannel();
+    await ch.next({ timeoutMs: 2000 });
+    await new Promise((r) => setTimeout(r, 150));
+    // `latest` returns the newest cached frame; a 0 ms age bound must reject it as stale.
+    const e = await ch.next({ latest: true, maxAgeMs: 0 }).catch((x) => x);
+    assert.ok(e instanceof MonioError && e.code === "staleFrame", `expected staleFrame, got ${e}`);
+  } finally { child.kill(); }
+});

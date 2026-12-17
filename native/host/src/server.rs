@@ -17,6 +17,7 @@ const MAX_SUBS: usize = 8;
 const MAX_ID_LEN: usize = 64;
 const MAX_OPS: usize = 256;
 const MAX_TICKETS: usize = 64;
+const MAX_DATA_PER_SESSION: usize = 4;
 /// Hard cap for one raw data-channel frame; a larger one is dropped (the reader gets an error header).
 const MAX_DATA_FRAME: usize = 64 * 1024 * 1024;
 const STALE_AFTER_MS: u64 = 2000;
@@ -117,7 +118,7 @@ struct Session {
     lease_until: Mutex<std::time::Instant>,
     hard_until: std::time::Instant, // a lease can be renewed, never past this
     /// Attached data connections; closed when the session stops.
-    data_streams: Mutex<Vec<UnixStream>>,
+    data_streams: Mutex<Vec<(u64, UnixStream)>>,
 }
 
 struct Shared {
@@ -381,7 +382,7 @@ fn stop_now(sh: &Arc<Shared>, s: &Arc<Session>) {
     s.writable.store(false, Ordering::SeqCst);
     s.released
         .fetch_add(sh.hub.release_session(&s.id), Ordering::SeqCst);
-    for d in s.data_streams.lock().unwrap().drain(..) {
+    for (_, d) in s.data_streams.lock().unwrap().drain(..) {
         let _ = d.shutdown(std::net::Shutdown::Both);
     }
 }
@@ -532,10 +533,37 @@ fn serve_data(sh: &Arc<Shared>, c: &mut UnixStream, id: &Value, p: &Value, authe
         );
     }
     // Register for stop-time shutdown BEFORE confirming, then re-check, so a stop cannot slip between.
-    match c.try_clone() {
-        Ok(cl) => s.data_streams.lock().unwrap().push(cl),
-        Err(_) => return,
+    let my_id = sh.next_conn.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut ds = s.data_streams.lock().unwrap();
+        if ds.len() >= MAX_DATA_PER_SESSION {
+            drop(ds);
+            return fail(
+                c,
+                RpcError::new(
+                    ErrorCode::ResourceLimit,
+                    "data.attach",
+                    "too many data channels",
+                ),
+            );
+        }
+        match c.try_clone() {
+            Ok(cl) => ds.push((my_id, cl)),
+            Err(_) => return,
+        }
     }
+    // Always forget our own registration when this connection ends (no fd kept until session stop).
+    struct Forget<'a>(&'a Session, u64);
+    impl Drop for Forget<'_> {
+        fn drop(&mut self) {
+            self.0
+                .data_streams
+                .lock()
+                .unwrap()
+                .retain(|(i, _)| *i != self.1);
+        }
+    }
+    let _forget = Forget(&s, my_id);
     if !s.writable.load(Ordering::SeqCst) {
         return fail(
             c,
@@ -556,6 +584,7 @@ fn serve_data(sh: &Arc<Shared>, c: &mut UnixStream, id: &Value, p: &Value, authe
             return;
         };
         let rid = req.get("id").cloned().unwrap_or(Value::Null);
+        let rp = req.get("params").cloned().unwrap_or(json!({}));
         // Keep the control session's lease alive while it is being read through the data channel.
         {
             let mut l = s.lease_until.lock().unwrap();
@@ -565,9 +594,9 @@ fn serve_data(sh: &Arc<Shared>, c: &mut UnixStream, id: &Value, p: &Value, authe
             sh,
             &s,
             &sub,
-            req.get("latest").and_then(Value::as_bool).unwrap_or(false),
-            req.get("timeoutMs").and_then(Value::as_u64),
-            req.get("maxAgeMs").and_then(Value::as_u64),
+            rp.get("latest").and_then(Value::as_bool).unwrap_or(false),
+            rp.get("timeoutMs").and_then(Value::as_u64),
+            rp.get("maxAgeMs").and_then(Value::as_u64),
         );
         let sent = match r {
             Ok((meta, pl)) if pl.len() <= MAX_DATA_FRAME => {
