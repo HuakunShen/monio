@@ -102,3 +102,12 @@ Not run: cargo test --workspace, swift test, bindings/ts node tests (baseline te
 - S05 picker contract merged (45ec506, 28 tests). S06 AppKit overlay merged (e658270): 6 UI tests, REAL AppKit panels, SYNTHETIC frames only. Real ScreenCaptureKit, multi-display, high-DPI hardware, focus restore with real apps: NOT VERIFIED. Observation: the demo `--auto-select 100,100,300,200` produced a crop whose labels read y=2800..3000, i.e. the selection is interpreted in AppKit global points (bottom-left origin), not top-left. Document or change before S07.
 - window.list (89a7461) and ui-tree (28f8f86) merged: SIMULATED tests; REAL only the helpers run once on the fixture window. Background input (G3-G5): in progress (opus).
 - New requirement (owner): Studio/demo UI must look good (translucent, vibrancy, Liquid Glass with fallback) and Xross permission-check code should be ported; exploring Xross design system and permission code.
+
+## Update 2026-12-18 later (lead)
+- S04 merged (86c809b): 13 tests, SIMULATED. Note: --helper spawns the helper at host start; "no prompt without grant" means no command sent before a grant.
+- C-Swift merged (900f5de): Swift HostHandle, 8 tests with a REAL monio-host child (SIMULATED provider).
+- PERM-1 (53 tests), UI-1 (MonioDesignKit, 10 tests), J-1 Monio Studio (29 tests; live window screenshots REAL on macOS 27, Liquid Glass path) merged.
+- X5-S3 background input merged: REAL on the fixture window by token (click, type via AX value, set value); pixel click via CGEventPostToPid did NOT land in an inactive window (unverifiable; needs SkyLight or foreground fallback).
+- S07 merged: templates/screenshot, lead re-ran templates/screenshot/scripts/empty-dir-run.sh from an empty directory: RESULT PASS (13 checks). REAL: host child process, AppKit overlay, signed ad-hoc bundle. SYNTHETIC: frames. NOT VERIFIED: real ScreenCaptureKit region, T1 TCC attribution, multi-display, macOS 14-25.
+- Coordinate convention pinned: --auto-select is AppKit global points, bottom-left origin.
+- Record/trajectory design: Drive 05-record-trajectory-design.md; R0 (rec-rust) and R3 (rec-swift) in progress.
