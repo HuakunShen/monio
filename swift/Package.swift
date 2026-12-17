@@ -72,6 +72,9 @@ let package = Package(
     .executable(name: "monio-recorder-kill-probe", targets: ["MonioRecorderKillProbe"]),
     // Group `record` provider process for monio-host (R4): synthetic sources only until R5.
     .executable(name: "monio-record-helper", targets: ["MonioRecordHelper"]),
+    // Optional editor (R9/R10): pure edit-decision-list model and the AVFoundation export. Runs in the embedding app; nothing here depends on it.
+    .library(name: "MonioEditorCore", targets: ["MonioEditorCore"]),
+    .library(name: "MonioEditorRender", targets: ["MonioEditorRender"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -130,5 +133,9 @@ let package = Package(
     .testTarget(name: "MonioRecordHelperTests", dependencies: ["MonioRecordHelper", "MonioRecorder", "MonioRecordManifest"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioRecordManifestTests", dependencies: ["MonioRecordManifest"], resources: [.copy("Fixtures")]),
     .testTarget(name: "MonioRecorderTests", dependencies: ["MonioRecorder", "MonioRecordManifest", "MonioRecorderKillProbe"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .target(name: "MonioEditorCore", dependencies: ["MonioRecordManifest"], exclude: ["README.md"]),
+    .target(name: "MonioEditorRender", dependencies: ["MonioEditorCore", "MonioRecordManifest"], exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(name: "MonioEditorCoreTests", dependencies: ["MonioEditorCore", "MonioRecordManifest"], resources: [.copy("Fixtures")]),
+    .testTarget(name: "MonioEditorRenderTests", dependencies: ["MonioEditorRender", "MonioEditorCore", "MonioRecordManifest", "MonioRecorder"], swiftSettings: [.swiftLanguageMode(.v5)]),
   ]
 )
