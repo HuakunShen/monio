@@ -1,4 +1,6 @@
-//! Native MCP server (`monio mcp`) against a synthetic host (SIMULATED provider): stdio and loopback HTTP.
+//! Native MCP server (`monio mcp`, built on the official rmcp SDK) against a synthetic host (SIMULATED provider).
+//! Happy paths are driven by the official rmcp *client*; rejections before the SDK (token, Origin, Host) use raw TCP.
+use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -46,86 +48,88 @@ fn rand_suffix() -> u128 {
         .as_nanos()
 }
 
-#[test]
-fn mcp_stdio_lists_reads_and_refuses() {
+const T: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn params(name: &'static str, args: Value) -> CallToolRequestParams {
+    CallToolRequestParams::new(name).with_arguments(args.as_object().cloned().unwrap_or_default())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mcp_stdio_lists_reads_and_refuses() {
     let (mut host, cli, rt) = start_host();
-    let mut mcp = Command::new(&cli)
+    let mut mcp = tokio::process::Command::new(&cli)
         .args(["--runtime-dir", rt.to_str().unwrap(), "mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut stdin = mcp.stdin.take().unwrap();
-    let mut out = BufReader::new(mcp.stdout.take().unwrap());
-    let mut id = 0;
-    let mut rpc = |method: &str, params: Value| -> Value {
-        id += 1;
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
-        )
-        .unwrap();
-        let mut l = String::new();
-        out.read_line(&mut l).unwrap();
-        serde_json::from_str(&l).unwrap()
-    };
-    assert_eq!(
-        rpc("initialize", json!({"protocolVersion":"2025-06-18"}))["result"]["serverInfo"]["name"],
-        "monio-mcp"
-    );
-    let names: Vec<String> = rpc("tools/list", json!({}))["result"]["tools"]
-        .as_array()
+    let (i, o) = (mcp.stdin.take().unwrap(), mcp.stdout.take().unwrap());
+    let c = tokio::time::timeout(T, ().serve((o, i)))
+        .await
         .unwrap()
+        .unwrap();
+    assert_eq!(
+        c.peer_info()
+            .and_then(|i| i.server_info.as_ref().map(|s| s.name.clone())),
+        Some("monio-mcp".to_string())
+    );
+    let names: Vec<String> = c
+        .list_tools(Default::default())
+        .await
+        .unwrap()
+        .tools
         .iter()
-        .map(|t| t["name"].as_str().unwrap().to_string())
+        .map(|t| t.name.to_string())
         .collect();
     assert_eq!(
         names,
         ["monio_list_targets", "monio_read_frame"],
         "no write/camera/mic/OBS tools exist"
     );
-    let t = rpc(
-        "tools/call",
-        json!({"name":"monio_list_targets","arguments":{}}),
-    );
-    let targets: Vec<Value> =
-        serde_json::from_str(t["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let t = c
+        .call_tool(params("monio_list_targets", json!({})))
+        .await
+        .unwrap();
+    let t = serde_json::to_value(&t.content[0]).unwrap();
+    let targets: Vec<Value> = serde_json::from_str(t["text"].as_str().unwrap()).unwrap();
     assert_eq!(targets.len(), 3);
-    let r = rpc(
-        "tools/call",
-        json!({"name":"monio_read_frame","arguments":{"target":targets[0]["target"]}}),
-    );
-    assert_eq!(r["result"]["content"][0]["type"], "image");
-    let bytes =
-        monio_native_core::protocol::unb64(r["result"]["content"][0]["data"].as_str().unwrap())
-            .unwrap();
+    let r = c
+        .call_tool(params(
+            "monio_read_frame",
+            json!({"target": targets[0]["target"]}),
+        ))
+        .await
+        .unwrap();
+    let img = serde_json::to_value(&r.content[0]).unwrap();
+    assert_eq!(img["type"], "image");
+    let bytes = monio_native_core::protocol::unb64(img["data"].as_str().unwrap()).unwrap();
     assert!(
         String::from_utf8_lossy(&bytes).contains("SRC-"),
         "frame carries a synthetic marker"
     );
-    assert_eq!(
-        rpc(
-            "tools/call",
-            json!({"name":"monio_read_frame","arguments":{"target":"nope"}})
-        )["result"]["isError"],
-        true
+    let bad = c
+        .call_tool(params("monio_read_frame", json!({"target": "nope"})))
+        .await
+        .unwrap();
+    assert_eq!(bad.is_error, Some(true), "unknown target is a tool error");
+    assert!(
+        c.call_tool(params("type_text", json!({}))).await.is_err(),
+        "unknown tool is refused"
     );
-    assert_eq!(
-        rpc("tools/call", json!({"name":"type_text","arguments":{}}))["result"]["isError"],
-        true
-    );
-    assert_eq!(rpc("no/such", json!({}))["error"]["code"], -32601);
-    drop(stdin);
-    let _ = mcp.wait();
+    let _ = c.cancel().await;
+    let _ = mcp.kill().await;
     let _ = host.kill();
     let _ = host.wait();
 }
 
 fn http(port: u16, headers: &[(&str, &str)], body: &str) -> (u16, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let mut req = format!("POST /mcp HTTP/1.1\r\nContent-Length: {}\r\n", body.len());
+    let mut req = format!(
+        "POST /mcp HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -141,8 +145,8 @@ fn http(port: u16, headers: &[(&str, &str)], body: &str) -> (u16, String) {
     )
 }
 
-#[test]
-fn mcp_http_needs_token_and_refuses_browsers() {
+#[tokio::test(flavor = "current_thread")]
+async fn mcp_http_needs_token_and_refuses_browsers() {
     let (mut host, cli, rt) = start_host();
     let mut mcp = Command::new(&cli)
         .args(["--runtime-dir", rt.to_str().unwrap(), "mcp", "--http"])
@@ -170,54 +174,81 @@ fn mcp_http_needs_token_and_refuses_browsers() {
         .parse()
         .unwrap();
     let hostv = format!("127.0.0.1:{port}");
-    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"monio_list_targets","arguments":{}}}).to_string();
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string();
     let bearer = format!("Bearer {token}");
-    assert_eq!(http(port, &[("Host", &hostv)], &call).0, 401, "no token");
+    let json_hdr = ("Content-Type", "application/json");
+    let accept = ("Accept", "application/json, text/event-stream");
     assert_eq!(
-        http(
-            port,
-            &[("Host", &hostv), ("Authorization", "Bearer wrong")],
-            &call
-        )
-        .0,
+        http(port, &[("Host", &hostv), json_hdr, accept], &call).0,
         401,
-        "wrong token"
+        "no token"
     );
     assert_eq!(
         http(
             port,
             &[
                 ("Host", &hostv),
-                ("Authorization", &bearer),
-                ("Origin", "https://evil.example")
+                json_hdr,
+                accept,
+                ("Authorization", "Bearer wrong")
             ],
             &call
         )
         .0,
-        403,
-        "browser origin"
+        401,
+        "wrong token"
     );
-    assert_eq!(
-        http(
-            port,
-            &[("Host", "evil.example"), ("Authorization", &bearer)],
-            &call
-        )
-        .0,
-        403,
-        "bad host"
-    );
-    let (code, body) = http(port, &[("Host", &hostv), ("Authorization", &bearer)], &call);
-    assert_eq!(code, 200);
-    let v: Value = serde_json::from_str(&body).unwrap();
-    let targets: Vec<Value> =
-        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let origin = http(
+        port,
+        &[
+            ("Host", &hostv),
+            json_hdr,
+            accept,
+            ("Authorization", &bearer),
+            ("Origin", "https://evil.example"),
+        ],
+        &call,
+    )
+    .0;
+    assert_eq!(origin, 403, "browser origin");
+    let badhost = http(
+        port,
+        &[
+            ("Host", "evil.example"),
+            json_hdr,
+            accept,
+            ("Authorization", &bearer),
+        ],
+        &call,
+    )
+    .0;
+    assert_eq!(badhost, 403, "bad host");
+    // The official client over Streamable HTTP with the token.
+    use rmcp::transport::{
+        StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
+    };
+    let cfg = StreamableHttpClientTransportConfig::with_uri(url.clone()).auth_header(token.clone());
+    let c = tokio::time::timeout(T, ().serve(StreamableHttpClientTransport::from_config(cfg)))
+        .await
+        .unwrap()
+        .unwrap();
+    let names: Vec<String> = c
+        .list_tools(Default::default())
+        .await
+        .unwrap()
+        .tools
+        .iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert_eq!(names, ["monio_list_targets", "monio_read_frame"]);
+    let t = c
+        .call_tool(params("monio_list_targets", json!({})))
+        .await
+        .unwrap();
+    let t = serde_json::to_value(&t.content[0]).unwrap();
+    let targets: Vec<Value> = serde_json::from_str(t["text"].as_str().unwrap()).unwrap();
     assert_eq!(targets.len(), 3);
-    let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string();
-    assert_eq!(
-        http(port, &[("Host", &hostv), ("Authorization", &bearer)], &note).0,
-        202
-    );
+    let _ = c.cancel().await;
     let _ = mcp.kill();
     let _ = mcp.wait();
     let _ = host.kill();

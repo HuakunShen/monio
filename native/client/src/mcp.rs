@@ -1,47 +1,54 @@
 //! Native MCP server for a running `monio-host`: `monio mcp --runtime-dir DIR [--http [PORT]]`.
-//! No JavaScript runtime, no async runtime: JSON-RPC 2.0 on stdio (newline-delimited) or on loopback HTTP.
+//! Built on the official Rust MCP SDK (`rmcp`), so protocol negotiation, lifecycle, capabilities and the
+//! Streamable HTTP transport are the SDK's, not ours. No JavaScript runtime. Cargo feature `mcp` (default);
+//! `--no-default-features` builds the small CLI without tokio/rmcp.
+//!
 //! Read-only by construction: the only tools are `monio_list_targets` and `monio_read_frame`. There is no input
 //! injection, camera, microphone, recording or OBS tool here, and the session only asks for the read-only
 //! capabilities; whatever the host refuses stays refused. The HTTP transport binds 127.0.0.1, requires a random
-//! bearer token (printed once on stderr), refuses any request that carries an `Origin` header or a wrong `Host`
-//! (browser pages and DNS rebinding), and caps the body at 1 MiB.
+//! bearer token (printed once on stderr), rejects any request that carries an `Origin` header (the SDK's origin
+//! validation with an empty allow-list) or a non-loopback `Host`, and caps the body at 1 MiB.
 use crate::Client;
 use monio_native_core::protocol::{TargetRef, b64};
-use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use rmcp::{
+    ErrorData, ServerHandler, ServiceExt,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
+    tool, tool_handler, tool_router,
+    transport::{
+        stdio,
+        streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+        },
+    },
+};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const MAX_BODY: usize = 1 << 20;
 
-pub struct Server {
+struct Inner {
     dir: PathBuf,
     client: Mutex<Option<Client>>,
 }
 
-fn tools() -> Value {
-    json!([
-        {"name":"monio_list_targets","description":"List the windows this monio host has approved for reading.",
-         "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"name":"monio_read_frame","description":"Read one current frame of an approved window. Returns an image.",
-         "inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"target id from monio_list_targets"}},
-                        "required":["target"],"additionalProperties":false}}
-    ])
+#[derive(Clone)]
+pub struct Server {
+    inner: Arc<Inner>,
+    tool_router: ToolRouter<Server>,
 }
 
-fn text(s: String, is_error: bool) -> Value {
-    json!({"content":[{"type":"text","text":s}],"isError":is_error})
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct ReadFrameArgs {
+    /// target id from monio_list_targets
+    target: String,
 }
 
-impl Server {
-    pub fn new(dir: &Path) -> Self {
-        Self {
-            dir: dir.to_path_buf(),
-            client: Mutex::new(None),
-        }
-    }
+fn err_result(e: String) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(e)])
+}
 
+impl Inner {
     fn with_client<T>(
         &self,
         f: impl FnOnce(&mut Client) -> Result<T, String>,
@@ -58,166 +65,154 @@ impl Server {
         }
         r
     }
+}
 
-    fn call_tool(&self, name: &str, args: &Value) -> Value {
-        match name {
-            "monio_list_targets" => {
-                match self.with_client(|c| c.targets().map_err(|e| e.to_string())) {
-                    Ok(t) => text(serde_json::to_string(&t).unwrap_or_default(), false),
-                    Err(e) => text(e, true),
-                }
-            }
-            "monio_read_frame" => {
-                let Some(target) = args["target"].as_str() else {
-                    return text("target is required".into(), true);
+#[tool_router]
+impl Server {
+    pub fn new(dir: &Path) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                dir: dir.to_path_buf(),
+                client: Mutex::new(None),
+            }),
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    #[tool(description = "List the windows this monio host has approved for reading.")]
+    async fn monio_list_targets(&self) -> Result<CallToolResult, ErrorData> {
+        let inner = self.inner.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            inner.with_client(|c| c.targets().map_err(|e| e.to_string()))
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(match r {
+            Ok(t) => CallToolResult::success(vec![ContentBlock::text(
+                serde_json::to_string(&t).unwrap_or_default(),
+            )]),
+            Err(e) => err_result(e),
+        })
+    }
+
+    #[tool(description = "Read one current frame of an approved window. Returns an image.")]
+    async fn monio_read_frame(
+        &self,
+        Parameters(a): Parameters<ReadFrameArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let inner = self.inner.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            inner.with_client(|c| {
+                let t = TargetRef(a.target);
+                c.pick(&t).map_err(|e| e.to_string())?;
+                let sub = c.subscribe(&t, 5).map_err(|e| e.to_string())?;
+                c.next_frame(&sub, 3000).map_err(|e| e.to_string())
+            })
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(match r {
+            Ok((m, bytes)) => {
+                let mime = if m.format.starts_with("image/") {
+                    m.format.clone()
+                } else {
+                    "application/octet-stream".into()
                 };
-                let r = self.with_client(|c| {
-                    let t = TargetRef(target.to_string());
-                    c.pick(&t).map_err(|e| e.to_string())?;
-                    let sub = c.subscribe(&t, 5).map_err(|e| e.to_string())?;
-                    c.next_frame(&sub, 3000).map_err(|e| e.to_string())
-                });
-                match r {
-                    Ok((m, bytes)) => {
-                        let mime = if m.format.starts_with("image/") {
-                            m.format.clone()
-                        } else {
-                            "application/octet-stream".into()
-                        };
-                        json!({"content":[
-                            {"type":"image","data":b64(&bytes),"mimeType":mime},
-                            {"type":"text","text":format!("{}x{} {} seq={}", m.pixel_size[0], m.pixel_size[1], m.format, m.seq)}]})
-                    }
-                    Err(e) => text(e, true),
-                }
+                CallToolResult::success(vec![
+                    ContentBlock::image(b64(&bytes), mime),
+                    ContentBlock::text(format!(
+                        "{}x{} {} seq={}",
+                        m.pixel_size[0], m.pixel_size[1], m.format, m.seq
+                    )),
+                ])
             }
-            other => text(format!("unknown tool {other}"), true),
-        }
-    }
-
-    /// One JSON-RPC message in, at most one out (notifications get none).
-    pub fn handle(&self, m: &Value) -> Option<Value> {
-        let id = m.get("id")?.clone();
-        let ok = |r: Value| Some(json!({"jsonrpc":"2.0","id":id,"result":r}));
-        let err = |c: i64, s: String| {
-            Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":c,"message":s}}))
-        };
-        match m["method"].as_str().unwrap_or("") {
-            "initialize" => ok(json!({
-                "protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name":"monio-mcp","version": env!("CARGO_PKG_VERSION")}})),
-            "ping" => ok(json!({})),
-            "tools/list" => ok(json!({"tools": tools()})),
-            "tools/call" => ok(self.call_tool(
-                m["params"]["name"].as_str().unwrap_or(""),
-                &m["params"]["arguments"],
-            )),
-            other => err(-32601, format!("method not found: {other}")),
-        }
-    }
-
-    pub fn serve_stdio(&self) {
-        let out = std::io::stdout();
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            if line.trim().is_empty() {
-                continue;
-            }
-            let reply = match serde_json::from_str::<Value>(&line) {
-                Ok(m) => self.handle(&m),
-                Err(_) => Some(
-                    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}),
-                ),
-            };
-            if let Some(r) = reply {
-                let mut o = out.lock();
-                let _ = writeln!(o, "{r}");
-                let _ = o.flush();
-            }
-        }
-    }
-
-    /// Serves `POST /mcp` on 127.0.0.1. Returns only on a listener error.
-    pub fn serve_http(&self, port: u16) -> std::io::Result<()> {
-        let l = TcpListener::bind(("127.0.0.1", port))?;
-        let port = l.local_addr()?.port();
-        let token = random_token()?;
-        eprintln!("monio-mcp http ready url=http://127.0.0.1:{port}/mcp token={token}");
-        for s in l.incoming().flatten() {
-            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-            let _ = self.http_one(s, port, &token);
-        }
-        Ok(())
-    }
-
-    fn http_one(&self, s: TcpStream, port: u16, token: &str) -> std::io::Result<()> {
-        let mut w = s.try_clone()?;
-        let mut r = BufReader::new(s);
-        let mut start = String::new();
-        r.read_line(&mut start)?;
-        let (mut host, mut origin, mut auth, mut len) =
-            (None::<String>, false, String::new(), 0usize);
-        loop {
-            let mut h = String::new();
-            if r.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
-                break;
-            }
-            let Some((k, v)) = h.split_once(':') else {
-                continue;
-            };
-            let v = v.trim().to_string();
-            match k.to_ascii_lowercase().as_str() {
-                "host" => host = Some(v),
-                "origin" => origin = true,
-                "authorization" => auth = v,
-                "content-length" => len = v.parse().unwrap_or(usize::MAX),
-                _ => {}
-            }
-        }
-        let reply = |w: &mut TcpStream, code: u16, reason: &str, ctype: &str, body: &str| {
-            write!(
-                w,
-                "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-        };
-        if origin {
-            return reply(&mut w, 403, "Forbidden", "text/plain", "origin not allowed");
-        }
-        let ok_host = host.as_deref() == Some(&format!("127.0.0.1:{port}"))
-            || host.as_deref() == Some(&format!("localhost:{port}"));
-        if !ok_host {
-            return reply(&mut w, 403, "Forbidden", "text/plain", "bad host");
-        }
-        if !ct_eq(auth.as_bytes(), format!("Bearer {token}").as_bytes()) {
-            return reply(&mut w, 401, "Unauthorized", "text/plain", "unauthorized");
-        }
-        if !start.starts_with("POST /mcp ") {
-            return reply(&mut w, 404, "Not Found", "text/plain", "POST /mcp only");
-        }
-        if len > MAX_BODY {
-            return reply(&mut w, 413, "Payload Too Large", "text/plain", "too large");
-        }
-        let mut body = vec![0u8; len];
-        r.read_exact(&mut body)?;
-        let Ok(m) = serde_json::from_slice::<Value>(&body) else {
-            return reply(&mut w, 400, "Bad Request", "text/plain", "parse error");
-        };
-        match self.handle(&m) {
-            Some(v) => reply(&mut w, 200, "OK", "application/json", &v.to_string()),
-            None => reply(&mut w, 202, "Accepted", "text/plain", ""),
-        }
+            Err(e) => err_result(e),
+        })
     }
 }
 
-/// Constant-time byte comparison (the token is a secret).
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for Server {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("monio-mcp", env!("CARGO_PKG_VERSION")))
+    }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-fn random_token() -> std::io::Result<String> {
-    let mut b = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+impl Server {
+    /// JSON-RPC over stdio until the client closes stdin.
+    pub fn serve_stdio(&self) -> Result<(), String> {
+        let rt = runtime()?;
+        let s = self.clone();
+        let r = rt.block_on(async move {
+            let running = s.serve(stdio()).await.map_err(|e| e.to_string())?;
+            running.waiting().await.map_err(|e| e.to_string())?;
+            Ok::<(), String>(())
+        });
+        rt.shutdown_background(); // a pending stdin read must not hold the process
+        r
+    }
+
+    /// Streamable HTTP on 127.0.0.1 (`PORT` 0 = any free port) at `/mcp`, behind a random bearer token.
+    pub fn serve_http(&self, port: u16) -> Result<(), String> {
+        use axum::{
+            Router,
+            body::Body,
+            http::{StatusCode, header::AUTHORIZATION},
+            middleware::{self, Next},
+            response::IntoResponse,
+        };
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw).map_err(|e| e.to_string())?;
+        let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let want = format!("Bearer {token}");
+        let s = self.clone();
+        let cfg = StreamableHttpServerConfig::default().enforce_origin_validation();
+        let svc = StreamableHttpService::new(
+            move || Ok(s.clone()),
+            Arc::new(LocalSessionManager::default()),
+            cfg,
+        );
+        let app = Router::new()
+            .nest_service("/mcp", svc)
+            .layer(middleware::from_fn(
+                move |req: axum::extract::Request, next: Next| {
+                    let want = want.clone();
+                    async move {
+                        let ok = req
+                            .headers()
+                            .get(AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| ct_eq(v.as_bytes(), want.as_bytes()));
+                        if !ok {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let (parts, body) = req.into_parts();
+                        let body = Body::new(http_body_util::Limited::new(body, MAX_BODY));
+                        next.run(axum::extract::Request::from_parts(parts, body))
+                            .await
+                    }
+                },
+            ));
+        let rt = runtime()?;
+        rt.block_on(async move {
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .map_err(|e| e.to_string())?;
+            let addr = l.local_addr().map_err(|e| e.to_string())?;
+            eprintln!("monio-mcp http ready url=http://{addr}/mcp token={token}");
+            axum::serve(l, app).await.map_err(|e| e.to_string())
+        })
+    }
 }

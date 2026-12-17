@@ -6,7 +6,18 @@ license.workspace = true
 publish.workspace = true
 description = "Monio native host Rust client (local IPC)"
 
+[features]
+default = ["mcp"]
+# Native MCP server (`monio mcp`) on the official rmcp SDK. Pulls tokio/axum; build with --no-default-features for the small CLI.
+mcp = ["dep:rmcp", "dep:tokio", "dep:axum", "dep:http-body-util", "dep:schemars", "dep:getrandom"]
+
 [dependencies]
+rmcp = { version = "3", optional = true, default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+tokio = { version = "1", optional = true, features = ["rt", "macros", "net", "io-std", "signal"] }
+axum = { version = "0.8", optional = true, default-features = false, features = ["tokio", "http1"] }
+http-body-util = { version = "0.1", optional = true }
+schemars = { version = "1", optional = true }
+getrandom = { workspace = true, optional = true }
 monio-native-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

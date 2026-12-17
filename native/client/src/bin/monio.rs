@@ -42,6 +42,7 @@ fn main() {
     let Some(cmd) = rest.first().cloned() else {
         usage()
     };
+    #[cfg(feature = "mcp")]
     if cmd == "mcp" {
         // Native MCP server (stdio by default; `--http [PORT]` for loopback HTTP). Connects lazily on the first tool call.
         let s = monio_native_client::mcp::Server::new(&dir);
@@ -50,7 +51,7 @@ fn main() {
                 let port = rest.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(0);
                 s.serve_http(port).unwrap_or_else(|e| fail("http", e));
             }
-            None => s.serve_stdio(),
+            None => s.serve_stdio().unwrap_or_else(|e| fail("stdio", e)),
         }
         return;
     }
