@@ -55,3 +55,12 @@ H.264 is the planned fix. Camera and microphone remain BLOCKED on TCC for the Sa
 `MonioOBSControl`: v5 auth, loopback only, allowlist (GetVersion, GetSceneList, GetInputList, CreateInput, SetInputSettings/RemoveInput only for inputs it created),
 refuses to reuse an existing input name, no Start/Stop Record/Stream or scene switching. Unit tests PASS (auth vector from the protocol doc, non-loopback and allowlist refusals).
 `monio-obs-demo --obs-add <scene>` uses it (password via env). NOT verified against a live OBS: BLOCKED until the user enables Tools > WebSocket Server Settings and provides the password.
+
+## Host media sharing: plan and a correction (IO03/IO04; not implemented)
+Correction to the review: `FrameMeta` already carries `captureMonotonicNs`, `seq`, `droppedBefore`, `ageMs`, so video frames from the host are already timestamped.
+What is missing for media is (a) raw/encoded payloads (helper emits PNG), (b) an audio message type with rate/channels/pts, (c) a non-dropping, bounded queue for audio
+(the hub's depth-1 latest-wins queue is right for pictures, wrong for PCM), (d) a Swift client of the host protocol so the Sample can consume instead of opening its own SCStream.
+Order: (1) helper `--format jpeg|bgra` behind the existing `--full` data channel path; (2) `audio.chunk` over the data channel with a bounded FIFO and discontinuity flag;
+(3) `MonioHostSource: MediaSource` in a new `MonioHostClient` Swift target (HMAC handshake as in `bindings/ts`); (4) Sample switches window tracks to the host when one is running.
+Until then, a CUA agent on monio-host plus the Sample on the same window means two SCStreams. Owner decision needed on one point only: whether the Sample may become a client of
+`monio-host` (adds a host dependency to the Sample) or stays standalone; default chosen: standalone, host source optional.
