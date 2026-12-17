@@ -101,3 +101,11 @@ Drive folder, not in this repo. Keep the same RPC surface so existing clients ke
 Windows and Linux; raw/zero-copy frames; TS backpressure; stable Developer ID TCC persistence; per-session
 approval semantics (approval currently applies per display name for the whole host); handshake pid binding;
 `monio-cursor` and the cursor library are not wired to host protocol methods yet and were not independently reviewed.
+
+## Media and OBS (macOS, phase 1; optional modules)
+Separate SwiftPM targets so a CUA-only consumer never links them (`native/scripts/slim-check.sh` proves it):
+`MonioMediaCore` (tracks, clock, hub, test sources), `MonioMic`, `MonioCamera`, `MonioScreenTrack`, `MonioSystemAudio`, `MonioOBSBridge` (the only target that opens a listener).
+Try it: `native/scripts/build-sample-app.sh`, open `MonioSample.app`, grant Camera / Microphone / Screen Recording, pick sources, click Publish to OBS,
+paste the URL into an OBS Browser Source (tick "Control audio via OBS"). Headless: `monio-obs-demo` publishes synthetic bars + tone.
+Security: loopback only, token in URL fragment, Host/Origin checks, listener open only while published. Design and reasons: `native/DESIGN-obs-bridge.md`.
+Sharing is in-process only (preview, meter, OBS bridge); the Rust host does not yet fan media out. Camera/mic/system audio are unverified without TCC grants.
