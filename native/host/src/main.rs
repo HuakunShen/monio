@@ -32,10 +32,16 @@ fn main() {
                     eprintln!("--token-fd needs an inherited fd >= 3");
                     std::process::exit(2);
                 }
-                let mut t = String::new();
-                unsafe { std::fs::File::from_raw_fd(fd) }
-                    .read_to_string(&mut t)
-                    .ok();
+                // Bounded read: a parent that keeps the write end open without writing must not hang us.
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let mut t = String::new();
+                    unsafe { std::fs::File::from_raw_fd(fd) }
+                        .read_to_string(&mut t)
+                        .ok();
+                    let _ = tx.send(t);
+                });
+                let t = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
                 token = Some(t.trim().to_string()).filter(|t| t.len() >= 32);
                 if token.is_none() {
                     eprintln!("token from fd is missing or shorter than 32 bytes");

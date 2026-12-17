@@ -711,3 +711,23 @@ fn challenge_handshake_authenticates_both_ways_and_is_single_use() {
     assert_eq!(hp, proof(&token, "host", &["bb", &sn, epoch]));
     assert_ne!(hp, proof(&token, "client", &["bb", &sn, epoch]));
 }
+
+#[test]
+fn many_short_connections_do_not_pin_file_descriptors() {
+    // DEF-conn-9: the pre-auth watcher forgets finished connections (no per-connection sleeper holding a dup'd fd).
+    let d = dir("fdpin");
+    let _h = start(cfg(&d), lab()).unwrap(); // default pre-auth is 10 s: old per-connection sleepers would still hold fds
+    let open_fds = || std::fs::read_dir("/dev/fd").map(|r| r.count()).unwrap_or(0);
+    let base = open_fds();
+    for _ in 0..200 {
+        drop(std::os::unix::net::UnixStream::connect(d.join("host.sock")).unwrap());
+        std::thread::sleep(Duration::from_millis(3)); // stay under the listen backlog
+    }
+    std::thread::sleep(Duration::from_millis(600));
+    let after = open_fds();
+    assert!(
+        after <= base + 8,
+        "fds grew from {base} to {after}: connections are pinned after close"
+    );
+    assert!(Client::connect(&d, "still-works").is_ok());
+}

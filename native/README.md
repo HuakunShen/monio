@@ -65,8 +65,8 @@ Also done: TS abort-listener leak, malformed-frame guard, TS endpoint owner/mode
 
 Open (CAN-DEFER, close before input is wired; DEF-swift-1/2 were open when the real macOS provider was first wired, a departure from this gate; they are now closed, see the last sections):
 DEF-stop-sticky: CLOSED for close-and-reopen (stopped session refuses `session.close`, test in defs.rs); a fresh connection with the token can still open a new session (the library-level approval policy and lease are built; a per-session user consent UI is not);
-DEF-conn-9 one sleeping watchdog thread per connection (use a single deadline watcher);
-DEF-fd-1 `--token-fd` read has no timeout and the CLI fd path is untested;
+DEF-conn-9 CLOSED: one deadline-watcher thread serves all connections; test `many_short_connections_do_not_pin_file_descriptors` (fails on the old design: fds 6 to 206);
+DEF-fd-1 CLOSED: `--token-fd` read is bounded (5 s, exits 2) and the real binary is tested (`host/tests/cli.rs`: token from fd authenticates with no token file, wrong token refused, a silent parent does not hang the host);
 DEF-ts-3 `connect` does not pass its AbortSignal to hello; an aborted `capture.next` still consumes the host frame;
 DEF-swift-1 CLOSED (locked state, `onStop` surfaced);
 DEF-swift-2 CLOSED (pixel size; `.idle` re-confirms the last picture; see caveats in the DEF-swift-1/2 round);

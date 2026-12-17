@@ -123,6 +123,8 @@ struct Shared {
     approve: Approve,
     host_caps: Vec<String>,
     preauth: Duration,
+    /// Pre-auth deadlines watched by ONE thread: (deadline, stream, authed flag).
+    deadlines: Mutex<Vec<(std::time::Instant, UnixStream, Arc<AtomicBool>)>>,
     lease: Duration,
     policy: Option<SessionPolicy>,
     require_challenge: bool,
@@ -217,6 +219,7 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
         approve: cfg.approve,
         host_caps: cfg.granted_capabilities.clone(),
         policy: cfg.session_policy,
+        deadlines: Mutex::new(Vec::new()),
         require_challenge: cfg.require_challenge,
         lease: Duration::from_millis(if cfg.lease_ms == 0 {
             15 * 60_000
@@ -238,6 +241,27 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
     let shared_for_host = shared.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
+    // Pre-auth deadline watcher: closes connections that have not authenticated in time and forgets
+    // finished ones (their handler dropped its flag, so only this list still holds it).
+    {
+        let (sh, stop) = (shared.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(50));
+                let now = std::time::Instant::now();
+                sh.deadlines.lock().unwrap().retain(|(due, stream, flag)| {
+                    if Arc::strong_count(flag) == 1 || flag.load(Ordering::SeqCst) {
+                        return false; // connection ended or authenticated
+                    }
+                    if now >= *due {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        return false;
+                    }
+                    true
+                });
+            }
+        });
+    }
     // Lease reaper: an idle client holding a capture must lose it without sending anything.
     {
         let (sh, stop) = (shared.clone(), stop.clone());
@@ -366,13 +390,12 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
     let authed_flag = Arc::new(AtomicBool::new(false));
     if let Ok(c2) = c.try_clone() {
         // Total (not per-read) deadline for hello, so a byte-per-9s client cannot hold a slot.
-        let (f, wait) = (authed_flag.clone(), sh.preauth);
-        std::thread::spawn(move || {
-            std::thread::sleep(wait);
-            if !f.load(Ordering::SeqCst) {
-                let _ = c2.shutdown(std::net::Shutdown::Both);
-            }
-        });
+        // One watcher thread serves every connection (no thread per connection).
+        sh.deadlines.lock().unwrap().push((
+            std::time::Instant::now() + sh.preauth,
+            c2,
+            authed_flag.clone(),
+        ));
     }
     // Reader thread: parses requests and handles session.stop OUT OF BAND, so a stop
     // is never queued behind a blocked read on this connection.
