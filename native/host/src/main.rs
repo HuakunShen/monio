@@ -10,6 +10,7 @@ fn main() {
     let (mut dir, mut synthetic, mut approve, mut grant) = (None, false, Approve::None, vec![]);
     let mut require_challenge = false;
     let mut peer_requirement: Option<String> = None;
+    let mut approval_cmd: Option<String> = None;
     let mut helper: Option<String> = None;
     let mut helper_full = false; // full-resolution frames: readable only over the data channel
     let mut token: Option<String> = None;
@@ -51,6 +52,13 @@ fn main() {
                 }
             }
             "--require-challenge" => require_challenge = true,
+            "--approval-cmd" => {
+                approval_cmd = a.next().filter(|c| !c.is_empty());
+                if approval_cmd.is_none() {
+                    eprintln!("--approval-cmd needs the path of an approver program");
+                    std::process::exit(2);
+                }
+            }
             "--peer-requirement" => {
                 // A missing value must never silently disable the gate.
                 peer_requirement = a
@@ -115,7 +123,12 @@ fn main() {
             token,
             preauth_ms: 0,
             lease_ms: 0,
-            session_policy: None,
+            session_policy: approval_cmd.map(|c| {
+                monio_native_host::approval::command_policy(
+                    c.into(),
+                    std::time::Duration::from_secs(60),
+                )
+            }),
             require_challenge,
             peer_requirement,
         },

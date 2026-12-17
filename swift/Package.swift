@@ -28,6 +28,8 @@ let package = Package(
     // Permission guide (open the Privacy pane, drag this app into the list) and a demo app using it.
     .library(name: "MonioPermissionGuide", targets: ["MonioPermissionGuide"]),
     .executable(name: "monio-demo-app", targets: ["MonioDemoApp"]),
+    // Per-session approval dialog used by `monio-host --approval-cmd`.
+    .executable(name: "monio-approver", targets: ["MonioApprover"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -39,6 +41,7 @@ let package = Package(
     .executableTarget(name: "MonioFixtureWindow"),
     .target(name: "MonioPermissionGuide", dependencies: ["MonioConsent"]),
     .executableTarget(name: "MonioDemoApp", dependencies: ["MonioPermissionGuide"]),
+    .executableTarget(name: "MonioApprover", dependencies: ["MonioPermissionGuide"]),
     .executableTarget(name: "MonioCaptureHelper", dependencies: ["MonioConsent", "MonioCapture"]),
     .testTarget(name: "MonioInputTests", dependencies: ["MonioInput"]),
     .testTarget(name: "MonioConsentTests", dependencies: ["MonioConsent"]),

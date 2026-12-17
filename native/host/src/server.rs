@@ -828,7 +828,7 @@ fn dispatch(
             }
             let (mut granted, mut denied): (Vec<String>, Vec<String>) =
                 requested.into_iter().partition(|c| allowed(c));
-            if let Some(pol) = &sh.policy {
+            if let Some(pol) = sh.policy.as_ref().filter(|_| !granted.is_empty()) {
                 let label = p.get("client").and_then(Value::as_str).unwrap_or("unknown");
                 let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
                 let asked = granted.clone();
