@@ -23,6 +23,7 @@ fn cfg(d: &std::path::Path) -> HostConfig {
         preauth_ms: 0,
         lease_ms: 0,
         session_policy: None,
+        require_challenge: false,
     }
 }
 fn host(tag: &str, p: Arc<dyn Provider>) -> (RunningHost, PathBuf) {
@@ -612,4 +613,101 @@ fn session_policy_can_only_narrow_and_panics_fail_closed() {
         "panicking policy denies everything"
     );
     drop(h);
+}
+
+// ---- DEF-auth-1b: HMAC challenge handshake ------------------------------------------------
+
+use monio_native_core::protocol::proof;
+
+fn raw_conn(d: &std::path::Path) -> std::os::unix::net::UnixStream {
+    std::os::unix::net::UnixStream::connect(d.join("host.sock")).unwrap()
+}
+fn rpc(
+    s: &mut std::os::unix::net::UnixStream,
+    id: u32,
+    m: &str,
+    p: serde_json::Value,
+) -> serde_json::Value {
+    use monio_native_core::wire;
+    let b = serde_json::to_vec(
+        &serde_json::json!({"jsonrpc":"2.0","id":id.to_string(),"method":m,"params":p}),
+    )
+    .unwrap();
+    wire::write_frame(s, &b).unwrap();
+    match wire::read_frame(s).unwrap() {
+        Some(r) => serde_json::from_slice(&r).unwrap(),
+        None => serde_json::json!({"closed": true}),
+    }
+}
+
+#[test]
+fn challenge_handshake_authenticates_both_ways_and_is_single_use() {
+    let d = dir("chal");
+    let mut cf = cfg(&d);
+    cf.require_challenge = true;
+    let _h = start(cf, lab()).unwrap();
+    let token = std::fs::read_to_string(d.join("host.token")).unwrap();
+    // The normal client (challenge path) works and verified the host proof.
+    let mut c = Client::connect(&d, "ok").unwrap();
+    assert!(c.open_session().is_ok());
+    // A bearer-token hello is refused when the host requires the challenge.
+    let mut s = raw_conn(&d);
+    let r = rpc(
+        &mut s,
+        1,
+        "host.hello",
+        serde_json::json!({"token": token, "major": 0, "minor": 1, "clientName": "bearer"}),
+    );
+    assert_eq!(r["error"]["data"]["code"], "notAuthorized");
+    // A wrong proof is refused.
+    let mut s = raw_conn(&d);
+    let sn = rpc(&mut s, 1, "host.challenge", serde_json::json!({}))["result"]["serverNonce"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = rpc(
+        &mut s,
+        2,
+        "host.hello",
+        serde_json::json!({"major":0,"minor":1,"clientName":"x","clientNonce":"aa","proof":proof("wrong-token","client",&[&sn,"aa","x"])}),
+    );
+    assert_eq!(r["error"]["data"]["code"], "notAuthorized");
+    // A proof for another client name (replayed under a different identity) is refused.
+    let mut s = raw_conn(&d);
+    let sn = rpc(&mut s, 1, "host.challenge", serde_json::json!({}))["result"]["serverNonce"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = rpc(
+        &mut s,
+        2,
+        "host.hello",
+        serde_json::json!({"major":0,"minor":1,"clientName":"evil","clientNonce":"aa","proof":proof(&token,"client",&[&sn,"aa","good"])}),
+    );
+    assert_eq!(r["error"]["data"]["code"], "notAuthorized");
+    // A hello with no outstanding challenge (nonce already consumed / never issued) is refused.
+    let mut s = raw_conn(&d);
+    let r = rpc(
+        &mut s,
+        1,
+        "host.hello",
+        serde_json::json!({"major":0,"minor":1,"clientName":"x","clientNonce":"aa","proof":proof(&token,"client",&["none","aa","x"])}),
+    );
+    assert_eq!(r["error"]["data"]["code"], "notAuthorized");
+    // Good proof returns a host proof that matches; the client label cannot stand in for it.
+    let mut s = raw_conn(&d);
+    let sn = rpc(&mut s, 1, "host.challenge", serde_json::json!({}))["result"]["serverNonce"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = rpc(
+        &mut s,
+        2,
+        "host.hello",
+        serde_json::json!({"major":0,"minor":1,"clientName":"x","clientNonce":"bb","proof":proof(&token,"client",&[&sn,"bb","x"])}),
+    );
+    let hp = r["result"]["hostProof"].as_str().unwrap();
+    let epoch = r["result"]["hostEpoch"].as_str().unwrap();
+    assert_eq!(hp, proof(&token, "host", &["bb", &sn, epoch]));
+    assert_ne!(hp, proof(&token, "client", &["bb", &sn, epoch]));
 }

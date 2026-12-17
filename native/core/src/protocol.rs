@@ -13,7 +13,14 @@ pub fn random_hex(bytes: usize) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hello {
+    /// Bearer token (legacy). Empty when the challenge handshake is used: the token then never crosses the socket.
+    #[serde(default)]
     pub token: String,
+    /// Challenge handshake: client nonce and `proof(token, "client", serverNonce, clientNonce, clientName)`.
+    #[serde(default)]
+    pub client_nonce: Option<String>,
+    #[serde(default)]
+    pub proof: Option<String>,
     pub major: u32,
     pub minor: u32,
     pub client_name: String,
@@ -25,6 +32,9 @@ pub struct HelloResult {
     pub major: u32,
     pub minor: u32,
     pub host_epoch: String,
+    /// Challenge handshake only: `proof(token, "host", clientNonce, serverNonce, hostEpoch)`; the client must verify it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_proof: Option<String>,
     /// Backends and features. "capture.synthetic" is simulated only.
     pub features: Vec<String>,
     pub limits: Limits,
@@ -136,6 +146,22 @@ pub fn unb64(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// HMAC-SHA256 over labelled, length-prefixed parts, hex encoded. The label stops a client proof
+/// from being replayed as a host proof (and vice versa).
+pub fn proof(token: &str, label: &str, parts: &[&str]) -> String {
+    use hmac::{Hmac, Mac};
+    let mut m = Hmac::<sha2::Sha256>::new_from_slice(token.as_bytes()).expect("any key length");
+    for p in std::iter::once(&label).chain(parts.iter()) {
+        m.update(&(p.len() as u32).to_be_bytes());
+        m.update(p.as_bytes());
+    }
+    m.finalize()
+        .into_bytes()
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
 }
 
 #[cfg(test)]

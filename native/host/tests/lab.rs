@@ -26,6 +26,7 @@ fn host(tag: &str, approve: Approve) -> (RunningHost, Arc<SyntheticProvider>, Pa
             preauth_ms: 0,
             lease_ms: 0,
             session_policy: None,
+            require_challenge: false,
         },
         p.clone(),
     )
@@ -269,6 +270,7 @@ fn second_host_refused_and_dead_socket_reclaimed() {
             preauth_ms: 0,
             lease_ms: 0,
             session_policy: None,
+            require_challenge: false,
         },
         p.clone(),
     )
@@ -288,6 +290,7 @@ fn second_host_refused_and_dead_socket_reclaimed() {
             preauth_ms: 0,
             lease_ms: 0,
             session_policy: None,
+            require_challenge: false,
         },
         p,
     )

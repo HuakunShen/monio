@@ -81,6 +81,7 @@ fn main() {
             preauth_ms: 0,
             lease_ms: 0,
             session_policy: None,
+            require_challenge: false,
         },
         provider,
     ) {

@@ -46,6 +46,7 @@ impl Client {
                 major: 0,
                 minor: 0,
                 host_epoch: String::new(),
+                host_proof: None,
                 features: vec![],
                 limits: Limits {
                     max_frame_bytes: 0,
@@ -54,10 +55,22 @@ impl Client {
                 },
             },
         };
+        // Challenge handshake: the token never crosses the socket, and the host must prove it has it too.
+        let sn = c.call("host.challenge", json!({}))?["serverNonce"]
+            .as_str()
+            .ok_or_else(|| ClientError::Protocol("no serverNonce".into()))?
+            .to_string();
+        let cn = random_hex(32);
         let h = c.call(
             "host.hello",
             serde_json::to_value(Hello {
-                token: token.into(),
+                token: String::new(),
+                client_nonce: Some(cn.clone()),
+                proof: Some(monio_native_core::protocol::proof(
+                    token,
+                    "client",
+                    &[&sn, &cn, name],
+                )),
                 major,
                 minor: PROTOCOL_MINOR,
                 client_name: name.into(),
@@ -65,6 +78,13 @@ impl Client {
             .unwrap(),
         )?;
         c.hello = serde_json::from_value(h).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let want =
+            monio_native_core::protocol::proof(token, "host", &[&cn, &sn, &c.hello.host_epoch]);
+        if c.hello.host_proof.as_deref() != Some(want.as_str()) {
+            return Err(ClientError::Protocol(
+                "host failed to prove it holds the token".into(),
+            ));
+        }
         Ok(c)
     }
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, ClientError> {

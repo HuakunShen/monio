@@ -43,6 +43,8 @@ pub struct HostConfig {
     pub lease_ms: u64,
     /// Optional per-session approval (user prompt, app policy) applied on top of `granted_capabilities`.
     pub session_policy: Option<SessionPolicy>,
+    /// Refuse the legacy bearer-token hello; only the HMAC challenge handshake authenticates.
+    pub require_challenge: bool,
 }
 
 pub struct RunningHost {
@@ -123,6 +125,7 @@ struct Shared {
     preauth: Duration,
     lease: Duration,
     policy: Option<SessionPolicy>,
+    require_challenge: bool,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     probe: Box<dyn PermissionProbe>,
     conns: AtomicU64,
@@ -214,6 +217,7 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
         approve: cfg.approve,
         host_caps: cfg.granted_capabilities.clone(),
         policy: cfg.session_policy,
+        require_challenge: cfg.require_challenge,
         lease: Duration::from_millis(if cfg.lease_ms == 0 {
             15 * 60_000
         } else {
@@ -407,6 +411,7 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
         })
     });
     let mut authed = false;
+    let mut challenge: Option<String> = None; // outstanding server nonce, single use
     let mut session: Option<Arc<Session>> = None;
     while let Ok(req) = rx.recv() {
         if let Some(s) = &session {
@@ -420,18 +425,25 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
                 *l = (now + sh.lease).min(s.hard_until);
             }
         }
-        let res = if !authed && req.method != "host.hello" {
+        let res = if !authed && req.method != "host.hello" && req.method != "host.challenge" {
             Err(RpcError::new(
                 ErrorCode::NotAuthorized,
                 "auth",
                 "hello required first",
             ))
         } else {
-            dispatch(sh, &req.method, req.params, &mut authed, &mut session)
+            dispatch(
+                sh,
+                &req.method,
+                req.params,
+                &mut authed,
+                &mut session,
+                &mut challenge,
+            )
         };
         authed_flag.store(authed, Ordering::SeqCst);
         *slot.lock().unwrap() = session.clone();
-        let fatal = !authed; // failed hello closes the connection
+        let fatal = !authed && req.method != "host.challenge"; // a failed hello closes the connection
         if !reply(&mut c, &req.id, res) || fatal {
             break;
         }
@@ -485,17 +497,46 @@ fn dispatch(
     p: Value,
     authed: &mut bool,
     session: &mut Option<Arc<Session>>,
+    challenge: &mut Option<String>,
 ) -> Result<Value, RpcError> {
     match method {
+        "host.challenge" => {
+            if *authed {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "challenge",
+                    "already authenticated",
+                ));
+            }
+            let n = random_hex(32);
+            *challenge = Some(n.clone());
+            Ok(json!({"serverNonce": n}))
+        }
         "host.hello" => {
             let h: Hello = serde_json::from_value(p)
                 .map_err(|e| RpcError::new(ErrorCode::BadRequest, "hello", e.to_string()))?;
-            if !ct_eq(&h.token, &sh.token) {
-                return Err(RpcError::new(
-                    ErrorCode::NotAuthorized,
-                    "hello",
-                    "bad credentials",
-                ));
+            let mut host_proof = None;
+            let bad = || RpcError::new(ErrorCode::NotAuthorized, "hello", "bad credentials");
+            match (&h.proof, &h.client_nonce) {
+                (Some(pr), Some(cn)) => {
+                    // The server nonce is single use: a replayed hello finds none.
+                    let sn = challenge.take().ok_or_else(bad)?;
+                    let want = monio_native_core::protocol::proof(
+                        &sh.token,
+                        "client",
+                        &[&sn, cn, &h.client_name],
+                    );
+                    if !ct_eq(pr, &want) {
+                        return Err(bad());
+                    }
+                    host_proof = Some(monio_native_core::protocol::proof(
+                        &sh.token,
+                        "host",
+                        &[cn, &sn, &sh.hub.host_epoch],
+                    ));
+                }
+                _ if sh.require_challenge || !ct_eq(&h.token, &sh.token) => return Err(bad()),
+                _ => {}
             }
             if h.major != PROTOCOL_MAJOR {
                 return Err(RpcError::new(
@@ -511,6 +552,7 @@ fn dispatch(
                 major: PROTOCOL_MAJOR,
                 minor: PROTOCOL_MINOR.min(h.minor),
                 host_epoch: sh.hub.host_epoch.clone(),
+                host_proof,
                 features: vec![format!(
                     "capture.{name}{}",
                     if sim { ".simulated" } else { "" }

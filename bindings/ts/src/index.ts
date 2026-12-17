@@ -3,6 +3,7 @@
 import net from "node:net";
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 
 export const PROTOCOL_MAJOR = 0;
 const MAX_FRAME = 256 * 1024;
@@ -44,7 +45,7 @@ export class MonioClient implements AsyncDisposable {
   #next = 1;
   #pending = new Map<string, Pending>();
   #closed = false;
-  hello!: { major: number; minor: number; hostEpoch: string; features: string[] };
+  hello!: { major: number; minor: number; hostEpoch: string; hostProof?: string; features: string[] };
 
   private constructor(sock: net.Socket) {
     this.#sock = sock;
@@ -67,7 +68,18 @@ export class MonioClient implements AsyncDisposable {
     });
     const c = new MonioClient(sock);
     try {
-      c.hello = await c.call("host.hello", { token, major: PROTOCOL_MAJOR, minor: 1, clientName: opts.name ?? "ts" });
+      // Challenge handshake: the token never crosses the socket and the host must prove it has it.
+      const name = opts.name ?? "ts";
+      const { serverNonce } = await c.call("host.challenge", {});
+      const clientNonce = crypto.randomBytes(32).toString("hex");
+      c.hello = await c.call("host.hello", {
+        major: PROTOCOL_MAJOR, minor: 1, clientName: name, clientNonce,
+        proof: proof(token, "client", [serverNonce, clientNonce, name]),
+      });
+      const want = proof(token, "host", [clientNonce, serverNonce, c.hello.hostEpoch]);
+      const got = Buffer.from(String(c.hello.hostProof ?? ""));
+      const exp = Buffer.from(want);
+      if (got.length !== exp.length || !crypto.timingSafeEqual(got, exp)) throw new Error("host failed to prove it holds the token");
     } catch (e) { c.dispose(); throw e; }
     return c;
   }
@@ -179,4 +191,15 @@ function assertPrivateEndpoint(dir: string) {
   const bad = (m: string) => new Error(`untrusted host endpoint: ${m}`);
   if (d.isSymbolicLink() || !d.isDirectory() || d.uid !== me || (d.mode & 0o077) !== 0) throw bad("runtime dir must be a private directory owned by the current user");
   if (sock.isSymbolicLink() || sock.uid !== me || (sock.mode & 0o077) !== 0) throw bad("socket must be owned by the current user and private");
+}
+
+/** HMAC-SHA256 over labelled, length-prefixed parts (must match monio-native-core `proof`). */
+function proof(token: string, label: string, parts: string[]): string {
+  const h = crypto.createHmac("sha256", token);
+  for (const p of [label, ...parts]) {
+    const b = Buffer.from(p, "utf8");
+    const len = Buffer.alloc(4); len.writeUInt32BE(b.length);
+    h.update(len); h.update(b);
+  }
+  return h.digest("hex");
 }

@@ -41,6 +41,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 getrandom = "0.3"
+hmac = "0.12"
+sha2 = "0.10"
 TOML
 cat > "$CONS/rust/Cargo.toml" <<TOML
 [package]
