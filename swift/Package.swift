@@ -25,6 +25,9 @@ let package = Package(
     .executable(name: "monio-consent-probe", targets: ["MonioConsentProbe"]),
     .executable(name: "monio-fixture-window", targets: ["MonioFixtureWindow"]),
     .executable(name: "monio-capture-helper", targets: ["MonioCaptureHelper"]),
+    // Permission guide (open the Privacy pane, drag this app into the list) and a demo app using it.
+    .library(name: "MonioPermissionGuide", targets: ["MonioPermissionGuide"]),
+    .executable(name: "monio-demo-app", targets: ["MonioDemoApp"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -34,6 +37,8 @@ let package = Package(
     .target(name: "MonioCapture", dependencies: ["MonioConsent"]),
     .executableTarget(name: "MonioConsentProbe", dependencies: ["MonioConsent", "MonioCapture"]),
     .executableTarget(name: "MonioFixtureWindow"),
+    .target(name: "MonioPermissionGuide", dependencies: ["MonioConsent"]),
+    .executableTarget(name: "MonioDemoApp", dependencies: ["MonioPermissionGuide"]),
     .executableTarget(name: "MonioCaptureHelper", dependencies: ["MonioConsent", "MonioCapture"]),
     .testTarget(name: "MonioInputTests", dependencies: ["MonioInput"]),
     .testTarget(name: "MonioConsentTests", dependencies: ["MonioConsent"]),
