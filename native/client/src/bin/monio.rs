@@ -1,0 +1,139 @@
+//! `monio`: a command-line client for a running `monio-host`. The simplest way to test a sidecar by hand:
+//!
+//!   monio --runtime-dir DIR status
+//!   monio --runtime-dir DIR permissions [capability]   (default screen.read)
+//!   monio --runtime-dir DIR targets
+//!   monio --runtime-dir DIR read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]
+//!
+//! It is only a client: it can read what the host and its approval policy allow, nothing more. Frames go to
+//! `--out` (raw bytes of the first frame; with `--count N` the files are `FILE.0`, `FILE.1`, ...), never to the
+//! terminal. Exit status: 0 ok, 1 the host refused or failed, 2 usage.
+use monio_native_client::Client;
+use serde_json::json;
+use std::path::PathBuf;
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: monio --runtime-dir DIR <status|permissions [capability]|targets|read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]>"
+    );
+    std::process::exit(2)
+}
+
+fn fail(what: &str, e: impl std::fmt::Display) -> ! {
+    eprintln!("{what}: {e}");
+    std::process::exit(1)
+}
+
+fn main() {
+    let mut dir: Option<PathBuf> = None;
+    let mut rest: Vec<String> = vec![];
+    let mut a = std::env::args().skip(1);
+    while let Some(x) = a.next() {
+        if x == "--runtime-dir" {
+            dir = a.next().map(PathBuf::from);
+        } else if x == "--help" || x == "-h" {
+            usage()
+        } else {
+            rest.push(x)
+        }
+    }
+    let Some(dir) = dir else { usage() };
+    let Some(cmd) = rest.first().cloned() else {
+        usage()
+    };
+    let mut c = Client::connect(&dir, "monio-cli").unwrap_or_else(|e| fail("connect", e));
+    match cmd.as_str() {
+        "status" => {
+            let h = c
+                .call("host.health", json!({}))
+                .unwrap_or_else(|e| fail("health", e));
+            println!("{h}");
+        }
+        "permissions" => {
+            let cap = rest.get(1).map(String::as_str).unwrap_or("screen.read");
+            let r = c
+                .call("permissions.check", json!({"capability": cap}))
+                .unwrap_or_else(|e| fail("permissions", e));
+            println!("{}", serde_json::to_string_pretty(&r).unwrap());
+        }
+        "targets" => {
+            c.open_session().unwrap_or_else(|e| fail("session", e));
+            for (i, t) in c
+                .targets()
+                .unwrap_or_else(|e| fail("targets", e))
+                .iter()
+                .enumerate()
+            {
+                println!(
+                    "{i}\t{}\t{}\t{}",
+                    t.target.0,
+                    t.app,
+                    t.title
+                        .as_deref()
+                        .unwrap_or("(title hidden until approved)")
+                );
+            }
+        }
+        "read" => {
+            let Some(which) = rest.get(1).cloned() else {
+                usage()
+            };
+            let (mut out, mut count, mut timeout) = (None::<PathBuf>, 1usize, 2000u64);
+            let mut it = rest.iter().skip(2);
+            while let Some(f) = it.next() {
+                match f.as_str() {
+                    "--out" => out = it.next().map(PathBuf::from),
+                    "--count" => {
+                        count = it
+                            .next()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or_else(|| usage())
+                    }
+                    "--timeout-ms" => {
+                        timeout = it
+                            .next()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or_else(|| usage())
+                    }
+                    _ => usage(),
+                }
+            }
+            c.open_session().unwrap_or_else(|e| fail("session", e));
+            let all = c.targets().unwrap_or_else(|e| fail("targets", e));
+            let t = match which.parse::<usize>() {
+                Ok(i) => all.get(i),
+                Err(_) => all.iter().find(|t| t.target.0 == which),
+            }
+            .unwrap_or_else(|| fail("target", "no such target (run `monio targets`)"));
+            c.pick(&t.target)
+                .unwrap_or_else(|e| fail("pick (not approved by the host policy?)", e));
+            let sub = c
+                .subscribe(&t.target, 30)
+                .unwrap_or_else(|e| fail("subscribe", e));
+            for n in 0..count {
+                let (meta, bytes) = c
+                    .next_frame(&sub, timeout)
+                    .unwrap_or_else(|e| fail("frame", e));
+                println!(
+                    "frame {n}: seq={} status={} ageMs={} format={} pixels={}x{} bytes={}",
+                    meta.seq,
+                    meta.status,
+                    meta.age_ms,
+                    meta.format,
+                    meta.pixel_size[0],
+                    meta.pixel_size[1],
+                    bytes.len()
+                );
+                if let Some(o) = &out {
+                    let p = if count == 1 {
+                        o.clone()
+                    } else {
+                        PathBuf::from(format!("{}.{n}", o.display()))
+                    };
+                    std::fs::write(&p, &bytes).unwrap_or_else(|e| fail("write", e));
+                }
+            }
+        }
+        _ => usage(),
+    }
+}
