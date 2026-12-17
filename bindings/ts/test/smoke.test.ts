@@ -112,3 +112,22 @@ test("data channel honours maxAgeMs and latest sent by the TS client", async () 
     assert.ok(e instanceof MonioError && e.code === "staleFrame", `expected staleFrame, got ${e}`);
   } finally { child.kill(); }
 });
+
+test("data channel: a signal reused across many reads keeps no abort listeners; large payloads reassemble", async () => {
+  const { getEventListeners } = await import("node:events");
+  const { dir, child } = await startHost();
+  try {
+    await using c = await MonioClient.connect({ runtimeDir: dir, name: "dc2" });
+    await c.openSession();
+    const t = (await c.targets())[0];
+    await c.pick(t.target);
+    await using sub = await c.subscribe(t.target, { maxFps: 30 });
+    await using ch = await sub.openDataChannel();
+    const ac = new AbortController();
+    for (let i = 0; i < 30; i++) {
+      const f = await ch.next({ timeoutMs: 2000, signal: ac.signal });
+      assert.match(marker(f.payload), /^SRC-/);
+      assert.equal(getEventListeners(ac.signal, "abort").length, 0, `listener left after read ${i}`);
+    }
+  } finally { child.kill(); }
+});

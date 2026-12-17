@@ -43,6 +43,9 @@ export class MonioClient implements AsyncDisposable {
   #sock: net.Socket;
   #sockPath = "";
   #buf = Buffer.alloc(0);
+  #parts: Buffer[] = []; // chunks of a partial frame, joined once when the frame is complete
+  #partLen = 0;
+  #want = 0; // total bytes (header + body) needed before parsing again; 0 = unknown
   #next = 1;
   #pending = new Map<string, Pending>();
   #closed = false;
@@ -87,12 +90,16 @@ export class MonioClient implements AsyncDisposable {
   }
 
   #onData(d: Buffer) {
-    this.#buf = Buffer.concat([this.#buf, d]);
+    this.#parts.push(d);
+    this.#partLen += d.length;
+    if (this.#want > 0 && this.#partLen < this.#want) return; // still short of the known frame size: no copying
+    this.#buf = Buffer.concat([this.#buf, ...this.#parts]);
+    this.#parts = []; this.#partLen = 0; this.#want = 0;
     for (;;) {
       if (this.#buf.length < 4) return;
       const n = this.#buf.readUInt32BE(0);
       if (n === 0 || n > MAX_FRAME) { this.#failAll(new Error("illegal frame length")); this.#sock.destroy(); return; }
-      if (this.#buf.length < 4 + n) return;
+      if (this.#buf.length < 4 + n) { this.#want = 4 + n - this.#buf.length; return; }
       let msg: any;
       try { msg = JSON.parse(this.#buf.subarray(4, 4 + n).toString("utf8")); }
       catch { this.#failAll(new Error("malformed frame")); this.#sock.destroy(); return; }
@@ -160,29 +167,34 @@ export class MonioClient implements AsyncDisposable {
 /** Data connection bound to one session and subscription by a single-use ticket; pull model (latest wins). */
 export class DataChannel implements AsyncDisposable {
   #sock: net.Socket;
-  #buf = Buffer.alloc(0);
+  #chunks: Buffer[] = []; // received data, concatenated once per read (no quadratic re-copying)
+  #len = 0;
   #waiter: (() => void) | null = null;
   #ended = false;
   #next = 1;
   #max: number;
   private constructor(sock: net.Socket, max: number) {
     this.#sock = sock; this.#max = max;
-    sock.on("data", (d) => { this.#buf = Buffer.concat([this.#buf, d]); this.#wake(); });
+    sock.on("data", (d: Buffer) => { this.#chunks.push(d); this.#len += d.length; this.#wake(); });
     const end = () => { this.#ended = true; this.#wake(); };
     sock.on("close", end); sock.on("error", end);
   }
   #wake() { const w = this.#waiter; this.#waiter = null; w?.(); }
   async #need(n: number, signal?: AbortSignal): Promise<Buffer> {
-    while (this.#buf.length < n) {
+    while (this.#len < n) {
       if (this.#ended) throw new Error("data channel closed");
       if (signal?.aborted) throw signal.reason;
+      let onAbort: (() => void) | undefined;
       await new Promise<void>((res) => {
         this.#waiter = res;
-        signal?.addEventListener("abort", () => res(), { once: true });
+        if (signal) { onAbort = () => res(); signal.addEventListener("abort", onAbort, { once: true }); }
       });
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort); // no listener left behind per wait
     }
-    const out = this.#buf.subarray(0, n);
-    this.#buf = this.#buf.subarray(n);
+    const all = this.#chunks.length === 1 ? this.#chunks[0] : Buffer.concat(this.#chunks, this.#len);
+    const out = all.subarray(0, n);
+    this.#chunks = all.length > n ? [all.subarray(n)] : [];
+    this.#len = all.length - n;
     return out;
   }
   async #rpc(method: string, params: object, signal?: AbortSignal): Promise<any> {
