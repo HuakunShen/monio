@@ -1,5 +1,6 @@
 use super::admit::{AdmitRefusal, admit_with_facts, evaluate_client_token};
 use super::pipe::{PIPE_BUFFER_BYTES, PIPE_POOL, PipeStream};
+use super::pool::{PipePoolListener, SlotDropAudit};
 use super::security::{
     HostTokenFacts, build_pipe_sddl, create_non_inheritable_event, create_pipe_instance,
     create_pipe_instance_with_flags, host_facts_from_current_process, parse_sddl, sid_to_string,
@@ -8,12 +9,17 @@ use super::{OwnedHandle, wide};
 use monio_native_core::wire;
 use std::io::{ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError,
-    HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, GetLastError,
+    HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree, STATUS_PENDING, SetHandleInformation,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSidToSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+};
 use windows::Win32::Security::{
     ACL, CREATE_RESTRICTED_TOKEN_FLAGS, CreateRestrictedToken, CreateWellKnownSid,
     DACL_SECURITY_INFORMATION, DuplicateToken, DuplicateTokenEx, GetAce, GetAclInformation,
@@ -21,19 +27,33 @@ use windows::Win32::Security::{
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     SID_AND_ATTRIBUTES, SYSTEM_MANDATORY_LABEL_ACE, SecurityIdentification, SetTokenInformation,
     TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL,
-    TOKEN_QUERY, TokenIntegrityLevel, TokenPrimary, WinLowLabelSid, WinWorldSid,
+    TOKEN_QUERY, TokenIntegrityLevel, TokenPrimary, WRITE_RESTRICTED, WinBuiltinUsersSid,
+    WinLowLabelSid, WinWorldSid,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+    CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_NONE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_ANONYMOUS,
+    SECURITY_SQOS_PRESENT,
 };
-use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Pipes::{ConnectNamedPipe, GetNamedPipeInfo, NAMED_PIPE_MODE};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeInfo, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess,
-    OpenProcessToken, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, ProcessStrictHandleCheckPolicy,
+    STARTF_USESHOWWINDOW, STARTUPINFOW, SetProcessMitigationPolicy, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetErrorMode(u_mode: u32) -> u32;
+}
 
 static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -252,7 +272,7 @@ fn ws1a_admit_preauth_deadline_cuts_off_silent_partial_and_shutdown() {
     let t0 = Instant::now();
     let r1 = admit_with_facts(&mut s1, t0 + Duration::from_millis(120), &facts);
     assert_eq!(r1, Err(AdmitRefusal::PreauthTimeout));
-    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert!(t0.elapsed() < Duration::from_millis(500));
 
     // 2) NC-24b: partial 3-byte client
     let (_n2, mut s2, c2) = spawn_pipe_pair("partial3", &sddl, 0);
@@ -260,9 +280,38 @@ fn ws1a_admit_preauth_deadline_cuts_off_silent_partial_and_shutdown() {
     let t1 = Instant::now();
     let r2 = admit_with_facts(&mut s2, t1 + Duration::from_millis(120), &facts);
     assert_eq!(r2, Err(AdmitRefusal::PreauthTimeout));
-    assert!(t1.elapsed() < Duration::from_secs(2));
+    assert!(t1.elapsed() < Duration::from_millis(500));
 
-    // 3) NC-24d: shutdown while waiting in admit
+    // 3) NC-24b-trickle: byte-by-byte slow client (1 byte every 50 ms) cannot reset single `due`
+    let (_n_tr, mut s_tr, c_tr) = spawn_pipe_pair("trickle", &sddl, 0);
+    let trickle_th = std::thread::spawn(move || {
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut w = 0u32;
+            let ok = unsafe {
+                windows::Win32::Storage::FileSystem::WriteFile(
+                    c_tr.raw(),
+                    Some(b"\x00"),
+                    Some(&mut w),
+                    None,
+                )
+            };
+            if ok.is_err() {
+                break;
+            }
+        }
+    });
+    let t_tr = Instant::now();
+    let r_tr = admit_with_facts(&mut s_tr, t_tr + Duration::from_millis(120), &facts);
+    assert_eq!(r_tr, Err(AdmitRefusal::PreauthTimeout));
+    assert!(
+        t_tr.elapsed() < Duration::from_millis(500),
+        "trickle client pushed deadline out to {:?}",
+        t_tr.elapsed()
+    );
+    trickle_th.join().unwrap();
+
+    // 4) NC-24d: shutdown while waiting in admit
     let (_n3, mut s3, _c3) = spawn_pipe_pair("stop-admit", &sddl, 0);
     let s3_clone = s3.try_clone().unwrap();
     let killer = std::thread::spawn(move || {
@@ -273,7 +322,7 @@ fn ws1a_admit_preauth_deadline_cuts_off_silent_partial_and_shutdown() {
     let r3 = admit_with_facts(&mut s3, t2 + Duration::from_secs(5), &facts);
     killer.join().unwrap();
     assert_eq!(r3, Err(AdmitRefusal::ReadPrefixFailed));
-    assert!(t2.elapsed() < Duration::from_secs(2));
+    assert!(t2.elapsed() < Duration::from_millis(500));
 }
 
 #[test]
@@ -297,10 +346,10 @@ fn ws1a_admit_refuses_anonymous_sqos() {
 }
 
 #[test]
-fn ws1a_admit_refuses_restricting_sid_and_wrong_user_and_wrong_logon() {
+fn ws1a_admit_refuses_restricting_sid_and_wrong_user() {
     let facts = host_facts_from_current_process().unwrap();
 
-    // Token check unit controls (O-01 + LUA_TOKEN + synthetic wrong user/logon)
+    // Token check unit controls (O-01 + LUA_TOKEN + synthetic wrong user)
     unsafe {
         let mut ptok = HANDLE::default();
         OpenProcessToken(
@@ -354,25 +403,8 @@ fn ws1a_admit_refuses_restricting_sid_and_wrong_user_and_wrong_logon() {
         );
     }
 
-    // NC-1s-sim: wrong logon SID in host facts -> LogonSidMismatch over real pipe
-    let real_sddl = build_pipe_sddl(&facts);
-    let (_n1, mut s1, c1) = spawn_pipe_pair("logon-nc", &real_sddl, 0);
-    write_all_sync_handle(c1.raw(), b"\x00\x00\x00\x01");
-    let wrong_logon = HostTokenFacts {
-        user_sid: facts.user_sid.clone(),
-        logon_sid: "S-1-5-5-0-99999999".into(),
-        session_id: facts.session_id,
-    };
-    assert_eq!(
-        admit_with_facts(
-            &mut s1,
-            Instant::now() + Duration::from_secs(2),
-            &wrong_logon
-        ),
-        Err(AdmitRefusal::LogonSidMismatch)
-    );
-
     // Wrong user SID in host facts -> UserSidMismatch over real pipe
+    let real_sddl = build_pipe_sddl(&facts);
     let (_n2, mut s2, c2) = spawn_pipe_pair("user-nc", &real_sddl, 0);
     write_all_sync_handle(c2.raw(), b"\x00\x00\x00\x01");
     let wrong_user = HostTokenFacts {
@@ -390,29 +422,99 @@ fn ws1a_admit_refuses_restricting_sid_and_wrong_user_and_wrong_logon() {
     );
 }
 
+/// SIMULATED+LOCAL-KERNEL (v0.4 §2.1 NC-1s-sim): real pipe and real client token, with an
+/// invented host logon SID in `HostTokenFacts`. Must NOT be reported as a two-logon measurement.
 #[test]
-fn ws1a_low_il_child_helper() {
-    let Ok(pipe_name) = std::env::var("MONIO_WS1A_LOW_PIPE") else {
-        return;
+fn nc_1s_sim_other_logon_is_refused() {
+    let facts = host_facts_from_current_process().unwrap();
+    let real_sddl = build_pipe_sddl(&facts);
+    let (_n1, mut s1, c1) = spawn_pipe_pair("nc1s-sim", &real_sddl, 0);
+    write_all_sync_handle(c1.raw(), b"\x00\x00\x00\x01");
+    let wrong_logon = HostTokenFacts {
+        user_sid: facts.user_sid.clone(),
+        logon_sid: "S-1-5-5-0-99999999".into(),
+        session_id: facts.session_id,
     };
-    let h = open_client_handle(&pipe_name, 0);
-    write_all_sync_handle(h.raw(), b"\x00\x00\x00\x01");
-    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        admit_with_facts(
+            &mut s1,
+            Instant::now() + Duration::from_secs(2),
+            &wrong_logon
+        ),
+        Err(AdmitRefusal::LogonSidMismatch)
+    );
+    println!("NC-1s-sim: SIMULATED+LOCAL-KERNEL refused with LogonSidMismatch");
 }
 
+/// LOCAL-KERNEL positive control for NC-1s-sim (v0.4 §2.1 NC-1s-simp).
 #[test]
-fn ws1a_admit_refuses_low_il_token() {
+fn nc_1s_simp_same_logon_is_accepted() {
     let facts = host_facts_from_current_process().unwrap();
-    // Test-only Low-IL descriptor so the Low-IL client passes kernel open and reaches admit.
-    let low_sddl = format!(
-        "O:{}D:(A;;0x0012019F;;;{})S:(ML;;NW;;;LW)",
-        facts.user_sid, facts.logon_sid
+    let real_sddl = build_pipe_sddl(&facts);
+    let (_n1, mut s1, c1) = spawn_pipe_pair("nc1s-simp", &real_sddl, 0);
+    write_all_sync_handle(c1.raw(), b"\x00\x00\x00\x01");
+    assert_eq!(
+        admit_with_facts(&mut s1, Instant::now() + Duration::from_secs(2), &facts),
+        Ok(())
     );
-    let name = unique_test_pipe("lowil");
-    let srv_h = create_pipe_instance(&name, true, 1, &low_sddl, PIPE_BUFFER_BYTES).unwrap();
+    println!("NC-1s-simp: LOCAL-KERNEL accepted same logon");
+}
 
-    // Build Low-IL primary token and spawn child running `ws1a_low_il_child_helper`.
-    let child_pi = unsafe {
+fn spawn_child_with_primary_token(
+    primary: HANDLE,
+    role: &str,
+    extra_env: &[(&str, &str)],
+) -> PROCESS_INFORMATION {
+    let exe = std::env::current_exe().unwrap();
+    let cmd = format!(
+        "\"{}\" --ignored --exact transport::windows::tests::ws1a_child_helper --nocapture",
+        exe.display()
+    );
+    let mut wcmd = wide(&cmd);
+    let mut env_str = format!("MONIO_WS1A_CHILD_ROLE={role}\0");
+    for (k, v) in extra_env {
+        env_str.push_str(&format!("{k}={v}\0"));
+    }
+    let env_block = wide(&env_str);
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESHOWWINDOW,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessAsUserW(
+            Some(primary),
+            None,
+            Some(PWSTR(wcmd.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            Some(env_block.as_ptr().cast()),
+            None,
+            &si,
+            &mut pi,
+        )
+        .expect("CreateProcessAsUserW child")
+    };
+    pi
+}
+
+fn wait_and_assert_child_exit(pi: PROCESS_INFORMATION, expected_code: u32) {
+    unsafe {
+        let w = WaitForSingleObject(pi.hProcess, 10_000);
+        assert_eq!(w, WAIT_OBJECT_0, "child process wait timed out");
+        let mut code = 0xDEAD_BEEFu32;
+        GetExitCodeProcess(pi.hProcess, &mut code).unwrap();
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+        assert_eq!(code, expected_code, "unexpected child exit code {code:#x}");
+    }
+}
+
+fn make_low_il_primary_token() -> OwnedHandle {
+    unsafe {
         let mut ptok = HANDLE::default();
         OpenProcessToken(
             GetCurrentProcess(),
@@ -454,7 +556,7 @@ fn ws1a_admit_refuses_low_il_token() {
         )
         .unwrap();
         let tml = TOKEN_MANDATORY_LABEL {
-            Label: windows::Win32::Security::SID_AND_ATTRIBUTES {
+            Label: SID_AND_ATTRIBUTES {
                 Sid: PSID(low_sid.as_mut_ptr().cast()),
                 Attributes: 0x0000_0020,
             },
@@ -466,52 +568,483 @@ fn ws1a_admit_refuses_low_il_token() {
             std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32,
         )
         .unwrap();
+        primary
+    }
+}
 
-        let _sd_keep = parse_sddl("S:(ML;;NW;;;LW)").unwrap();
-        let exe = std::env::current_exe().unwrap();
-        let cmd = format!(
-            "\"{}\" --exact transport::windows::tests::ws1a_low_il_child_helper --nocapture",
-            exe.display()
-        );
-        let mut wcmd = wide(&cmd);
-        let env_block = wide(&format!("MONIO_WS1A_LOW_PIPE={name}\0"));
-        let si = STARTUPINFOW {
-            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-            dwFlags: STARTF_USESHOWWINDOW,
-            ..Default::default()
-        };
-        let mut pi = PROCESS_INFORMATION::default();
-        CreateProcessAsUserW(
-            Some(primary.raw()),
-            None,
-            Some(PWSTR(wcmd.as_mut_ptr())),
-            None,
-            None,
-            false,
-            CREATE_NO_WINDOW | windows::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT,
-            Some(env_block.as_ptr().cast()),
-            None,
-            &si,
-            &mut pi,
+fn make_lua_primary_token() -> OwnedHandle {
+    unsafe {
+        let mut ptok = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut ptok,
         )
-        .expect("CreateProcessAsUserW Low IL");
-        pi
-    };
+        .unwrap();
+        let ptok = OwnedHandle::new(ptok);
+        let mut lua_raw = HANDLE::default();
+        CreateRestrictedToken(ptok.raw(), LUA_TOKEN, None, None, None, &mut lua_raw).unwrap();
+        let lua_raw = OwnedHandle::new(lua_raw);
+        let mut primary = HANDLE::default();
+        DuplicateTokenEx(
+            lua_raw.raw(),
+            TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
+            None,
+            SecurityIdentification,
+            TokenPrimary,
+            &mut primary,
+        )
+        .unwrap();
+        OwnedHandle::new(primary)
+    }
+}
+
+fn make_restricted_primary_token(
+    facts: &HostTokenFacts,
+    flags: CREATE_RESTRICTED_TOKEN_FLAGS,
+) -> OwnedHandle {
+    unsafe {
+        let mut ptok = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut ptok,
+        )
+        .unwrap();
+        let ptok = OwnedHandle::new(ptok);
+
+        let w_user = wide(&facts.user_sid);
+        let mut user_psid = PSID::default();
+        ConvertStringSidToSidW(PCWSTR(w_user.as_ptr()), &mut user_psid).unwrap();
+
+        let w_logon = wide(&facts.logon_sid);
+        let mut logon_psid = PSID::default();
+        ConvertStringSidToSidW(PCWSTR(w_logon.as_ptr()), &mut logon_psid).unwrap();
+
+        let mut world = [0u8; 64];
+        let mut wlen = world.len() as u32;
+        CreateWellKnownSid(
+            WinWorldSid,
+            None,
+            Some(PSID(world.as_mut_ptr().cast())),
+            &mut wlen,
+        )
+        .unwrap();
+
+        let mut users = [0u8; 64];
+        let mut ulen = users.len() as u32;
+        CreateWellKnownSid(
+            WinBuiltinUsersSid,
+            None,
+            Some(PSID(users.as_mut_ptr().cast())),
+            &mut ulen,
+        )
+        .unwrap();
+
+        let sids = [
+            SID_AND_ATTRIBUTES {
+                Sid: user_psid,
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
+                Sid: logon_psid,
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
+                Sid: PSID(world.as_mut_ptr().cast()),
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
+                Sid: PSID(users.as_mut_ptr().cast()),
+                Attributes: 0,
+            },
+        ];
+        let mut rtok = HANDLE::default();
+        let res = CreateRestrictedToken(ptok.raw(), flags, None, None, Some(&sids), &mut rtok);
+        let _ = LocalFree(Some(HLOCAL(user_psid.0)));
+        let _ = LocalFree(Some(HLOCAL(logon_psid.0)));
+        res.unwrap();
+        let rtok = OwnedHandle::new(rtok);
+
+        let mut primary = HANDLE::default();
+        DuplicateTokenEx(
+            rtok.raw(),
+            TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
+            None,
+            SecurityIdentification,
+            TokenPrimary,
+            &mut primary,
+        )
+        .unwrap();
+        OwnedHandle::new(primary)
+    }
+}
+
+#[ignore = "child-process helper invoked by ws1a tests"]
+#[test]
+fn ws1a_child_helper() {
+    let role = std::env::var("MONIO_WS1A_CHILD_ROLE").expect("MONIO_WS1A_CHILD_ROLE");
+    match role.as_str() {
+        "low_il_open_and_send" => {
+            let pipe_name = std::env::var("MONIO_WS1A_PIPE").unwrap();
+            let h = open_client_handle(&pipe_name, 0);
+            write_all_sync_handle(h.raw(), b"\x00\x00\x00\x01");
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        "nc3_open_expect_denied" => {
+            let pipe_name = std::env::var("MONIO_WS1A_PIPE").unwrap();
+            let err = try_open_raw_client(&pipe_name).err();
+            assert_eq!(
+                err,
+                Some(ERROR_ACCESS_DENIED.0),
+                "NC-3 expected kernel ERROR_ACCESS_DENIED (5), got {err:?}"
+            );
+        }
+        "lua_send_frame" => {
+            let pipe_name = std::env::var("MONIO_WS1A_PIPE").unwrap();
+            let h = open_client_handle(&pipe_name, 0);
+            let body = br#"{"adm":"p1"}"#;
+            let mut framed = Vec::with_capacity(4 + body.len());
+            framed.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            framed.extend_from_slice(body);
+            write_all_sync_handle(h.raw(), &framed);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        "restricted_open_and_send" => {
+            let pipe_name = std::env::var("MONIO_WS1A_PIPE").unwrap();
+            let h = try_open_raw_client(&pipe_name)
+                .expect("step 1: restricted token open must succeed");
+            write_all_sync_handle(h.raw(), b"\x00\x00\x00\x01");
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        "squatter_loop" => {
+            let pipe_name = std::env::var("MONIO_WS1A_PIPE").unwrap();
+            let ep = std::path::PathBuf::from(std::env::var("MONIO_WS1A_EP").unwrap());
+            let out_path = std::env::var("MONIO_WS1A_OUT").unwrap();
+            let dur_ms: u64 = std::env::var("MONIO_WS1A_DURATION_MS")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let ready_path = std::env::var("MONIO_WS1A_READY").unwrap();
+            std::fs::write(&ready_path, b"ready").unwrap();
+
+            let mut attempts_while_ep = 0u64;
+            let mut a_ok = 0u64;
+            let mut b_ok = 0u64;
+            let deadline = Instant::now() + Duration::from_millis(dur_ms);
+            while Instant::now() < deadline {
+                let existed_before = ep.exists();
+                let ra = try_create_raw_pipe(&pipe_name, true, PIPE_POOL);
+                let rb = try_create_raw_pipe(&pipe_name, false, PIPE_POOL);
+                let existed_after = ep.exists();
+                if existed_before && existed_after {
+                    attempts_while_ep += 1;
+                    if ra.is_ok() {
+                        a_ok += 1;
+                    }
+                    if rb.is_ok() {
+                        b_ok += 1;
+                    }
+                }
+            }
+            std::fs::write(&out_path, format!("{attempts_while_ep} {a_ok} {b_ok}")).unwrap();
+        }
+        "squatter_race_cycles" => {
+            let ep = std::path::PathBuf::from(std::env::var("MONIO_WS1A_EP").unwrap());
+            let out_path = std::env::var("MONIO_WS1A_OUT").unwrap();
+            let stop_flag =
+                std::path::PathBuf::from(std::env::var("MONIO_WS1A_STOP_FLAG").unwrap());
+            let ready_path = std::env::var("MONIO_WS1A_READY").unwrap();
+            std::fs::write(&ready_path, b"ready").unwrap();
+
+            let mut attempts = 0u64;
+            let mut violations = 0u64;
+            while !stop_flag.exists() {
+                let Ok(pname) = std::fs::read_to_string(&ep) else {
+                    std::thread::yield_now();
+                    continue;
+                };
+                if pname.is_empty() {
+                    continue;
+                }
+                let ra = try_create_raw_pipe(&pname, true, PIPE_POOL);
+                let rb = try_create_raw_pipe(&pname, false, PIPE_POOL);
+                if std::fs::read_to_string(&ep).ok().as_deref() == Some(pname.as_str()) {
+                    attempts += 1;
+                    if ra.is_ok() || rb.is_ok() {
+                        violations += 1;
+                    }
+                }
+            }
+            std::fs::write(&out_path, format!("{attempts} {violations}")).unwrap();
+        }
+        "tshut1_strict" | "tshut1c_strict_buggy" => {
+            let pipe_name = std::env::var("MONIO_WS1A_PIPE").unwrap();
+            let buggy = role == "tshut1c_strict_buggy";
+            unsafe {
+                SetErrorMode(0x0001 | 0x0002);
+                let flags: u32 = 0x1 | 0x2;
+                SetProcessMitigationPolicy(
+                    ProcessStrictHandleCheckPolicy,
+                    (&flags as *const u32).cast(),
+                    std::mem::size_of::<u32>(),
+                )
+                .unwrap();
+            }
+            let facts = host_facts_from_current_process().unwrap();
+            let sddl = build_pipe_sddl(&facts);
+            let (listener, mut lock) =
+                PipePoolListener::bind(&pipe_name, &sddl, PIPE_POOL, None).unwrap();
+            let cli_blocked = open_client_handle(&pipe_name, 0);
+            let stream_blocked = listener.accept().unwrap();
+            if buggy {
+                lock.set_test_buggy_close_all_on_stop(true);
+            }
+            let t0 = Instant::now();
+            listener.stop(&mut lock);
+            drop(listener);
+            drop(lock);
+            assert!(t0.elapsed() < Duration::from_secs(3));
+
+            // Verify the in-use handle is still a live named pipe handle right after stop.
+            unsafe {
+                let mut mode = NAMED_PIPE_MODE(0);
+                GetNamedPipeInfo(stream_blocked.handle(), Some(&mut mode), None, None, None)
+                    .expect("in-use handle must remain valid past shutdown");
+            }
+
+            // Open 200 new event handles, then release the blocked stream, then verify all 200 work.
+            let mut evs = Vec::with_capacity(200);
+            for _ in 0..200 {
+                evs.push(create_non_inheritable_event(true, false).unwrap());
+            }
+            stream_blocked.shutdown(std::net::Shutdown::Both).unwrap();
+            drop(stream_blocked);
+            drop(cli_blocked);
+
+            for ev in &evs {
+                unsafe {
+                    windows::Win32::System::Threading::SetEvent(ev.raw()).unwrap();
+                    assert_eq!(WaitForSingleObject(ev.raw(), 0), WAIT_OBJECT_0);
+                }
+            }
+        }
+        "nc12e_host" | "nc12ec_host_inheritable" => {
+            let pipe_name = std::env::var("MONIO_WS1A_PIPE").unwrap();
+            let out_path = std::env::var("MONIO_WS1A_OUT").unwrap();
+            let make_inheritable = role == "nc12ec_host_inheritable";
+            let facts = host_facts_from_current_process().unwrap();
+            let sddl = build_pipe_sddl(&facts);
+            let (listener, lock) =
+                PipePoolListener::bind(&pipe_name, &sddl, PIPE_POOL, None).unwrap();
+            let cli = open_client_handle(&pipe_name, 0);
+            let stream = listener.accept().unwrap();
+            if make_inheritable {
+                unsafe {
+                    SetHandleInformation(
+                        stream.handle(),
+                        HANDLE_FLAG_INHERIT.0,
+                        HANDLE_FLAG_INHERIT,
+                    )
+                    .unwrap();
+                }
+            }
+            let exe = std::env::current_exe().unwrap();
+            let cmd = format!(
+                "\"{}\" --ignored --exact transport::windows::tests::ws1a_child_helper --nocapture",
+                exe.display()
+            );
+            let mut wcmd = wide(&cmd);
+            let env_block = wide("MONIO_WS1A_CHILD_ROLE=sleeper\0");
+            let si = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                dwFlags: STARTF_USESHOWWINDOW,
+                ..Default::default()
+            };
+            let mut pi = PROCESS_INFORMATION::default();
+            unsafe {
+                CreateProcessW(
+                    None,
+                    Some(PWSTR(wcmd.as_mut_ptr())),
+                    None,
+                    None,
+                    true, // bInheritHandles = TRUE!
+                    CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                    Some(env_block.as_ptr().cast()),
+                    None,
+                    &si,
+                    &mut pi,
+                )
+                .expect("CreateProcessW bInheritHandles=true");
+                let _ = CloseHandle(pi.hThread);
+                let _ = CloseHandle(pi.hProcess);
+            }
+            std::fs::write(&out_path, format!("{}", pi.dwProcessId)).unwrap();
+            // Keep handles open until parent terminates us with TerminateProcess.
+            std::thread::sleep(Duration::from_secs(30));
+            drop((stream, cli, listener, lock));
+        }
+        "sleeper" => {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        other => panic!("unknown MONIO_WS1A_CHILD_ROLE: {other}"),
+    }
+}
+
+#[test]
+fn ws1a_admit_refuses_low_il_token() {
+    let facts = host_facts_from_current_process().unwrap();
+    // Test-only Low-IL descriptor so the Low-IL client passes kernel open and reaches admit.
+    let low_sddl = format!(
+        "O:{}D:(A;;0x0012019F;;;{})S:(ML;;NW;;;LW)",
+        facts.user_sid, facts.logon_sid
+    );
+    let name = unique_test_pipe("lowil");
+    let srv_h = create_pipe_instance(&name, true, 1, &low_sddl, PIPE_BUFFER_BYTES).unwrap();
+
+    let _sd_keep = parse_sddl("S:(ML;;NW;;;LW)").unwrap();
+    let primary = make_low_il_primary_token();
+    let child_pi = spawn_child_with_primary_token(
+        primary.raw(),
+        "low_il_open_and_send",
+        &[("MONIO_WS1A_PIPE", &name)],
+    );
 
     connect_pipe_server(&srv_h);
     let mut stream = PipeStream::new_standalone(srv_h).unwrap();
     let res = admit_with_facts(&mut stream, Instant::now() + Duration::from_secs(3), &facts);
 
-    unsafe {
-        WaitForSingleObject(child_pi.hProcess, 5000);
-        let mut code = 1u32;
-        let _ = GetExitCodeProcess(child_pi.hProcess, &mut code);
-        let _ = CloseHandle(child_pi.hThread);
-        let _ = CloseHandle(child_pi.hProcess);
-        assert_eq!(code, 0);
-    }
-
+    wait_and_assert_child_exit(child_pi, 0);
     assert_eq!(res, Err(AdmitRefusal::LowIntegrity));
+}
+
+#[test]
+fn ws1a_nc_3_normal_descriptor_kernel_rejects_low_il() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let name = unique_test_pipe("nc3");
+    let (listener, mut lock) = PipePoolListener::bind(&name, &sddl, PIPE_POOL, None).unwrap();
+
+    let primary = make_low_il_primary_token();
+    let child_pi = spawn_child_with_primary_token(
+        primary.raw(),
+        "nc3_open_expect_denied",
+        &[("MONIO_WS1A_PIPE", &name)],
+    );
+    wait_and_assert_child_exit(child_pi, 0);
+
+    let accept_res = listener.accept_timeout(Duration::from_millis(120));
+    assert!(
+        matches!(accept_res, Err(ref e) if e.kind() == ErrorKind::TimedOut),
+        "admit must never be reached when kernel rejects Low IL"
+    );
+    listener.stop(&mut lock);
+}
+
+#[test]
+fn ws1a_adm_p1_lua_token_accepted_over_pipe() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let name = unique_test_pipe("admp1");
+    let (listener, mut lock) = PipePoolListener::bind(&name, &sddl, PIPE_POOL, None).unwrap();
+
+    let primary = make_lua_primary_token();
+    let child_pi = spawn_child_with_primary_token(
+        primary.raw(),
+        "lua_send_frame",
+        &[("MONIO_WS1A_PIPE", &name)],
+    );
+
+    let mut stream = listener.accept_timeout(Duration::from_secs(5)).unwrap();
+    let res = admit_with_facts(&mut stream, Instant::now() + Duration::from_secs(3), &facts);
+    assert_eq!(res, Ok(()), "ADM-P1 LUA_TOKEN must be accepted over pipe");
+    let frame = wire::read_frame(&mut stream).unwrap().unwrap();
+    assert_eq!(frame.as_slice(), br#"{"adm":"p1"}"#);
+
+    wait_and_assert_child_exit(child_pi, 0);
+    listener.stop(&mut lock);
+}
+
+#[test]
+fn ws1a_nc_adm_6_restricted_sids_refused_over_pipe() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let name = unique_test_pipe("ncadm6");
+    let (listener, mut lock) = PipePoolListener::bind(&name, &sddl, PIPE_POOL, None).unwrap();
+
+    let primary = make_restricted_primary_token(&facts, CREATE_RESTRICTED_TOKEN_FLAGS(0));
+    let child_pi = spawn_child_with_primary_token(
+        primary.raw(),
+        "restricted_open_and_send",
+        &[("MONIO_WS1A_PIPE", &name)],
+    );
+
+    let mut stream = match listener.accept_timeout(Duration::from_secs(3)) {
+        Ok(s) => s,
+        Err(e) => unsafe {
+            WaitForSingleObject(child_pi.hProcess, 2000);
+            let mut code = 0u32;
+            let _ = GetExitCodeProcess(child_pi.hProcess, &mut code);
+            panic!("NC-ADM-6 accept failed ({e}); child exit code={code:#x}");
+        },
+    };
+    let res = admit_with_facts(&mut stream, Instant::now() + Duration::from_secs(3), &facts);
+    wait_and_assert_child_exit(child_pi, 0);
+    assert_eq!(res, Err(AdmitRefusal::RestrictedToken));
+    listener.stop(&mut lock);
+}
+
+#[test]
+fn ws1a_nc_adm_7_write_restricted_refused_over_pipe() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let name = unique_test_pipe("ncadm7");
+    let (listener, mut lock) = PipePoolListener::bind(&name, &sddl, PIPE_POOL, None).unwrap();
+
+    let primary = make_restricted_primary_token(&facts, WRITE_RESTRICTED);
+    let child_pi = spawn_child_with_primary_token(
+        primary.raw(),
+        "restricted_open_and_send",
+        &[("MONIO_WS1A_PIPE", &name)],
+    );
+
+    let mut stream = listener.accept_timeout(Duration::from_secs(5)).unwrap();
+    let res = admit_with_facts(&mut stream, Instant::now() + Duration::from_secs(3), &facts);
+    wait_and_assert_child_exit(child_pi, 0);
+    assert_eq!(res, Err(AdmitRefusal::RestrictedToken));
+    listener.stop(&mut lock);
+}
+
+#[test]
+fn ws1a_nc_adm_8_token_query_failure_refused_over_pipe() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let name = unique_test_pipe("ncadm8");
+    let (listener, mut lock) = PipePoolListener::bind(&name, &sddl, PIPE_POOL, None).unwrap();
+
+    // Positive control over same pool
+    let cli_ok = open_client_handle(&name, 0);
+    write_all_sync_handle(cli_ok.raw(), b"\x00\x00\x00\x01");
+    let mut s_ok = listener.accept_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        admit_with_facts(&mut s_ok, Instant::now() + Duration::from_secs(2), &facts),
+        Ok(())
+    );
+    drop(s_ok);
+    drop(cli_ok);
+
+    // Fault injection: TokenRestrictedSids query fails -> TokenQuery
+    let cli_fail = open_client_handle(&name, 0);
+    write_all_sync_handle(cli_fail.raw(), b"\x00\x00\x00\x01");
+    let mut s_fail = listener.accept_timeout(Duration::from_secs(2)).unwrap();
+    s_fail.set_fault_fail_restricted_query(true);
+    assert_eq!(
+        admit_with_facts(&mut s_fail, Instant::now() + Duration::from_secs(2), &facts),
+        Err(AdmitRefusal::TokenQuery)
+    );
+    drop(s_fail);
+    drop(cli_fail);
+    listener.stop(&mut lock);
 }
 
 #[test]
@@ -644,25 +1177,19 @@ fn ws1a_smb_loopback_remote_client_rejected_differential() {
         }
     };
 
-    // Only assert differential if non-reject SMB loopback succeeds on this host (LanmanServer up).
-    if test_smb(false).is_ok() {
-        assert_eq!(
-            test_smb(true),
-            Err(5),
-            "PIPE_REJECT_REMOTE_CLIENTS must refuse SMB loopback with ERROR_ACCESS_DENIED (5)"
-        );
+    match test_smb(false) {
+        Ok(()) => {
+            assert_eq!(
+                test_smb(true),
+                Err(5),
+                "PIPE_REJECT_REMOTE_CLIENTS must refuse SMB loopback with ERROR_ACCESS_DENIED (5)"
+            );
+        }
+        Err(e) => {
+            eprintln!("BLOCKED: SMB loopback positive control unavailable on this host (err={e})");
+        }
     }
 }
-
-use super::pool::PipePoolListener;
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
-use windows::Win32::Storage::FileSystem::FILE_SHARE_NONE;
-use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
-};
-use windows::Win32::System::Pipes::{
-    CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
-};
 
 fn try_create_raw_pipe(pipe_name: &str, first: bool, max_instances: u32) -> Result<(), u32> {
     let w = wide(pipe_name);
@@ -803,10 +1330,340 @@ fn ws1a_pool_48_rejects_squatter_and_rearms_across_500_cycles() {
 }
 
 #[test]
-fn ws1a_t_shut_1_to_4_and_6_parking_and_endpoint_ordering() {
+fn ws1a_mf1_stop_unblocks_blocked_accept_and_negative_control() {
     let facts = host_facts_from_current_process().unwrap();
     let sddl = build_pipe_sddl(&facts);
-    let tmp = std::env::temp_dir().join(format!("monio-tshut-{}", std::process::id()));
+
+    // Positive control: stop() wakes pool FIRST, so blocked accept() unblocks and returns < 1 s.
+    {
+        let pname = unique_test_pipe("mf1-ok");
+        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let listener = Arc::new(listener);
+        let l2 = listener.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let acc_th = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            l2.accept()
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+
+        let t0 = Instant::now();
+        listener.stop(&mut lock);
+        assert!(t0.elapsed() < Duration::from_secs(1), "stop() hung");
+        let acc_res = acc_th.join().unwrap();
+        assert!(
+            matches!(acc_res, Err(ref e) if e.kind() == ErrorKind::ConnectionAborted),
+            "expected ConnectionAborted on stop, got {:?}",
+            acc_res.err()
+        );
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        drop(listener);
+        drop(lock);
+    }
+
+    // Negative control (MF-1c): old order (take accept_rx before stop_pool) deadlocks while accept() blocks.
+    {
+        let pname = unique_test_pipe("mf1-nc");
+        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let listener = Arc::new(listener);
+        let l2 = listener.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let acc_th = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            l2.accept()
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+
+        let l3 = listener.clone();
+        let core_ref = lock.core().clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let stop_th = std::thread::spawn(move || {
+            l3.test_stop_deadlock_order(&mut lock);
+            let _ = done_tx.send(lock);
+        });
+        // Old order MUST deadlock while accept() is blocked with 0 clients.
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(250)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "MF-1c negative control expected deadlock with old lock order"
+        );
+
+        // Break the deadlock via core_ref so stop_th can finish and clean up.
+        core_ref.test_force_stop_and_release(None);
+        let lock = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = acc_th.join().unwrap();
+        stop_th.join().unwrap();
+        drop(listener);
+        drop(lock);
+        assert_eq!(core_ref.open_handle_count(), 0);
+    }
+}
+
+#[test]
+fn ws1a_mf2_drop_timeout_bounds_stuck_pool_thread_and_negative_control() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let tmp = std::env::temp_dir().join(format!("monio-mf2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Positive test: stuck pool thread triggers 5 s (shortened to 150 ms) timeout, keeps handles & lock file.
+    {
+        let pname = unique_test_pipe("mf2-ok");
+        let lock_path = tmp.join("mf2.lock");
+        let wlock = wide(lock_path.to_str().unwrap());
+        let lf = unsafe {
+            CreateFileW(
+                PCWSTR(wlock.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_DELETE,
+                None,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .unwrap()
+        };
+        let lf = OwnedHandle::new(lf);
+
+        let (listener, mut lock) =
+            PipePoolListener::bind(&pname, &sddl, PIPE_POOL, Some(lf)).unwrap();
+        let (stall_tx, stall_rx) = mpsc::channel();
+        lock.core().set_test_stall_rx(stall_rx);
+        lock.set_join_timeout(Duration::from_millis(150));
+        let core_ref = lock.core().clone();
+
+        drop(listener);
+        let t0 = Instant::now();
+        drop(lock);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "PoolLock::drop hung: {elapsed:?}"
+        );
+        assert!(core_ref.test_join_timed_out(), "timeout path must trigger");
+        assert_eq!(
+            core_ref.open_handle_count(),
+            PIPE_POOL as usize,
+            "handles must remain open while pool thread may still use them"
+        );
+
+        // Lock file must still be held (CreateFileW with FILE_SHARE_NONE fails with ERROR_SHARING_VIOLATION).
+        let reopen = unsafe {
+            CreateFileW(
+                PCWSTR(wlock.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        };
+        let err = reopen.err().map(|e| e.code().0 as u32 & 0xFFFF);
+        assert_eq!(
+            err,
+            Some(ERROR_SHARING_VIOLATION.0),
+            "lock file must stay locked until process exit, got {err:?}"
+        );
+
+        // Mark temp lock file delete-on-close and release test thread cleanly.
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = stall_tx.send(());
+    }
+
+    // Negative control (MF-2c): unbounded join (simulated with 5 s timeout) blocks while thread is stuck.
+    {
+        let pname = unique_test_pipe("mf2-nc");
+        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let (stall_tx, stall_rx) = mpsc::channel();
+        lock.core().set_test_stall_rx(stall_rx);
+        lock.set_join_timeout(Duration::from_secs(5));
+        let core_ref = lock.core().clone();
+        drop(listener);
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let th = std::thread::spawn(move || {
+            drop(lock);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(250)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "MF-2c expected drop to remain blocked while pool thread is stalled"
+        );
+        let _ = stall_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        th.join().unwrap();
+        assert!(!core_ref.test_join_timed_out());
+        assert_eq!(core_ref.open_handle_count(), 0);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ws1a_mf3_overlapped_cancelled_before_drop_on_spawn_fail_and_panic_and_nc() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+
+    // 1) Spawn failure after arming all 48 slots: returns Err (no panic), WaitingSlot::drop
+    // cancels and waits for GetOverlappedResult before freeing Box<OVERLAPPED>.
+    {
+        let pname = unique_test_pipe("mf3-spawn");
+        let audit = SlotDropAudit::new();
+        let res = PipePoolListener::bind_with_test_hooks(
+            &pname,
+            &sddl,
+            PIPE_POOL,
+            None,
+            Some(audit.clone()),
+            |_f| {
+                Err(std::io::Error::new(
+                    ErrorKind::WouldBlock,
+                    "injected spawn fail",
+                ))
+            },
+        );
+        assert!(
+            matches!(res, Err(ref e) if e.kind() == ErrorKind::WouldBlock),
+            "expected WouldBlock on spawn failure"
+        );
+        assert_eq!(
+            audit.armed_on_drop.load(Ordering::SeqCst),
+            PIPE_POOL as usize
+        );
+        assert_eq!(
+            audit.completed_on_drop.load(Ordering::SeqCst),
+            PIPE_POOL as usize
+        );
+        assert_eq!(audit.still_pending_after_drop.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            try_open_raw_client(&pname).err(),
+            Some(ERROR_FILE_NOT_FOUND.0)
+        );
+    }
+
+    // 2) Pool thread panic while all 48 slots are armed: WaitingSlot::drop cancels & waits on unwind.
+    {
+        let pname = unique_test_pipe("mf3-panic");
+        let audit = SlotDropAudit::new();
+        let (listener, mut lock) = PipePoolListener::bind_with_test_hooks(
+            &pname,
+            &sddl,
+            PIPE_POOL,
+            None,
+            Some(audit.clone()),
+            |f| {
+                std::thread::Builder::new()
+                    .name("monio-mf3-panic".into())
+                    .spawn(f)
+            },
+        )
+        .unwrap();
+        let core_ref = lock.core().clone();
+        core_ref.set_test_panic_on_stop(true);
+        listener.stop(&mut lock);
+        drop(listener);
+        drop(lock);
+
+        assert_eq!(
+            audit.armed_on_drop.load(Ordering::SeqCst),
+            PIPE_POOL as usize
+        );
+        assert_eq!(
+            audit.completed_on_drop.load(Ordering::SeqCst),
+            PIPE_POOL as usize
+        );
+        assert_eq!(audit.still_pending_after_drop.load(Ordering::SeqCst), 0);
+        assert_eq!(core_ref.open_handle_count(), 0);
+        assert_eq!(
+            try_open_raw_client(&pname).err(),
+            Some(ERROR_FILE_NOT_FOUND.0)
+        );
+    }
+
+    // 3) Negative control (MF-3c): without CancelIoEx + GetOverlappedResult, an armed OVERLAPPED
+    // still has STATUS_PENDING (kernel holds pointer to it). Cancel + wait clears STATUS_PENDING
+    // safely before dropping the boxed OVERLAPPED.
+    {
+        let pname = unique_test_pipe("mf3-nc");
+        let srv_h = create_pipe_instance(&pname, true, 1, &sddl, PIPE_BUFFER_BYTES).unwrap();
+        let ev = create_non_inheritable_event(true, false).unwrap();
+        let mut ov = Box::new(OVERLAPPED {
+            hEvent: ev.raw(),
+            ..Default::default()
+        });
+        unsafe {
+            assert!(ConnectNamedPipe(srv_h.raw(), Some(&mut *ov)).is_err());
+            assert_eq!(GetLastError(), ERROR_IO_PENDING);
+            assert_eq!(
+                ov.Internal, STATUS_PENDING.0 as usize,
+                "MF-3c negative control: armed OVERLAPPED is still STATUS_PENDING if drop skips cancel+wait"
+            );
+            let _ = CancelIoEx(srv_h.raw(), Some(&*ov));
+            let mut tr = 0u32;
+            let _ = GetOverlappedResult(srv_h.raw(), &*ov, &mut tr, true);
+            assert_ne!(
+                ov.Internal, STATUS_PENDING.0 as usize,
+                "OVERLAPPED must complete before drop"
+            );
+        }
+    }
+}
+
+#[test]
+fn ws1a_t_shut_1_strict_handles_and_t_shut_1c() {
+    let exe = std::env::current_exe().unwrap();
+
+    // T-SHUT-1: child with ProcessStrictHandleCheckPolicy keeps in-use handle valid past shutdown
+    let p_ok = unique_test_pipe("tshut1-strict");
+    let st_ok = std::process::Command::new(&exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "transport::windows::tests::ws1a_child_helper",
+            "--nocapture",
+        ])
+        .env("MONIO_WS1A_CHILD_ROLE", "tshut1_strict")
+        .env("MONIO_WS1A_PIPE", &p_ok)
+        .status()
+        .unwrap();
+    assert!(
+        st_ok.success(),
+        "T-SHUT-1 strict handle child failed: {st_ok}"
+    );
+
+    // T-SHUT-1c negative control: closing all 48 raw handles on stop fails with STATUS_INVALID_HANDLE
+    let p_nc = unique_test_pipe("tshut1c-strict");
+    let st_nc = std::process::Command::new(&exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "transport::windows::tests::ws1a_child_helper",
+            "--nocapture",
+        ])
+        .env("MONIO_WS1A_CHILD_ROLE", "tshut1c_strict_buggy")
+        .env("MONIO_WS1A_PIPE", &p_nc)
+        .status()
+        .unwrap();
+    assert!(
+        !st_nc.success(),
+        "T-SHUT-1c negative control MUST fail under strict handle checks"
+    );
+}
+
+#[test]
+fn ws1a_t_shut_2_3_and_4p_basics() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let tmp = std::env::temp_dir().join(format!("monio-tshut23-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     let ep = tmp.join("host.endpoint");
@@ -829,95 +1686,405 @@ fn ws1a_t_shut_1_to_4_and_6_parking_and_endpoint_ordering() {
         );
     }
 
-    // T-SHUT-1 + T-SHUT-2 + T-SHUT-4: in-use approval stream survives stop, endpoint removed before
-    // parked handles close, squatter never succeeds while endpoint exists, new host starts in same dir.
-    let p_main = unique_test_pipe("tshut1");
-    let (listener, mut lock) = PipePoolListener::bind(&p_main, &sddl, PIPE_POOL, None).unwrap();
-    std::fs::write(&ep, p_main.as_bytes()).unwrap();
+    // T-SHUT-4p positive control: a 47-of-48 pool MUST allow ordinary create with nMaxInstances=48
+    {
+        let p_47 = unique_test_pipe("tshut4p");
+        let (l47, mut lock47) =
+            PipePoolListener::bind_with_max(&p_47, &sddl, 47, 48, None).unwrap();
+        assert_eq!(try_create_raw_pipe(&p_47, false, 48), Ok(()));
+        l47.stop(&mut lock47);
+        drop(l47);
+        drop(lock47);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ws1a_t_shut_4_and_4c_second_process_and_endpoint_ordering() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let exe = std::env::current_exe().unwrap();
+    let tmp = std::env::temp_dir().join(format!("monio-tshut4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // T-SHUT-4: 8 clients + 1 blocked approval stream; second process races (a) & (b) while ep exists.
+    {
+        let ep = tmp.join("ep4.txt");
+        let out = tmp.join("out4.txt");
+        let ready = tmp.join("ready4.txt");
+        let p_main = unique_test_pipe("tshut4");
+        let (listener, mut lock) = PipePoolListener::bind(&p_main, &sddl, PIPE_POOL, None).unwrap();
+        std::fs::write(&ep, p_main.as_bytes()).unwrap();
+        lock.set_endpoint_path(ep.clone());
+        let core_ref = lock.core().clone();
+
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            clients.push(open_client_handle(&p_main, 0));
+        }
+        let mut streams = Vec::new();
+        for _ in 0..8 {
+            streams.push(listener.accept().unwrap());
+        }
+        let cli_blocked = open_client_handle(&p_main, 0);
+        let stream_blocked = listener.accept().unwrap();
+        drop(streams);
+        drop(clients);
+        std::thread::sleep(Duration::from_millis(320));
+
+        let mut child = std::process::Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "transport::windows::tests::ws1a_child_helper",
+                "--nocapture",
+            ])
+            .env("MONIO_WS1A_CHILD_ROLE", "squatter_loop")
+            .env("MONIO_WS1A_PIPE", &p_main)
+            .env("MONIO_WS1A_EP", &ep)
+            .env("MONIO_WS1A_OUT", &out)
+            .env("MONIO_WS1A_READY", &ready)
+            .env("MONIO_WS1A_DURATION_MS", "1500")
+            .spawn()
+            .unwrap();
+        while !ready.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        listener.stop(&mut lock);
+        drop(listener);
+        // Keep `lock` + `ep` alive for 1.0 s while second process hammers (a) and (b).
+        std::thread::sleep(Duration::from_millis(1000));
+        drop(lock);
+        assert!(child.wait().unwrap().success());
+
+        let txt = std::fs::read_to_string(&out).unwrap();
+        let nums: Vec<u64> = txt.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        assert!(
+            nums[0] >= 20,
+            "T-SHUT-4 must observe >= 20 squatter attempts while ep existed, got {}",
+            nums[0]
+        );
+        assert_eq!(nums[1], 0, "FIRST_PIPE_INSTANCE succeeded while ep existed");
+        assert_eq!(
+            nums[2], 0,
+            "ordinary nMaxInstances=48 succeeded while ep existed"
+        );
+        assert!(!ep.exists());
+        assert_eq!(core_ref.open_handle_count(), 1);
+
+        // T-SHUT-2: new pool starts before blocked approval finishes
+        let p_new = unique_test_pipe("tshut2-from4");
+        let (l2, mut lock2) = PipePoolListener::bind(&p_new, &sddl, PIPE_POOL, None).unwrap();
+        let c_new = open_client_handle(&p_new, 0);
+        let _s_new = l2.accept().unwrap();
+        drop((c_new, _s_new));
+        l2.stop(&mut lock2);
+        drop((l2, lock2));
+
+        drop((stream_blocked, cli_blocked));
+        assert_eq!(core_ref.open_handle_count(), 0);
+    }
+
+    // T-SHUT-4c negative control (v0.4 §1.4): v0.3 rule closes 47 parked handles BEFORE unlinking ep
+    // while 1 approval handle remains open -> (a) FIRST_PIPE_INSTANCE still fails, (b) ordinary
+    // nMaxInstances=48 SUCCEEDS while ep exists!
+    {
+        let ep = tmp.join("ep4c.txt");
+        let out = tmp.join("out4c.txt");
+        let ready = tmp.join("ready4c.txt");
+        let p_bug = unique_test_pipe("tshut4c");
+        let (listener, mut lock) = PipePoolListener::bind(&p_bug, &sddl, PIPE_POOL, None).unwrap();
+        std::fs::write(&ep, p_bug.as_bytes()).unwrap();
+        lock.set_endpoint_path(ep.clone());
+        lock.set_test_v03_close_before_unlink(true);
+
+        let cli_blocked = open_client_handle(&p_bug, 0);
+        let stream_blocked = listener.accept().unwrap();
+
+        let mut child = std::process::Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "transport::windows::tests::ws1a_child_helper",
+                "--nocapture",
+            ])
+            .env("MONIO_WS1A_CHILD_ROLE", "squatter_loop")
+            .env("MONIO_WS1A_PIPE", &p_bug)
+            .env("MONIO_WS1A_EP", &ep)
+            .env("MONIO_WS1A_OUT", &out)
+            .env("MONIO_WS1A_READY", &ready)
+            .env("MONIO_WS1A_DURATION_MS", "800")
+            .spawn()
+            .unwrap();
+        while !ready.exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        listener.stop(&mut lock);
+        drop(listener);
+        drop(lock); // v0.3 buggy order closes 47 parked handles, sleeps 250 ms, THEN unlinks ep
+        assert!(child.wait().unwrap().success());
+
+        let txt = std::fs::read_to_string(&out).unwrap();
+        let nums: Vec<u64> = txt.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        assert!(nums[0] >= 10, "T-SHUT-4c needs attempts while ep existed");
+        assert_eq!(
+            nums[1], 0,
+            "FIRST_PIPE_INSTANCE still fails due to held handle (explains old blind test)"
+        );
+        assert!(
+            nums[2] > 0,
+            "T-SHUT-4c must catch ordinary nMaxInstances=48 succeeding while ep existed (got 0)"
+        );
+        drop((stream_blocked, cli_blocked));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ws1a_t_shut_4r_200_cycles_second_process() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let exe = std::env::current_exe().unwrap();
+    let tmp = std::env::temp_dir().join(format!("monio-tshut4r-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let ep = tmp.join("host.endpoint");
+    let out = tmp.join("out4r.txt");
+    let ready = tmp.join("ready4r.txt");
+    let stop_flag = tmp.join("stop4r.flag");
+
+    let mut child = std::process::Command::new(&exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "transport::windows::tests::ws1a_child_helper",
+            "--nocapture",
+        ])
+        .env("MONIO_WS1A_CHILD_ROLE", "squatter_race_cycles")
+        .env("MONIO_WS1A_EP", &ep)
+        .env("MONIO_WS1A_OUT", &out)
+        .env("MONIO_WS1A_READY", &ready)
+        .env("MONIO_WS1A_STOP_FLAG", &stop_flag)
+        .spawn()
+        .unwrap();
+    while !ready.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    for _ in 0..200 {
+        let pname = unique_test_pipe("tshut4r");
+        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        std::fs::write(&ep, pname.as_bytes()).unwrap();
+        lock.set_endpoint_path(ep.clone());
+        listener.stop(&mut lock);
+        drop(listener);
+        drop(lock);
+    }
+
+    std::fs::write(&stop_flag, b"stop").unwrap();
+    assert!(child.wait().unwrap().success());
+    let txt = std::fs::read_to_string(&out).unwrap();
+    let nums: Vec<u64> = txt.split_whitespace().map(|s| s.parse().unwrap()).collect();
+    assert!(
+        nums[0] > 0,
+        "T-SHUT-4r second process must observe unchanged endpoint during 200 cycles"
+    );
+    assert_eq!(
+        nums[1], 0,
+        "T-SHUT-4r detected {} endpoint-ordering violations across 200 cycles",
+        nums[1]
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ws1a_t_shut_6_closing_instances_parked_and_never_rearmed() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let tmp = std::env::temp_dir().join(format!("monio-tshut6-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let ep = tmp.join("ep6.txt");
+
+    let pname = unique_test_pipe("tshut6");
+    let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+    std::fs::write(&ep, pname.as_bytes()).unwrap();
     lock.set_endpoint_path(ep.clone());
     let core_ref = lock.core().clone();
 
+    // Open 10 clients and KEEP them open so PeekNamedPipe does not complete Closing before stop().
     let mut clients = Vec::new();
-    for _ in 0..8 {
-        clients.push(open_client_handle(&p_main, 0));
+    for _ in 0..10 {
+        clients.push(open_client_handle(&pname, 0));
     }
-    let mut active_streams = Vec::new();
-    for _ in 0..8 {
-        active_streams.push(listener.accept().unwrap());
-    }
-    // 1 blocked "approval" stream kept alive past shutdown
-    let cli_blocked = open_client_handle(&p_main, 0);
-    let stream_blocked = listener.accept().unwrap();
-
-    // T-SHUT-6: put 7 streams into Closing (unread reply, client keeps pipe open)
-    for mut s in active_streams.drain(..7) {
-        let _ = s.write_all(b"UNREAD");
+    for _ in 0..10 {
+        let mut s = listener.accept().unwrap();
+        s.write_all(b"UNREAD-REPLY").unwrap();
         drop(s);
     }
-    active_streams.clear();
-    drop(clients);
+    std::thread::sleep(Duration::from_millis(50));
+    let (closing_len, rearm_len, parked_len) = core_ref.test_counts();
+    assert_eq!(
+        closing_len, 10,
+        "all 10 instances must be in Closing at stop time"
+    );
+    assert_eq!(rearm_len, 0);
+    assert_eq!(parked_len, 0);
+    let rearm_before = core_ref.test_rearm_count();
 
-    // T-SHUT-4: race squatter while endpoint file still exists during stop
-    let p_race = p_main.clone();
-    let ep_race = ep.clone();
-    let stop_race = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sr2 = stop_race.clone();
-    let squatter_th = std::thread::spawn(move || {
-        while !sr2.load(Ordering::SeqCst) {
-            let r_first = try_create_raw_pipe(&p_race, true, PIPE_POOL);
-            let r_ord = try_create_raw_pipe(&p_race, false, PIPE_POOL);
-            if ep_race.exists() {
-                assert!(
-                    r_first.is_err(),
-                    "FIRST_PIPE_INSTANCE succeeded while endpoint existed"
-                );
-                assert!(
-                    r_ord.is_err(),
-                    "ordinary create succeeded while endpoint existed"
-                );
-            }
-        }
-    });
-
-    let t0 = Instant::now();
     listener.stop(&mut lock);
     drop(listener);
-    // Keep lock until blocked handler simulates approval delay, then drop lock:
-    assert!(t0.elapsed() < Duration::from_secs(1));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !lock.is_pool_thread_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        lock.is_pool_thread_finished(),
+        "pool thread must exit on stop"
+    );
+
+    // Closing instances must be disconnected and parked, NEVER re-armed.
+    assert_eq!(core_ref.test_rearm_count(), rearm_before);
+    let (closing_after, rearm_after, parked_after) = core_ref.test_counts();
+    assert_eq!(closing_after, 0);
+    assert_eq!(rearm_after, 0);
+    assert_eq!(parked_after, PIPE_POOL as usize);
+    assert_eq!(core_ref.open_handle_count(), PIPE_POOL as usize);
+
+    // Kept-open clients observe disconnect immediately once parked.
+    for ch in &clients {
+        let mut b = [0u8; 32];
+        let mut n = 0u32;
+        let rr = unsafe {
+            windows::Win32::Storage::FileSystem::ReadFile(
+                ch.raw(),
+                Some(&mut b),
+                Some(&mut n),
+                None,
+            )
+        };
+        if rr.is_err() {
+            let e = unsafe { GetLastError().0 };
+            assert!(e == 109 || e == 233, "unexpected client read error {e}");
+        }
+    }
+
     drop(lock);
-    stop_race.store(true, Ordering::SeqCst);
-    squatter_th.join().unwrap();
-
     assert!(!ep.exists());
-    // T-SHUT-1: blocked stream is still the sole open handle (47 parked closed, 1 in-use intact)
-    assert_eq!(core_ref.open_handle_count(), 1);
-    assert!(stream_blocked.shutdown(std::net::Shutdown::Both).is_ok());
-
-    // T-SHUT-2: new pool starts in same dir before blocked handler drops
-    let p_new = unique_test_pipe("tshut2");
-    let (l2, mut lock2) = PipePoolListener::bind(&p_new, &sddl, PIPE_POOL, None).unwrap();
-    let c_new = open_client_handle(&p_new, 0);
-    let _s_new = l2.accept().unwrap();
-    drop(c_new);
-    drop(_s_new);
-    l2.stop(&mut lock2);
-    drop(l2);
-    drop(lock2);
-
-    // Now blocked approval finishes and drops stream_blocked -> open_handle_count reaches 0
-    drop(stream_blocked);
-    drop(cli_blocked);
     assert_eq!(core_ref.open_handle_count(), 0);
+    assert_eq!(
+        try_open_raw_client(&pname).err(),
+        Some(ERROR_FILE_NOT_FOUND.0)
+    );
+    drop(clients);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
 
-    // T-SHUT-4p positive control: a 47-of-48 pool MUST allow ordinary create with nMaxInstances=48
-    let p_47 = unique_test_pipe("tshut4p");
-    let (l47, mut lock47) = PipePoolListener::bind_with_max(&p_47, &sddl, 47, 48, None).unwrap();
-    assert_eq!(try_create_raw_pipe(&p_47, false, 48), Ok(()));
-    l47.stop(&mut lock47);
-    drop(l47);
-    drop(lock47);
+#[test]
+fn ws1a_nc_12e_non_inheritable_handles_and_negative_control() {
+    let exe = std::env::current_exe().unwrap();
+    let tmp = std::env::temp_dir().join(format!("monio-nc12e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let run_case = |role: &str, expect_gone_while_grandchild_alive: bool| {
+        let pname = unique_test_pipe(role);
+        let out = tmp.join(format!("{role}.pid"));
+        let mut host_child = std::process::Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "transport::windows::tests::ws1a_child_helper",
+                "--nocapture",
+            ])
+            .env("MONIO_WS1A_CHILD_ROLE", role)
+            .env("MONIO_WS1A_PIPE", &pname)
+            .env("MONIO_WS1A_OUT", &out)
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !out.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let grandchild_pid: u32 = std::fs::read_to_string(&out)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let grandchild_h = unsafe {
+            OpenProcess(
+                PROCESS_TERMINATE
+                    | PROCESS_QUERY_LIMITED_INFORMATION
+                    | windows::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+                false,
+                grandchild_pid,
+            )
+            .unwrap()
+        };
+        let grandchild_h = OwnedHandle::new(grandchild_h);
+
+        let _ = host_child.kill();
+        let _ = host_child.wait();
+        assert_eq!(
+            unsafe { WaitForSingleObject(grandchild_h.raw(), 0) },
+            WAIT_TIMEOUT,
+            "grandchild must still be alive after host kill"
+        );
+
+        let open_res = try_open_raw_client(&pname);
+        if expect_gone_while_grandchild_alive {
+            assert_eq!(
+                open_res.err(),
+                Some(ERROR_FILE_NOT_FOUND.0),
+                "NC-12e: pipe name must vanish when host dies even if grandchild inherited"
+            );
+        } else {
+            assert_ne!(
+                open_res.err(),
+                Some(ERROR_FILE_NOT_FOUND.0),
+                "NC-12ec: inheritable handle must keep pipe name alive while grandchild lives"
+            );
+        }
+
+        unsafe {
+            let _ = TerminateProcess(grandchild_h.raw(), 0);
+            let _ = WaitForSingleObject(grandchild_h.raw(), 5000);
+        }
+        assert_eq!(
+            try_open_raw_client(&pname).err(),
+            Some(ERROR_FILE_NOT_FOUND.0)
+        );
+    };
+
+    run_case("nc12e_host", true);
+    run_case("nc12ec_host_inheritable", false);
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ws1a_two_logon_accept_timeout_bounds_missing_client() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let pname = unique_test_pipe("accept-to");
+    let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+    let t0 = Instant::now();
+    let res = listener.accept_timeout(Duration::from_millis(120));
+    assert!(
+        matches!(res, Err(ref e) if e.kind() == ErrorKind::TimedOut),
+        "expected TimedOut, got {:?}",
+        res.err()
+    );
+    assert!(t0.elapsed() < Duration::from_millis(500));
+    listener.stop(&mut lock);
 }
 
 #[test]
@@ -1071,7 +2238,7 @@ fn ws1a_t_close_1_and_6_pooled_nonblocking_drain_and_200_final_replies() {
     }
     cli_th.join().unwrap();
 
-    // T-CLOSE-6: 30 clients never read and never close; 10 subsequent normal clients succeed < 1 s
+    // T-CLOSE-6: 30 clients never read and never close; 100 subsequent normal clients succeed < 1 s each
     let mut stalled_clients = Vec::new();
     for _ in 0..30 {
         stalled_clients.push(open_client_handle(&pname, 0));
@@ -1083,8 +2250,8 @@ fn ws1a_t_close_1_and_6_pooled_nonblocking_drain_and_200_final_replies() {
         // drop `s` -> moves into Closing (30 instances draining in parallel over 250 ms)
     }
 
-    let t0 = Instant::now();
-    for j in 0..10u32 {
+    for j in 0..100u32 {
+        let t0 = Instant::now();
         let ch = open_client_handle(&pname, 0);
         let mut s = listener.accept().unwrap();
         let msg = format!("FAST-{j}");
@@ -1094,13 +2261,13 @@ fn ws1a_t_close_1_and_6_pooled_nonblocking_drain_and_200_final_replies() {
         let mut buf = vec![0u8; msg.len()];
         let n = read_all_sync_handle(ch.raw(), &mut buf);
         assert_eq!(&buf[..n], msg.as_bytes());
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "30 stalled closings blocked normal client {j} for {:?}",
+            t0.elapsed()
+        );
         drop(ch);
     }
-    assert!(
-        t0.elapsed() < Duration::from_secs(1),
-        "30 stalled closings blocked normal clients for {:?}",
-        t0.elapsed()
-    );
 
     drop(stalled_clients);
     listener.stop(&mut lock);
@@ -1109,11 +2276,23 @@ fn ws1a_t_close_1_and_6_pooled_nonblocking_drain_and_200_final_replies() {
 }
 
 /// P-02 SSH Session 0 server role (marked #[ignore] because plain cargo test has only one logon).
+/// Asserts expected admit outcome(s) and enforces an accept deadline (`MONIO_TWO_LOGON_TIMEOUT_MS`).
 #[ignore = "needs two SSH logons"]
 #[test]
 fn two_logon_server() {
     let pipe_name = std::env::var("MONIO_TWO_LOGON_PIPE").expect("MONIO_TWO_LOGON_PIPE");
     let mode = std::env::var("MONIO_TWO_LOGON_MODE").unwrap_or_else(|_| "normal".into());
+    let expect = std::env::var("MONIO_TWO_LOGON_EXPECT").unwrap_or_else(|_| {
+        if mode.starts_with("widened:") {
+            "logon_mismatch".into()
+        } else {
+            "ok".into()
+        }
+    });
+    let timeout_ms: u64 = std::env::var("MONIO_TWO_LOGON_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15_000);
     let facts = host_facts_from_current_process().unwrap();
     let sddl = if let Some(other_logon) = mode.strip_prefix("widened:") {
         format!(
@@ -1124,27 +2303,46 @@ fn two_logon_server() {
         build_pipe_sddl(&facts)
     };
     println!(
-        "two_logon_server user={} logon={} session={} mode={}",
-        facts.user_sid, facts.logon_sid, facts.session_id, mode
+        "two_logon_server user={} logon={} session={} mode={} expect={} timeout_ms={}",
+        facts.user_sid, facts.logon_sid, facts.session_id, mode, expect, timeout_ms
     );
     let (listener, mut lock) = PipePoolListener::bind(&pipe_name, &sddl, PIPE_POOL, None).unwrap();
-    let mut s = listener.accept().unwrap();
-    let res = admit_with_facts(&mut s, Instant::now() + Duration::from_secs(5), &facts);
-    println!("two_logon_server admit={res:?}");
+    let timeout = Duration::from_millis(timeout_ms);
+
+    for step in expect.split('+') {
+        let mut s = listener
+            .accept_timeout(timeout)
+            .expect("two_logon_server accept timed out");
+        let res = admit_with_facts(&mut s, Instant::now() + Duration::from_secs(5), &facts);
+        println!("two_logon_server step={step} admit={res:?}");
+        match step {
+            "ok" => assert_eq!(res, Ok(()), "expected same-logon client to be admitted"),
+            "logon_mismatch" => assert_eq!(
+                res,
+                Err(AdmitRefusal::LogonSidMismatch),
+                "expected second-logon client to be refused with LogonSidMismatch"
+            ),
+            other => panic!("unknown MONIO_TWO_LOGON_EXPECT step: {other}"),
+        }
+    }
     listener.stop(&mut lock);
 }
 
 /// P-02 SSH Session 0 client role (marked #[ignore] because plain cargo test has only one logon).
+/// Requires `MONIO_TWO_LOGON_EXPECT` (`ok`, `denied`, `not_found`) and asserts the kernel outcome.
 #[ignore = "needs two SSH logons"]
 #[test]
 fn two_logon_client() {
     let pipe_name = std::env::var("MONIO_TWO_LOGON_PIPE").expect("MONIO_TWO_LOGON_PIPE");
+    let expect = std::env::var("MONIO_TWO_LOGON_EXPECT")
+        .expect("MONIO_TWO_LOGON_EXPECT must be set to ok|denied|not_found");
     let facts = host_facts_from_current_process().unwrap();
     println!(
-        "two_logon_client user={} logon={} session={}",
-        facts.user_sid, facts.logon_sid, facts.session_id
+        "two_logon_client user={} logon={} session={} expect={}",
+        facts.user_sid, facts.logon_sid, facts.session_id, expect
     );
-    match try_open_raw_client(&pipe_name) {
+    let res = try_open_raw_client(&pipe_name);
+    match &res {
         Ok(h) => {
             write_all_sync_handle(h.raw(), b"\x00\x00\x00\x01");
             println!("two_logon_client open=OK");
@@ -1152,5 +2350,23 @@ fn two_logon_client() {
         Err(e) => {
             println!("two_logon_client open=ERR({e})");
         }
+    }
+    match expect.as_str() {
+        "ok" => assert!(
+            res.is_ok(),
+            "expected CreateFileW Ok, got err={:?}",
+            res.err()
+        ),
+        "denied" => assert_eq!(
+            res.err(),
+            Some(ERROR_ACCESS_DENIED.0),
+            "expected ERROR_ACCESS_DENIED (5)"
+        ),
+        "not_found" => assert_eq!(
+            res.err(),
+            Some(ERROR_FILE_NOT_FOUND.0),
+            "expected ERROR_FILE_NOT_FOUND (2)"
+        ),
+        other => panic!("unknown MONIO_TWO_LOGON_EXPECT: {other}"),
     }
 }

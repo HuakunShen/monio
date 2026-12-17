@@ -5,9 +5,9 @@ use super::security::{
 };
 use std::io;
 use std::time::Instant;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{ERROR_PIPE_LOCAL, GetLastError, HANDLE};
 use windows::Win32::Security::{
-    IsTokenRestricted, RevertToSelf, SecurityIdentification, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    RevertToSelf, SecurityIdentification, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
     TokenImpersonationLevel, TokenIntegrityLevel, TokenIsAppContainer, TokenRestrictedSids,
 };
 use windows::Win32::System::Pipes::{
@@ -31,6 +31,7 @@ pub(crate) enum AdmitRefusal {
     LowIntegrity,
     AppContainer,
     RestrictedToken,
+    TokenQuery,
 }
 
 fn local_computer_netbios_name() -> Option<String> {
@@ -73,6 +74,14 @@ pub(crate) fn evaluate_client_token(
     tok: HANDLE,
     host: &HostTokenFacts,
 ) -> Result<(), AdmitRefusal> {
+    evaluate_client_token_inner(tok, host, false)
+}
+
+pub(crate) fn evaluate_client_token_inner(
+    tok: HANDLE,
+    host: &HostTokenFacts,
+    fail_restricted_query: bool,
+) -> Result<(), AdmitRefusal> {
     // 1. Impersonation level >= SecurityIdentification (Anonymous refused)
     let imp_lvl = token_dword(tok, TokenImpersonationLevel)
         .map_err(|_| AdmitRefusal::AnonymousOrLowImpersonation)?;
@@ -108,14 +117,17 @@ pub(crate) fn evaluate_client_token(
         return Err(AdmitRefusal::AppContainer);
     }
 
-    // 6. O-01: refuse only tokens with restricting SIDs (accept UAC-filtered desktop tokens).
-    let restricted_flag = unsafe { IsTokenRestricted(tok).is_ok() };
-    let restricted_sids = get_token_info(tok, TokenRestrictedSids)
-        .ok()
-        .filter(|b| b.len() >= 4)
-        .map(|b| u32::from_ne_bytes(b[..4].try_into().unwrap()))
-        .unwrap_or(1);
-    if restricted_flag || restricted_sids != 0 {
+    // 6. O-01: inspect `TokenRestrictedSids` directly (do not use `IsTokenRestricted` or
+    // `TokenHasRestrictions`). Refuse both non-empty restricting SIDs and query failures.
+    if fail_restricted_query {
+        return Err(AdmitRefusal::TokenQuery);
+    }
+    let buf = get_token_info(tok, TokenRestrictedSids).map_err(|_| AdmitRefusal::TokenQuery)?;
+    if buf.len() < 4 {
+        return Err(AdmitRefusal::TokenQuery);
+    }
+    let restricted_sids = u32::from_ne_bytes(buf[..4].try_into().unwrap());
+    if restricted_sids != 0 {
         return Err(AdmitRefusal::RestrictedToken);
     }
 
@@ -139,14 +151,15 @@ pub(crate) fn admit_with_facts(
         return Err(AdmitRefusal::SessionMismatch);
     }
     let mut comp_buf = [0u16; 256];
-    if unsafe {
+    let got_name = unsafe {
         GetNamedPipeClientComputerNameW(
             stream.handle(),
             PWSTR(comp_buf.as_mut_ptr()),
-            comp_buf.len() as u32,
+            std::mem::size_of_val(&comp_buf) as u32,
         )
         .as_bool()
-    } {
+    };
+    if got_name {
         let len = comp_buf
             .iter()
             .position(|c| *c == 0)
@@ -156,6 +169,8 @@ pub(crate) fn admit_with_facts(
         if !remote.is_empty() && !remote.eq_ignore_ascii_case(&local) {
             return Err(AdmitRefusal::RemoteClient);
         }
+    } else if unsafe { GetLastError() } != ERROR_PIPE_LOCAL {
+        return Err(AdmitRefusal::RemoteClient);
     }
 
     // 2. Bounded 4-byte frame length prefix read before impersonation.
@@ -185,7 +200,11 @@ pub(crate) fn admit_with_facts(
     let client_tok = OwnedHandle::new(raw_tok);
 
     // 4. Token checks.
-    evaluate_client_token(client_tok.raw(), host)?;
+    #[cfg(test)]
+    let fail_restricted = stream.fault_fail_restricted_query();
+    #[cfg(not(test))]
+    let fail_restricted = false;
+    evaluate_client_token_inner(client_tok.raw(), host, fail_restricted)?;
 
     // 5. Retain non-inheritable client token on stream.
     stream.set_client_token(client_tok);

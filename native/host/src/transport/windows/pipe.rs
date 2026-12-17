@@ -58,6 +58,8 @@ struct Inner {
     write_timeout: Mutex<Option<Duration>>,
     read_timeout: Mutex<Option<Duration>>,
     client_token: Mutex<Option<OwnedHandle>>,
+    #[cfg(test)]
+    fault_fail_restricted_query: AtomicBool,
 }
 
 /// Overlapped named pipe stream with `closed_event` + `CancelIoEx` cancellation and
@@ -80,6 +82,8 @@ impl PipeStream {
                 write_timeout: Mutex::new(None),
                 read_timeout: Mutex::new(None),
                 client_token: Mutex::new(None),
+                #[cfg(test)]
+                fault_fail_restricted_query: AtomicBool::new(false),
             }),
         })
     }
@@ -103,8 +107,24 @@ impl PipeStream {
                 write_timeout: Mutex::new(None),
                 read_timeout: Mutex::new(None),
                 client_token: Mutex::new(None),
+                #[cfg(test)]
+                fault_fail_restricted_query: AtomicBool::new(false),
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fault_fail_restricted_query(&self, fail: bool) {
+        self.inner
+            .fault_fail_restricted_query
+            .store(fail, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fault_fail_restricted_query(&self) -> bool {
+        self.inner
+            .fault_fail_restricted_query
+            .load(Ordering::SeqCst)
     }
 
     pub(crate) fn handle(&self) -> HANDLE {
