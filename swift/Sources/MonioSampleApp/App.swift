@@ -6,6 +6,8 @@ import MonioCamera
 import MonioCapture
 import MonioConsent
 import MonioMediaCore
+import MonioHostClient
+import MonioHostSource
 import MonioMic
 import MonioOBSBridge
 import MonioOBSControl
@@ -66,6 +68,16 @@ final class Model: ObservableObject {
     for d in MicSource.devices() { hub.register(MicSource(deviceUID: d.id, label: d.name)) }
     if screenGranted, let ws = try? await MonioCapture.listWindows() {
       for w in ws where !w.title.isEmpty && w.frame.width > 200 { hub.register(WindowSource(window: w)) }
+    }
+    // Optional: when MONIO_HOST_DIR points at a running `monio-host --helper-jpeg`, its window targets become tracks and
+    // this app consumes the host's capture instead of opening its own SCStream (one capture shared with CUA agents).
+    if let dir = ProcessInfo.processInfo.environment["MONIO_HOST_DIR"],
+       let c = try? MonioHostClient.connect(runtimeDir: dir, name: "sample-list") {
+      _ = try? c.openSession()
+      for t in (try? c.targets()) ?? [] {
+        hub.register(HostWindowSource(id: "host:\(t.target)", label: "Host: \(t.app)", runtimeDir: dir, targetID: t.target))
+      }
+      c.close()
     }
     let all = hub.tracks()
     videoTracks = all.filter { $0.kind == .video }; audioTracks = all.filter { $0.kind == .audio }
