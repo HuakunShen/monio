@@ -1,8 +1,11 @@
-//! Fixture rules for the LS-D test windows (design 20-slices, review 09 R-04). Pure code: no display,
-//! no socket. The X11 drawing lives in `fixtures::xwin` and is run only inside the harness.
+//! Fixture rules for the LS-D test windows (design 20-slices, review 09 R-04, review 31 D2). Pure
+//! code: no display, no socket. The X11 drawing lives in `fixtures::xwin` and runs only inside the
+//! private harness (LS-B). `fixtures::session` holds the private-session check that every binary
+//! calls before it connects (review 31 D1).
 //!
-//! Pixels are 32-bit BGRX, the layout X11 `ZPixmap` uses at depth 24.
+//! Pixels are 32-bit BGRX, the layout X11 `ZPixmap` uses at depth 24 with LSB byte order.
 
+pub mod session;
 pub mod xwin;
 
 /// Size of the `--big` fixture (MF-13 frame size). A solid frame of this size compresses to about
@@ -11,36 +14,45 @@ pub const BIG_WIDTH: u16 = 1400;
 pub const BIG_HEIGHT: u16 = 1056;
 pub const SMALL_WIDTH: u16 = 320;
 pub const SMALL_HEIGHT: u16 = 240;
+/// Side of the solid centre block that the tests sample (A5, R-04): 200 x 200, centred.
+pub const CENTRE_SIDE: u16 = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
-/// Colours of one fixture window: the frame colour and the colour of the centre block.
+/// Colours of one fixture window: the rim colour and the colour of the centre block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Look {
-    pub frame: Rgb,
+    pub rim: Rgb,
     pub centre: Rgb,
 }
 
-/// Window A: red frame, white centre.
+/// Rim colour shared by A and B. It differs from both centres, so a sample of the rim can never pass
+/// as a centre sample.
+pub const RIM: Rgb = Rgb(128, 128, 128);
+
+/// Window "Monio Fixture A": red centre (A5, F-1).
 pub const LOOK_A: Look = Look {
-    frame: Rgb(255, 0, 0),
-    centre: Rgb(255, 255, 255),
+    rim: RIM,
+    centre: Rgb(255, 0, 0),
 };
-/// Window B: blue frame, black centre. The centre differs from A.
+/// Window "Monio Fixture B": blue centre (A5, F-1). Its centre differs from A.
 pub const LOOK_B: Look = Look {
-    frame: Rgb(0, 0, 255),
-    centre: Rgb(0, 0, 0),
+    rim: RIM,
+    centre: Rgb(0, 0, 255),
 };
-/// Executable C (`monio-fixture-x11-other`): solid green, both colours the same.
+/// Executable C (`monio-fixture-x11-other`): solid green, rim and centre the same.
 pub const LOOK_C: Look = Look {
-    frame: Rgb(0, 255, 0),
+    rim: Rgb(0, 255, 0),
     centre: Rgb(0, 255, 0),
 };
 
-/// The centre block: the middle half of each side, as `(x, y, width, height)`.
+/// The centre block as `(x, y, width, height)`. The block is `CENTRE_SIDE` square, centred; a frame
+/// smaller than the block gives the whole frame.
 pub fn centre_rect(width: u16, height: u16) -> (u16, u16, u16, u16) {
-    (width / 4, height / 4, width / 2, height / 2)
+    let side_w = CENTRE_SIDE.min(width);
+    let side_h = CENTRE_SIDE.min(height);
+    ((width - side_w) / 2, (height - side_h) / 2, side_w, side_h)
 }
 
 fn in_centre(x: u16, y: u16, width: u16, height: u16) -> bool {
@@ -55,7 +67,7 @@ fn put(buf: &mut [u8], index: usize, rgb: Rgb) {
     buf[index + 3] = 0;
 }
 
-/// A solid frame with the centre block in the centre colour.
+/// A solid rim with the centre block in the centre colour.
 pub fn solid_frame(width: u16, height: u16, look: Look) -> Vec<u8> {
     let mut buf = vec![0u8; width as usize * height as usize * 4];
     for y in 0..height {
@@ -63,7 +75,7 @@ pub fn solid_frame(width: u16, height: u16, look: Look) -> Vec<u8> {
             let rgb = if in_centre(x, y, width, height) {
                 look.centre
             } else {
-                look.frame
+                look.rim
             };
             put(
                 &mut buf,
@@ -77,6 +89,7 @@ pub fn solid_frame(width: u16, height: u16, look: Look) -> Vec<u8> {
 
 /// Incompressible noise everywhere except the centre block, which is solid in `look.centre`.
 /// The noise is a xorshift64 stream from `seed`, so the same seed always gives the same pixels.
+/// Each channel takes its own byte, so R, G and B are independent.
 pub fn noise_frame(width: u16, height: u16, seed: u64, look: Look) -> Vec<u8> {
     let mut state = seed.max(1);
     let mut next = move || {
@@ -171,7 +184,6 @@ mod tests {
                 assert_eq!(pixel_at(&buf, BIG_WIDTH, x, y), LOOK_A.centre);
             }
         }
-        // Rim pixels are not all one colour.
         let rim: std::collections::HashSet<Rgb> = (0..BIG_WIDTH)
             .map(|x| pixel_at(&buf, BIG_WIDTH, x, 0))
             .collect();
@@ -179,45 +191,69 @@ mod tests {
     }
 
     #[test]
+    fn noise_channels_are_independent() {
+        // Review 30 survivor: noise with one value in all three channels. Count pixels whose R, G and
+        // B are not all equal; for independent channels nearly every noise pixel qualifies.
+        let buf = noise_frame(BIG_WIDTH, BIG_HEIGHT, 3, LOOK_A);
+        let differing = buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| !(p[0] == p[1] && p[1] == p[2]))
+            .count();
+        assert!(differing > (BIG_WIDTH as usize * BIG_HEIGHT as usize) * 9 / 10);
+    }
+
+    #[test]
     fn noise_is_deterministic_per_seed_and_differs_across_seeds() {
         assert_eq!(
-            noise_frame(64, 48, 9, LOOK_B),
-            noise_frame(64, 48, 9, LOOK_B)
+            noise_frame(320, 240, 9, LOOK_B),
+            noise_frame(320, 240, 9, LOOK_B)
         );
         assert_ne!(
-            noise_frame(64, 48, 9, LOOK_B),
-            noise_frame(64, 48, 10, LOOK_B)
+            noise_frame(320, 240, 9, LOOK_B),
+            noise_frame(320, 240, 10, LOOK_B)
         );
     }
 
     #[test]
-    fn window_a_and_b_differ_in_the_centre_and_the_frame() {
+    fn pixel_bytes_are_blue_green_red_then_padding() {
+        // Review 30/31: a raw byte-order test. Red must be bytes [0, 0, 255, 0] (B, G, R, X).
+        let buf = solid_frame(SMALL_WIDTH, SMALL_HEIGHT, LOOK_A);
+        let (cx, cy, _, _) = centre_rect(SMALL_WIDTH, SMALL_HEIGHT);
+        let index = (cy as usize * SMALL_WIDTH as usize + cx as usize) * 4;
+        assert_eq!(&buf[index..index + 4], &[0, 0, 255, 0]);
+        let blue_index = index;
+        let b = solid_frame(SMALL_WIDTH, SMALL_HEIGHT, LOOK_B);
+        assert_eq!(&b[blue_index..blue_index + 4], &[255, 0, 0, 0]);
+    }
+
+    #[test]
+    fn window_a_and_b_are_titled_apart_by_their_centres() {
         let a = solid_frame(SMALL_WIDTH, SMALL_HEIGHT, LOOK_A);
         let b = solid_frame(SMALL_WIDTH, SMALL_HEIGHT, LOOK_B);
         let (cx, cy, _, _) = centre_rect(SMALL_WIDTH, SMALL_HEIGHT);
-        assert_ne!(
-            pixel_at(&a, SMALL_WIDTH, cx, cy),
-            pixel_at(&b, SMALL_WIDTH, cx, cy)
-        );
-        assert_ne!(
-            pixel_at(&a, SMALL_WIDTH, 0, 0),
-            pixel_at(&b, SMALL_WIDTH, 0, 0)
-        );
+        assert_eq!(pixel_at(&a, SMALL_WIDTH, cx, cy), Rgb(255, 0, 0));
+        assert_eq!(pixel_at(&b, SMALL_WIDTH, cx, cy), Rgb(0, 0, 255));
+        assert_eq!(pixel_at(&a, SMALL_WIDTH, 0, 0), RIM);
+        assert_eq!(pixel_at(&b, SMALL_WIDTH, 0, 0), RIM);
     }
 
     #[test]
     fn executable_c_is_distinct_from_a_and_b_in_frame_and_centre() {
         let c = solid_frame(SMALL_WIDTH, SMALL_HEIGHT, LOOK_C);
-        assert_eq!(pixel_at(&c, SMALL_WIDTH, 0, 0), LOOK_C.frame);
+        assert_eq!(pixel_at(&c, SMALL_WIDTH, 0, 0), LOOK_C.rim);
         for look in [LOOK_A, LOOK_B] {
-            assert_ne!(LOOK_C.frame, look.frame);
+            assert_ne!(LOOK_C.rim, look.rim);
             assert_ne!(LOOK_C.centre, look.centre);
         }
     }
 
     #[test]
-    fn centre_rect_is_the_middle_half_of_the_big_fixture() {
-        assert_eq!(centre_rect(BIG_WIDTH, BIG_HEIGHT), (350, 264, 700, 528));
+    fn centre_is_the_200_square_block_in_the_middle() {
+        assert_eq!(centre_rect(BIG_WIDTH, BIG_HEIGHT), (600, 428, 200, 200));
+        assert_eq!(centre_rect(SMALL_WIDTH, SMALL_HEIGHT), (60, 20, 200, 200));
+        assert_eq!(centre_rect(100, 80), (0, 0, 100, 80));
     }
 
     #[test]
