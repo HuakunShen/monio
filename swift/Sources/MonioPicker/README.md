@@ -25,3 +25,17 @@ Contract:
 Not done here (later lanes):
 - S06: the AppKit overlay window, focus, full-screen behaviour, and the picker UI.
 - The real capture provider (ScreenCaptureKit frames). Tests use a fake provider.
+
+## Picker UI (S06, `MonioPickerUI` and `monio-picker-demo`)
+
+The AppKit layer sits on this contract. `PickerOverlayController.pick()` freezes every display, then shows one borderless overlay panel per display, dims outside the selection, draws a crosshair and a live pixel size label, and returns `PickerOutcome` (`.shot`, `.cancelled`, `.failed`). Escape cancels, Return commits, and a click on a window commits only when a `WindowCatalog` is supplied. On the terminal state it closes the panels, restores the cursor, and re-activates the app that was frontmost before the pick. `ScreenCaptureKitFrameProvider` checks `CGPreflightScreenCaptureAccess()` and throws `permissionMissing` without ever requesting access.
+
+Status of each part:
+- REAL (ran on this Mac): the AppKit panels, the key-event path, the run loop and the window close and cursor and focus restore calls. Six XCTest cases and the demo's `--synthetic` run exercised them with synthetic frames and scripted input, not the real mouse or keyboard.
+- SIMULATED (synthetic frames): `SyntheticFrameProvider` (gradient with a coordinate grid) drives the tests and `monio-picker-demo --synthetic`. Its output was checked on a 2x display: a 300x200 point region gave a 600x400 PNG.
+- NOT VERIFIED:
+  - Real ScreenCaptureKit capture, `CGPreflightScreenCaptureAccess`, and the permission path on real hardware.
+  - Multi-display placement, mixed DPI and negative origins on real screens.
+  - High-DPI pixel sizes from `SCScreenshotManager` on real hardware.
+  - Focus restore with real apps. `NSRunningApplication.activate()` may not bring a previous app forward under macOS cooperative activation.
+  - Full-screen spaces and the overlay above the menu bar and Dock.

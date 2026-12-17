@@ -51,6 +51,9 @@ let package = Package(
     .executable(name: "monio-approver", targets: ["MonioApprover"]),
     // Region picker contract: pure geometry, interaction state machine and result ownership (no AppKit).
     .library(name: "MonioPicker", targets: ["MonioPicker"]),
+    // AppKit overlay, ScreenCaptureKit frame provider and the demo that drives them (S06).
+    .library(name: "MonioPickerUI", targets: ["MonioPickerUI"]),
+    .executable(name: "monio-picker-demo", targets: ["MonioPickerDemo"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -86,5 +89,8 @@ let package = Package(
     .testTarget(name: "MonioAgentCursorTests", dependencies: ["MonioAgentCursor"]),
     .target(name: "MonioPicker", exclude: ["README.md"]),
     .testTarget(name: "MonioPickerTests", dependencies: ["MonioPicker"]),
+    .target(name: "MonioPickerUI", dependencies: ["MonioPicker"]),
+    .executableTarget(name: "MonioPickerDemo", dependencies: ["MonioPickerUI", "MonioPicker"], exclude: ["README.md"]),
+    .testTarget(name: "MonioPickerUITests", dependencies: ["MonioPickerUI", "MonioPicker"]),
   ]
 )
