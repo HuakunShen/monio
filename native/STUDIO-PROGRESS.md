@@ -1,0 +1,97 @@
+# Studio progress record (S00 baseline)
+
+Date: 2026-12-18 (NOT CHECKED against the system clock; date taken from the brief and the 21-studio-tasks.json header)
+Base commit: bdbc0c5e1fee17429063dc0e6f3ab5759bd7bb77 `docs: EMBEDDING.md (modes, trimming, connecting, honest status)` (VERIFIED: `git rev-parse` in s00)
+Worktree: /Volumes/Portable2TB/ExtDev/monio-worktrees/s00, branch feat/studio-s00 (VERIFIED: `git worktree list`, clean status)
+Plan: Drive 2026-12-17-native-host-sdk, 20-sdk-host-studio-plan.md v0.4 and 21-studio-tasks.json (VERIFIED read)
+
+## 1. SHAs and worktrees
+
+| Item | Value | Status |
+|---|---|---|
+| monio local feat/native-host | bdbc0c5e1fee17429063dc0e6f3ab5759bd7bb77 | VERIFIED |
+| origin/feat/native-host | bdbc0c5e1fee17429063dc0e6f3ab5759bd7bb77 (ls-remote) | VERIFIED |
+| origin/feat/native-windows | 440428d699dbbfbade0c73615709f450e32c7b6f | VERIFIED (ls-remote) |
+| origin/feat/native-linux | not present on origin (ls-remote lists no such head) | VERIFIED |
+| origin/main | 22d181f216318cf288e7389ebbe40779e19c24bc | VERIFIED (ls-remote) |
+| xross-dev HEAD | cfb976a1ad0963c89b2248d704ce587c9f65c903 | VERIFIED |
+| xross-dev gitlink vendors/monio | 22d181f216318cf288e7389ebbe40779e19c24bc (points at main, not feat/native-host) | VERIFIED |
+| monio main checkout | feat/native-host at bdbc0c5, 21 entries in `git status --short` (uncommitted edits by another worker, not inspected, not touched) | VERIFIED (count only) |
+
+`git worktree list` of monio (VERIFIED):
+- /Volumes/Portable2TB/ExtDev/monio  bdbc0c5 [feat/native-host]
+- /Volumes/Portable2TB/ExtDev/monio-worktrees/s00  bdbc0c5 [feat/studio-s00]
+- /Volumes/Portable2TB/ExtDev/monio-worktrees/s01  bdbc0c5 [feat/studio-s01]
+- /Volumes/Portable2TB/ExtDev/monio-worktrees/s03  bdbc0c5 [feat/studio-s03]
+
+Note: the untracked files in the main checkout (native/core/src/window.rs, native/host/src/line_helper.rs, swift/Sources/MonioWindowHelper/, and others) are NOT in this base commit. S-lanes built from bdbc0c5 do not include them.
+
+## 2. Windows branch (origin/feat/native-windows, last 8 commits, VERIFIED)
+
+- 440428d feat(native): add empty HostOptions, start_with, and compatible start() (SP-1)
+- c93663f feat(native): wire isolated W-S1b test transport closing N-1, N-2, and M-1..M-4
+- 4c09d33 fix(native): close W-S1a MF-6, MF-7, and NC-2 WRITE_DAC controls
+- e64ae11 fix(native): address W-S1a MF-1..MF-5 pool safety and negative controls
+- 6e6da21 feat(native): implement W-S1a 48-instance pipe pool, H17c Mode A parking, Q-01 Lock drop, and nonblocking drain
+- 914f33e feat(native): implement H17c-independent W-S1a Windows pipe security, admission, and overlapped stream
+- 04f03aa fix(native): close G-1..G-6 in win-feature-gate and required-tests format
+- 3b6375f chore(native): add empty monio-native-windows crate skeleton and Q-03 feature gate
+
+HostOptions / start_with (VERIFIED by `git grep` on origin/feat/native-windows):
+- native/host/src/options.rs:13 `pub struct HostOptions {}` (empty)
+- native/host/src/server.rs:177 `pub fn start_with(`, and `start()` calls it with `HostOptions::default()` (server.rs:171-173)
+- native/host/tests/options.rs exists in that commit (SIMULATED provider, default options behave like start)
+- Not present in the s00 base: `git grep` on s00 finds no `HostOptions` struct or `start_with` fn (VERIFIED by grep of native/host/src).
+- This is an empty placeholder (`HostOptions {}`) on the Windows branch. It is not yet a real option set.
+
+## 3. Linux (host ufo)
+
+Checked by the lead (read-only ssh, 2026-12-18 early morning), not by the S00 worker (its ssh was refused by the auto-mode classifier):
+- Worktree `/media/hk/Data2/worktrees/monio-linux`, branch `feat/native-linux`, NOT pushed to origin (no such remote head). About 49 commits ahead of `feat/native-host` before the merge; head `2a47f07` merged `origin/feat/native-host` at 23:51 and added Linux peer identity via `SO_PEERCRED` (VERIFIED, `git log`).
+- Done there: session probe (LS-C), fixture windows and test WM (LS-D), host socket published by bind and rename. `native/linux/README.md` says the `x11` backend is still a placeholder and real X/XWayland/portal runs are BLOCKED (VERIFIED, README text).
+- A Claude chat worker was started there on 2026-12-18 with the parity brief (PARITY.md order P1, P2). Its results are not in this record yet.
+
+## 4. S00..S07 status (conservative; registry names do not prove that a capability works)
+
+Column meanings: IMPLEMENTED = code plus a test in the s00 base; PARTIAL = some code or config, missing a required part; MISSING = no evidence in s00 base.
+
+| Task | IMPLEMENTED | PARTIAL | MISSING |
+|---|---|---|---|
+| S00 baseline | SHA, worktree, Windows branch log, plan read (VERIFIED) | Linux ufo check (NOT CHECKED); test suite not run | none |
+| S01 standalone dir builds | profile definitions exist: native/profiles/cua.toml, studio.toml; native/scripts/profile-build.sh, profile-check.sh | profile-build.sh line 12 hardcodes `CARGO_TARGET_DIR="/Volumes/Portable2TB/build/monio-profile-$1"` with no env override; profile-check.sh:4-5 hardcodes `/Volumes/Portable2TB/build/monio-swift` and the app path. embed-clean.sh:7 and real-capture-e2e.sh:7 do honour `${CARGO_TARGET_DIR:-...}` | empty build dirs for cua and studio with dependency and helper archive; no cross-contamination check |
+| S02 signed private embed sample | none verified | native/scripts/embed-clean.sh exists (not run) | real signing, process tree, TCC subject evidence, restart and re-sign tests |
+| S03 lifecycle and version negotiation | host.describe: native/host/src/server.rs:46, 84, 980; generation counter and idempotent stop: server.rs:186, 1036-1056; stale-generation check: server.rs:1344-1357; native/host/tests/describe.rs | HostOptions / start_with only as an empty placeholder on feat/native-windows (440428d), absent from s00; no HostHandle found in native/client/src (grep) | HostHandle, concurrent start single instance, restart invalidating old session/tickets/MCP; Swift and TS binding evidence not verified (bindings/ts/ exists, not inspected) |
+| S04 security and trimming refusal tests | host.describe; registry: native/core/src/registry.rs (mirrors native/capabilities.toml, test registry_matches_toml); refused_capabilities in native/profiles/cua.toml; --grant at native/host/src/main.rs:80; tests native/host/tests/describe.rs, cli.rs, peer.rs, approval.rs | forged --grant rejection for modules not compiled in is not verified; no-prompt-without-grant not verified; cua profile still lists Demo and Approver products | full layered-narrowing test across host.describe, session, API and MCP |
+| S05 interaction and result ownership | none (no Selection, frozen frame, Shot, cancel/timeout code found by grep in native/ or swift/Sources) | native/host/src/helper.rs has generation-based stream bookkeeping (not a selection contract) | frozen frame, Selection, Shot, cancel/timeout race, stale target, host restart tests |
+| S06 real in-window region picker | none | swift/Sources/MonioSampleApp/App.swift:158,163 Picker is a media source menu (video, audio), not a region picker | region picker, dynamic stopwatch, ESC, focus restore, high-DPI evidence |
+| S07 Screenshot template from empty dir | none (no template directory found in native/ or swift/Sources) | token-fd parsing: native/host/src/main.rs:31-52, tested in native/host/tests/cli.rs (SIMULATED provider) | template, two host callbacks, full start steps |
+
+Specific checks requested by the brief (VERIFIED):
+- profile-build.sh hardcodes /Volumes/Portable2TB/build: YES (line 12). No env override.
+- swift/Sources contains region Picker or selection code: NO region picker. Only SwiftUI Picker menus for media source (MonioSampleApp/App.swift:158,163) and textSelection display (App.swift:190).
+- native/client has HostHandle / generation / restart: NO HostHandle. Client has connect, describe, pick, subscribe, stop (native/client/src/lib.rs). `generation` appears only in the host (server.rs), not in client.
+- host main.rs supports --token-fd and --peer-requirement: YES (main.rs:31 and :64). --peer-requirement is macOS only (`peer::SUPPORTED = cfg!(target_os = "macos")`, native/host/src/peer.rs:194).
+
+## 5. Next step recorded
+
+Follow-up for S01: remove the external-volume hardcode in profile-build.sh and profile-check.sh (keep user override via CARGO_TARGET_DIR). Not done in S00 (S00 is read-only).
+
+## 6. How to verify
+
+Commands run (all read-only except the single file write and commit in s00):
+- git -C /Volumes/Portable2TB/ExtDev/monio rev-parse feat/native-host origin/feat/native-host
+- git -C /Volumes/Portable2TB/ExtDev/monio ls-remote --heads origin
+- git -C /Volumes/Portable2TB/ExtDev/monio worktree list
+- git -C /Volumes/Portable2TB/ExtDev/monio status --short | wc -l
+- git -C /Volumes/Portable2TB/ExtDev/xross-dev rev-parse HEAD
+- git -C /Volumes/Portable2TB/ExtDev/xross-dev ls-tree HEAD vendors/monio
+- git -C /Volumes/Portable2TB/ExtDev/monio log --oneline origin/feat/native-windows -8
+- git -C /Volumes/Portable2TB/ExtDev/monio grep -n -E "HostOptions|start_with" origin/feat/native-windows -- native
+- git -C /Volumes/Portable2TB/ExtDev/monio show --stat 440428d699dbbfbade0c73615709f450e32c7b6f
+- grep over native/ and swift/Sources for Picker, selection, frozen, HostHandle, generation, token-fd, peer-requirement, HostOptions, start_with
+- grep over native/scripts for Portable2TB hardcodes
+- Read of native/capabilities.toml, native/core/src/registry.rs, native/profiles/{cua,studio}.toml, native/scripts/profile-build.sh, profile-check.sh (head)
+- Read of Drive 21-studio-tasks.json and 20-sdk-host-studio-plan.md
+- ssh -o ConnectTimeout=8 ufo ... : refused by classifier twice, NOT CHECKED
+
+Not run: cargo test --workspace, swift test, bindings/ts node tests (baseline test results NOT CHECKED; base checks were not in the brief's required commands).
