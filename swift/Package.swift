@@ -55,6 +55,9 @@ let package = Package(
     // AppKit overlay, ScreenCaptureKit frame provider and the demo that drives them (S06).
     .library(name: "MonioPickerUI", targets: ["MonioPickerUI"]),
     .executable(name: "monio-picker-demo", targets: ["MonioPickerDemo"]),
+    // Permission checks ported from Xross (PERM-1): free status reads, explicit requests, presentation, stale-grant identity. No UI.
+    .library(name: "MonioPermissionKit", targets: ["MonioPermissionKit"]),
+    .executable(name: "monio-permissions", targets: ["MonioPermissionsCLI"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -94,5 +97,8 @@ let package = Package(
     .target(name: "MonioPickerUI", dependencies: ["MonioPicker"]),
     .executableTarget(name: "MonioPickerDemo", dependencies: ["MonioPickerUI", "MonioPicker"], exclude: ["README.md"]),
     .testTarget(name: "MonioPickerUITests", dependencies: ["MonioPickerUI", "MonioPicker"]),
+    .target(name: "MonioPermissionKit", exclude: ["README.md"]),
+    .executableTarget(name: "MonioPermissionsCLI", dependencies: ["MonioPermissionKit"]),
+    .testTarget(name: "MonioPermissionKitTests", dependencies: ["MonioPermissionKit"]),
   ]
 )
