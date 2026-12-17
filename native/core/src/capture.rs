@@ -56,6 +56,7 @@ struct SubInner {
 
 #[derive(Default)]
 struct Entry {
+    id: u64,        // identity: a late start may only touch the entry it created
     starting: bool, // provider.start in flight (runs outside the hub lock)
     subs: Arc<Mutex<Vec<Arc<SubInner>>>>,
     capture: Option<Box<dyn Any + Send>>,
@@ -78,6 +79,8 @@ pub struct Hub {
     pub host_epoch: String,
     provider: Arc<dyn Provider>,
     st: Mutex<HubState>,
+    start_cv: std::sync::Condvar, // signalled whenever an in-flight start resolves
+    next_entry: AtomicU64,
     pub physical_captures_started: AtomicU64,
 }
 
@@ -117,6 +120,8 @@ impl Hub {
                 entries: HashMap::new(),
                 subs: HashMap::new(),
             }),
+            start_cv: std::sync::Condvar::new(),
+            next_entry: AtomicU64::new(1),
             physical_captures_started: AtomicU64::new(0),
         })
     }
@@ -147,6 +152,9 @@ impl Hub {
             }
         }
         st.subs.retain(|_, (k, _)| !dead.contains(k));
+        if !dead.is_empty() {
+            self.start_cv.notify_all();
+        }
         let gone: Vec<String> = st
             .refs
             .iter()
@@ -250,17 +258,26 @@ impl Hub {
             queue: LatestQueue::default(),
         });
         let k = key(&d.id, d.incarnation);
-        let (need_start, subs_arc) = {
+        let (need_start, subs_arc, my_entry) = {
             let mut st = self.st.lock().unwrap();
-            let entry = st.entries.entry(k.clone()).or_default();
-            let need = entry.capture.is_none() && !entry.starting;
+            // A joiner never gets a subscription on a start that may still fail: wait for it.
+            while st.entries.get(&k).is_some_and(|e| e.starting) {
+                st = self.start_cv.wait(st).unwrap();
+            }
+            let new_id = self.next_entry.fetch_add(1, Ordering::SeqCst);
+            let entry = st.entries.entry(k.clone()).or_insert_with(|| Entry {
+                id: new_id,
+                ..Default::default()
+            });
+            let need = entry.capture.is_none();
             if need {
                 entry.starting = true;
             }
+            let eid = entry.id;
             entry.subs.lock().unwrap().push(sub.clone());
             let subs = entry.subs.clone();
             st.subs.insert(sub.id.clone(), (k.clone(), sub.clone()));
-            (need, subs)
+            (need, subs, eid)
         };
         if need_start {
             // The slow platform start runs WITHOUT the hub lock (reads, EOF release and
@@ -293,30 +310,45 @@ impl Hub {
                     s.queue.push((meta, f.payload.clone()));
                 }
             });
-            match self.provider.start(&d.id, d.incarnation, sink) {
+            let started = self.provider.start(&d.id, d.incarnation, sink);
+            let mut st = self.st.lock().unwrap();
+            // Only touch the entry THIS call created; a successor with the same key is not ours.
+            let mine = st.entries.get(&k).is_some_and(|e| e.id == my_entry);
+            let out = match started {
+                Ok(guard) if mine => {
+                    let e = st.entries.get_mut(&k).unwrap();
+                    e.capture = Some(guard);
+                    e.starting = false;
+                    self.physical_captures_started
+                        .fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
                 Ok(guard) => {
-                    let mut st = self.st.lock().unwrap();
-                    match st.entries.get_mut(&k) {
-                        Some(e) => {
-                            e.capture = Some(guard);
-                            e.starting = false;
-                            self.physical_captures_started
-                                .fetch_add(1, Ordering::SeqCst);
-                        }
-                        None => drop(guard), // everyone left while we were starting
-                    }
+                    st.subs.remove(sub.id.as_str());
+                    sub.queue.close();
+                    drop(guard); // everyone left (or a successor exists) while we were starting
+                    Err(RpcError::new(
+                        ErrorCode::Stopped,
+                        "capture.subscribe",
+                        "subscription ended while the capture was starting",
+                    ))
                 }
                 Err(e) => {
-                    let mut st = self.st.lock().unwrap();
-                    if let Some(en) = st.entries.remove(&k) {
+                    if mine && let Some(en) = st.entries.remove(&k) {
                         for s in en.subs.lock().unwrap().iter() {
                             s.queue.close();
                         }
+                        st.subs.retain(|_, (ek, _)| *ek != k);
+                    } else {
+                        st.subs.remove(sub.id.as_str());
+                        sub.queue.close();
                     }
-                    st.subs.retain(|_, (ek, _)| *ek != k);
-                    return Err(e);
+                    Err(e)
                 }
-            }
+            };
+            drop(st);
+            self.start_cv.notify_all();
+            out?;
         }
         Ok(Subscription(sub))
     }
@@ -345,6 +377,7 @@ impl Hub {
             };
             if empty {
                 st.entries.remove(&k); // last reference releases the system capture
+                self.start_cv.notify_all();
             }
         }
         true

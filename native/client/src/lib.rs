@@ -88,9 +88,9 @@ impl Client {
         }
         Ok(v["result"].clone())
     }
-    /// Opens a session requesting the default preview capabilities.
+    /// Opens a read-only preview session (list, select, read pixels). Ask for `ui.act` explicitly.
     pub fn open_session(&mut self) -> Result<String, ClientError> {
-        self.open_session_with(&["metadata.list", "target.select", "screen.read", "ui.act"])
+        self.open_session_with(&["metadata.list", "target.select", "screen.read"])
     }
     pub fn open_session_with(&mut self, request: &[&str]) -> Result<String, ClientError> {
         let r = self.call(

@@ -358,3 +358,164 @@ fn def_auth_1_token_over_fd_means_no_token_file_and_client_checks_the_endpoint()
     std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
     drop(h);
 }
+
+// ---- final-gate review (round 1): subscribe/start races -------------------------------
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, channel};
+
+type SubJob = (
+    std::thread::JoinHandle<(Client, Result<String, ClientError>)>,
+    String,
+);
+
+enum Plan {
+    Immediate,
+    BlockOk(Receiver<()>),
+    BlockErr(Receiver<()>),
+}
+/// Provider whose Nth `start` follows a script, so races are deterministic.
+struct Gated {
+    inner: Arc<SyntheticProvider>,
+    plans: Mutex<VecDeque<Plan>>,
+}
+impl Provider for Gated {
+    fn name(&self) -> &'static str {
+        "synthetic"
+    }
+    fn is_simulated(&self) -> bool {
+        true
+    }
+    fn list(&self) -> Vec<SourceDesc> {
+        self.inner.list()
+    }
+    fn start(&self, id: &str, inc: u64, sink: Sink) -> Result<Box<dyn Any + Send>, RpcError> {
+        let plan = self
+            .plans
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Plan::Immediate);
+        match plan {
+            Plan::Immediate => self.inner.start(id, inc, sink),
+            Plan::BlockOk(rx) => {
+                let _ = rx.recv();
+                self.inner.start(id, inc, sink)
+            }
+            Plan::BlockErr(rx) => {
+                let _ = rx.recv();
+                Err(RpcError::new(
+                    ErrorCode::Busy,
+                    "capture.start",
+                    "scripted start failure",
+                ))
+            }
+        }
+    }
+}
+fn gated(tag: &str, plans: Vec<Plan>) -> (RunningHost, PathBuf) {
+    host(
+        tag,
+        Arc::new(Gated {
+            inner: lab(),
+            plans: Mutex::new(plans.into()),
+        }),
+    )
+}
+fn spawn_sub(d: &std::path::Path, name: &str) -> SubJob {
+    let mut c = Client::connect(d, name).unwrap();
+    let sid = c.open_session().unwrap();
+    let t = first_target(&mut c);
+    (
+        std::thread::spawn(move || {
+            let r = c.subscribe(&t, 60);
+            (c, r)
+        }),
+        sid,
+    )
+}
+
+#[test]
+fn start_late_failure_does_not_destroy_a_successor_entry() {
+    let (gate, rx) = channel::<()>();
+    let (h, d) = gated("late-fail", vec![Plan::BlockErr(rx), Plan::Immediate]);
+    let (x, xs) = spawn_sub(&d, "x");
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(h.stop_session(&xs)); // X leaves while its start is still in flight
+    let mut y = Client::connect(&d, "y").unwrap();
+    y.open_session().unwrap();
+    let ty = first_target(&mut y);
+    let sy = y.subscribe(&ty, 60).unwrap(); // successor entry, immediate start
+    gate.send(()).unwrap(); // X's start now fails late
+    let (_c, rx_) = x.join().unwrap();
+    assert!(rx_.is_err());
+    assert!(
+        parse_synthetic(&y.next_frame(&sy, 2000).unwrap().1).is_some(),
+        "Y still streams"
+    );
+    assert_eq!(h.hub.physical_captures_running(), 1);
+}
+
+#[test]
+fn start_late_success_does_not_replace_a_successor_capture() {
+    let (gate, rx) = channel::<()>();
+    let (h, d) = gated("late-ok", vec![Plan::BlockOk(rx), Plan::Immediate]);
+    let (x, xs) = spawn_sub(&d, "x");
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(h.stop_session(&xs));
+    let mut y = Client::connect(&d, "y").unwrap();
+    y.open_session().unwrap();
+    let ty = first_target(&mut y);
+    let sy = y.subscribe(&ty, 60).unwrap();
+    gate.send(()).unwrap();
+    let (_c, rx_) = x.join().unwrap();
+    assert_eq!(code(rx_.unwrap_err()), ErrorCode::Stopped);
+    assert!(
+        parse_synthetic(&y.next_frame(&sy, 2000).unwrap().1).is_some(),
+        "Y still streams"
+    );
+    assert_eq!(
+        h.hub.physical_captures_running(),
+        1,
+        "X's orphan capture was dropped"
+    );
+}
+
+#[test]
+fn joiner_during_failing_start_never_gets_a_dead_subscription() {
+    let (gate, rx) = channel::<()>();
+    let (h, d) = gated("joiner", vec![Plan::BlockErr(rx), Plan::Immediate]);
+    let (x, _xs) = spawn_sub(&d, "x");
+    std::thread::sleep(Duration::from_millis(150));
+    let (z, _zs) = spawn_sub(&d, "z"); // joins while X's start is in flight
+    std::thread::sleep(Duration::from_millis(150));
+    gate.send(()).unwrap();
+    let (_cx, rx_x) = x.join().unwrap();
+    let (mut cz, rz) = z.join().unwrap();
+    assert!(rx_x.is_err(), "the starter sees its own failure");
+    let sub = rz.expect("joiner retried and got a live subscription, not a dead one");
+    assert!(parse_synthetic(&cz.next_frame(&sub, 2000).unwrap().1).is_some());
+    assert_eq!(h.hub.physical_captures_running(), 1);
+}
+
+#[test]
+fn stop_racing_subscribe_leaves_no_capture_behind() {
+    let (gate, rx) = channel::<()>();
+    let (h, d) = gated("stop-race", vec![Plan::BlockOk(rx)]);
+    let (x, xs) = spawn_sub(&d, "x");
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(h.stop_session(&xs)); // host-side stop while subscribe is mid-start
+    gate.send(()).unwrap();
+    let (_c, r) = x.join().unwrap();
+    assert_eq!(code(r.unwrap_err()), ErrorCode::Stopped);
+    assert_eq!(h.hub.physical_captures_running(), 0);
+}
+
+#[test]
+fn token_shorter_than_32_bytes_is_refused() {
+    let d = dir("shorttok");
+    let mut cf = cfg(&d);
+    cf.token = Some(String::new());
+    assert!(start(cf, lab()).is_err());
+}

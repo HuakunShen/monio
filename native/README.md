@@ -17,9 +17,9 @@ Separate Cargo workspace; the root `monio` crate and `swift/MonioInput` are unto
 | M07 private host, auth, session lifecycle, EOF release, out-of-band stop | PASS on SIMULATED capture (`host/tests/lab.rs`, `defs.rs`) |
 | M03/M04 windows A/B/C, independent subscriptions, one physical capture per source, slow reader | PASS, SIMULATED |
 | M05 stale refs, incarnation reuse, generation/opId dedupe, session-bound refs | PASS, SIMULATED |
-| M06 permission check/explain | Rust synthetic probe: SIMULATED. Swift `MonioConsent` (read-only, never prompts): PASS (4 unit tests); real values on this Mac: all four probed capabilities `granted`, owner = the probe's own name |
-| M08 JS client (`bindings/ts`, pure TS, node and bun) | PASS, SIMULATED host (3 smoke tests) |
-| M09 clean consumer (`scripts/embed-clean.sh`) | PASS, SIMULATED: Rust and TS samples built/run from an empty dir against the packaged host. Host 0.75 MiB stripped; cold start to ready about 106 ms; numbers are from one machine, not a benchmark |
+| M06 permission check/explain | Rust synthetic probe: SIMULATED. Swift `MonioConsent` (read-only; never prompts by API choice using preflight calls only — the tests cannot observe prompts): 4 unit tests PASS; real values on this Mac: all four probed capabilities `granted`, owner = the probe's own name |
+| M08 JS client (`bindings/ts`, pure TS) | PASS on node; bun ran the same tests once, not in the package script. SIMULATED host (3 smoke tests) |
+| M09 clean consumer (`scripts/embed-clean.sh`) | PASS, SIMULATED: Rust and TS samples built/run from an empty dir against the packaged host. Host about 0.75 MiB stripped; cold start to ready 106-287 ms over two runs; single machine, not a benchmark |
 | Real ScreenCaptureKit single-window capture (`MonioWindowStream`) | First run PASS: 24 frames, 320x268, from our own fixture window A (probe launched from this session). Colour check FAIL then (fixture drew with a layer colour; fixed to `draw`). Re-run after the fix BLOCKED: a macOS dialog was pending, nothing was clicked on the user's behalf |
 | M02 TCC identity A/B/C (in-process vs bare helper vs signed Host.app) | BLOCKED: needs a signed app and the user's grants. Data point so far: an unsigned CLI launched from this session reported `granted` for Screen Recording and Accessibility, i.e. it appears attributed to the launching app, not to itself (not yet proven) |
 | Data channel for large frames, recording, audio, input, Windows/Linux | not started |
@@ -53,3 +53,21 @@ DEF-r2-1 a full op cache (256) is terminal for the session (evict completed entr
 DEF-r2-2 shutdown can lag up to the blocked read's timeout (close hub queues at shutdown);
 DEF-r2-3 `reap()` calls `provider.list()` on every resolve (cache or event before a real provider);
 DEF-r2-4 `Session.approved` keeps reaped refs (bounded by incarnation churn).
+
+## Final-gate review (Fable 5.2, fresh reviewer, 2026-12-17)
+
+Must-fix, now fixed with deterministic race tests (`host/tests/defs.rs`, `Gated` provider):
+a late-returning `provider.start` could overwrite or destroy a successor entry (entries now carry an identity and only the creating call may install or roll back);
+a joiner during a failing start got a dead subscription (joiners now wait for the start result and retry as starter);
+a stop racing a subscribe could leave a capture running (re-check of the write gate after `subscribe`).
+Also done: TS abort-listener leak, malformed-frame guard, TS endpoint owner/mode check, read-only default capabilities in both clients
+(`ui.act` must be requested explicitly), token length check in `start()`, `embed-clean.sh` ready timeout and no hardcoded temp dir.
+
+Open (CAN-DEFER, close before a real provider/input is wired):
+DEF-stop-sticky after a host-side stop the client can reopen a session (needs per-session approval, DEF-authz-2b);
+DEF-conn-9 one sleeping watchdog thread per connection (use a single deadline watcher);
+DEF-fd-1 `--token-fd` read has no timeout and the CLI fd path is untested;
+DEF-ts-3 `connect` does not pass its AbortSignal to hello; an aborted `capture.next` still consumes the host frame;
+DEF-swift-1 `MonioWindowStream` mutable state is not fully locked and `didStopWithError` is not surfaced;
+DEF-swift-2 stream size is in points, and only `.complete` frames are forwarded so a static window will read stale;
+DEF-consent-1 `owner` reports the checking process although attribution is unproven; `input.observe` should use `CGPreflightListenEventAccess`.

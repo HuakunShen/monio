@@ -180,7 +180,8 @@ fn slow_reader_gets_newest_frame_and_does_not_block_a_fast_reader() {
 fn closed_and_reused_window_is_stale_with_no_pixels() {
     let (_h, p, d) = host("stale", Approve::All);
     let mut c = Client::connect(&d, "t").unwrap();
-    c.open_session().unwrap();
+    c.open_session_with(&["metadata.list", "target.select", "screen.read", "ui.act"])
+        .unwrap();
     let t = target(&mut c, "Window A");
     let s = c.subscribe(&t, 30).unwrap();
     frame(&mut c, &s);
@@ -301,7 +302,8 @@ fn second_host_refused_and_dead_socket_reclaimed() {
 fn stop_closes_write_gate_and_dedupes_ops() {
     let (_h, _p, d) = host("stop", Approve::All);
     let mut c = Client::connect(&d, "t").unwrap();
-    c.open_session().unwrap();
+    c.open_session_with(&["metadata.list", "target.select", "screen.read", "ui.act"])
+        .unwrap();
     let t = target(&mut c, "Window A");
     let a = json!({"opId":"op1","target":t.0,"generation":1,"color":"blue"});
     let r1 = c.call("action.commit", a.clone()).unwrap();
@@ -416,7 +418,8 @@ fn shutdown_ends_live_sessions_and_captures() {
 fn oversize_request_id_and_op_cache_are_bounded() {
     let (_h, _p, d) = host("bound", Approve::All);
     let mut c = Client::connect(&d, "t").unwrap();
-    c.open_session().unwrap();
+    c.open_session_with(&["metadata.list", "target.select", "ui.act"])
+        .unwrap();
     let t = target(&mut c, "Window A");
     for i in 0..256 {
         c.call(

@@ -5,7 +5,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/Volumes/Portable2TB/build/monio-native-target}"
-WORK="$(mktemp -d /Users/hk/.xross-tmp/embed.XXXXXX)"   # short path: unix socket limit
+WORK="$(mktemp -d "${EMBED_TMP:-${TMPDIR:-/tmp}}/embed.XXXXXX")"   # keep this path short: unix socket limit
 trap 'kill ${HOST_PID:-0} 2>/dev/null || true; rm -rf "$WORK"' EXIT
 
 (cd "$ROOT/native" && cargo build --release -p monio-native-host 2>&1 | tail -1)
@@ -59,7 +59,8 @@ RT="$WORK/rt"
 t0=$(python3 -c 'import time;print(time.time())')
 "$PKG/bin/monio-host" --runtime-dir "$RT" --synthetic --approve all --grant screen.read,ui.act 2> "$WORK/host.err" &
 HOST_PID=$!
-until grep -q ready "$WORK/host.err" 2>/dev/null; do sleep 0.01; done
+for _ in $(seq 1 500); do grep -q ready "$WORK/host.err" 2>/dev/null && break; sleep 0.01; done
+grep -q ready "$WORK/host.err" || { echo "host did not become ready"; cat "$WORK/host.err"; exit 1; }
 t1=$(python3 -c 'import time;print(time.time())')
 
 echo "== TS sample (node $(node --version))"

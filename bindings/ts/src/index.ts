@@ -56,6 +56,7 @@ export class MonioClient implements AsyncDisposable {
 
   /** Connect with the token file in runtimeDir (same-user filesystem access; see DEF-auth-1). */
   static async connect(opts: { runtimeDir: string; name?: string; signal?: AbortSignal }): Promise<MonioClient> {
+    assertPrivateEndpoint(opts.runtimeDir);
     const token = fs.readFileSync(path.join(opts.runtimeDir, "host.token"), "utf8");
     const sock = net.createConnection(path.join(opts.runtimeDir, "host.sock"));
     await new Promise<void>((res, rej) => {
@@ -78,13 +79,16 @@ export class MonioClient implements AsyncDisposable {
       const n = this.#buf.readUInt32BE(0);
       if (n === 0 || n > MAX_FRAME) { this.#failAll(new Error("illegal frame length")); this.#sock.destroy(); return; }
       if (this.#buf.length < 4 + n) return;
-      const msg = JSON.parse(this.#buf.subarray(4, 4 + n).toString("utf8"));
+      let msg: any;
+      try { msg = JSON.parse(this.#buf.subarray(4, 4 + n).toString("utf8")); }
+      catch { this.#failAll(new Error("malformed frame")); this.#sock.destroy(); return; }
       this.#buf = this.#buf.subarray(4 + n);
       const p = this.#pending.get(String(msg.id));
       if (!p) continue; // late reply to an aborted call
       this.#pending.delete(String(msg.id));
       if (msg.error) {
         const e = msg.error.data;
+        if (!e || typeof e.code !== "string") { p.reject(new Error(`malformed error: ${JSON.stringify(msg.error)}`)); continue; }
         p.reject(new MonioError(e.code, e.stage, e.message, e.retryable, e.nextAction ?? null, e.correlationId, e.effect));
       } else p.resolve(msg.result);
     }
@@ -105,15 +109,18 @@ export class MonioClient implements AsyncDisposable {
     const head = Buffer.alloc(4);
     head.writeUInt32BE(body.length);
     return new Promise<T>((resolve, reject) => {
-      this.#pending.set(id, { resolve, reject });
-      signal?.addEventListener("abort", () => {
-        if (this.#pending.delete(id)) reject(signal.reason);
-      }, { once: true });
+      const onAbort = () => { if (this.#pending.delete(id)) reject(signal!.reason); };
+      // Remove the listener when the call settles, or long iterations leak one per read.
+      this.#pending.set(id, {
+        resolve: (v) => { signal?.removeEventListener("abort", onAbort); resolve(v); },
+        reject: (e) => { signal?.removeEventListener("abort", onAbort); reject(e); },
+      });
+      signal?.addEventListener("abort", onAbort, { once: true });
       this.#sock.write(Buffer.concat([head, body]));
     });
   }
 
-  async openSession(request: string[] = ["metadata.list", "target.select", "screen.read", "ui.act"]): Promise<string> {
+  async openSession(request: string[] = ["metadata.list", "target.select", "screen.read"]): Promise<string> {
     return (await this.call("session.open", { purpose: "preview", request })).session;
   }
   async targets(): Promise<TargetInfo[]> { return (await this.call("targets.list")).targets; }
@@ -162,4 +169,14 @@ export class Subscription implements AsyncIterable<Frame>, AsyncDisposable {
     await this.c.call("capture.unsubscribe", { subscription: this.id }).catch(() => {});
   }
   async [Symbol.asyncDispose]() { await this.dispose(); }
+}
+
+/** Refuse to send the token to an impostor: private dir and socket owned by us (as the Rust client does). */
+function assertPrivateEndpoint(dir: string) {
+  const me = process.getuid?.();
+  const d = fs.lstatSync(dir);
+  const sock = fs.lstatSync(path.join(dir, "host.sock"));
+  const bad = (m: string) => new Error(`untrusted host endpoint: ${m}`);
+  if (d.isSymbolicLink() || !d.isDirectory() || d.uid !== me || (d.mode & 0o077) !== 0) throw bad("runtime dir must be a private directory owned by the current user");
+  if (sock.isSymbolicLink() || sock.uid !== me || (sock.mode & 0o077) !== 0) throw bad("socket must be owned by the current user and private");
 }

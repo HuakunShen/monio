@@ -169,6 +169,12 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
         // We hold the lock, so any leftover socket is dead by construction.
         std::fs::remove_file(&socket)?;
     }
+    if cfg.token.as_ref().is_some_and(|t| t.len() < 32) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "token must be at least 32 bytes",
+        ));
+    }
     let token = cfg.token.clone().unwrap_or_else(|| random_hex(32));
     let write_token_file = cfg.token.is_none();
     let token_path = cfg.runtime_dir.join("host.token");
@@ -298,7 +304,8 @@ fn reply(c: &mut UnixStream, id: &Value, r: Result<Value, RpcError>) -> bool {
     wire::write_frame(c, &b).is_ok()
 }
 
-/// Close the write gate, bump the generation, release captures. Idempotent; never blocks.
+/// Close the write gate and release captures (stop is terminal for this session; the
+/// generation counter is bumped by the `session.stop` handler). Idempotent; never blocks.
 fn stop_now(sh: &Arc<Shared>, s: &Arc<Session>) {
     s.writable.store(false, Ordering::SeqCst);
     s.released
@@ -608,6 +615,15 @@ fn dispatch(
             }
             let fps = p.get("maxFps").and_then(Value::as_u64).unwrap_or(30) as u32;
             let sub = sh.hub.subscribe(&s.id, &r, fps)?;
+            // A stop that raced this subscribe must not leave a capture behind for a stopped session.
+            if !s.writable.load(Ordering::SeqCst) {
+                sh.hub.unsubscribe(sub.id());
+                return Err(RpcError::new(
+                    ErrorCode::Stopped,
+                    "capture.subscribe",
+                    "session stopped",
+                ));
+            }
             Ok(
                 json!({"subscription": sub.id(), "streamEpoch": sub.stream_epoch(), "queueLimit": 1, "delivery": "latest"}),
             )
