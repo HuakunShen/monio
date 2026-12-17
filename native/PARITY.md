@@ -23,3 +23,33 @@ The bridge is only a loopback HTTP+WebSocket server plus a browser-source page, 
 1. Merge `feat/native-host`; keep the SIMULATED tests green on that OS.
 2. P1 (host runs, same protocol, same tests) then P2 (one real window) then P5 (permission refusal), then P3, P4, then P7, then P8, P9, P11.
 3. Each step ends with a test run on the real OS and a line here with the result (real or SIMULATED).
+
+## CUA parity and Xross needs: gap table (2026-12-17)
+
+"Today" is what `monio-host` serves now, read from `host/src/server.rs` (methods: `session.*`, `targets.list/pick`, frame subscribe, `audio.subscribe/unsubscribe`, `permissions.check`) and `core/src`. Xross ids are from `xross-dev/docs/product/FEATURES.md`. Plan: each group below is one selectable capability (cargo feature + host grant + MCP tool group), see the design doc in Drive (`19-embedding-and-trimming-design.md`, in progress).
+
+What CUA calls "recording" is two different things; do not mix them: (1) trajectory recording = per-turn folders of action, screenshot and accessibility tree written while an agent works, for debugging and audit (CUA deprecated its replay); (2) Xross XRS-26 "recording" = screen/audio video capture to a file. We need (2) as a consumer of MediaHub; (1) only if Xross computer use (XRS-48, FC-74) wants an audit trail.
+
+| # | CUA feature | monio today | Xross needs it? | Plan (group) |
+|---|---|---|---|---|
+| G1 | List apps and windows (pid, window id, geometry, on-screen) | `targets.list` lists only approved capture targets | yes: XRS-25 single-window control, FC-39 | `desktop.list` |
+| G2 | Accessibility tree of a window with element tokens, snapshots, stale-token refusal (`get_window_state`) | none | yes: XRS-48, FC-74 computer use | `desktop.ax` per OS: macOS AX, Windows UIA, Linux AT-SPI |
+| G3 | Click, double/right click, drag, scroll by element or pixel, background (no raise, no real pointer) | none in the host (the Rust library has global foreground simulate only) | yes: XRS-5 remote input, XRS-25, FC-40 | `desktop.input` background first, foreground fallback, refusal when an OS cannot (Wayland) |
+| G4 | Type text, key, hotkey, set value | none in the host | yes: same as G3 | `desktop.input` |
+| G5 | Delivery ladder and effect verification (`confirmed`/`unverifiable`, escalation hint) | none | yes: computer use must know if an action landed | part of G2/G3 result schema |
+| G6 | Application menu invocation | none | later (XRS-48 nice to have) | `desktop.menu`, defer |
+| G7 | Display screenshot (`get_desktop_state`) and zoom | window frames only; no display capture verified | yes: XRS-26 screenshot, FC-39 screen share | `capture.display` |
+| G8 | Agent cursor overlay | cursor-motion crate and a cursor tool exist on the Linux branch (not merged) | optional: XRS-48 live preview | `desktop.cursor`, optional |
+| G9 | Trajectory recording (see above) | none | maybe: audit for FC-74 | `audit.trajectory`, optional |
+| G10 | Video/audio recording to file | none (MediaHub could feed an encoder) | yes: XRS-26 | `record.file` as MediaHub consumer; only started by an explicit call |
+| G11 | Session labels, batching (`run_steps`, `run_script`) | sessions yes; no batching | later | `batch`, defer |
+| G12 | Permission check and grant flow (`permissions grant`) | `permissions.check` only | yes: first-run for any embedder | headless `permissions grant` command, per OS |
+| G13 | Browser tools over CDP | none | not required; interoperate with cua-driver if wanted | out of scope, document interop |
+| G14 | Global input hook, grab and simulate (monio's original library) | in the Rust library, not exposed by the host | yes: XRS-34 CrossFlow, FC-36 | `input.hook` / `input.inject`, strict grants, never in the default profile |
+| G15 | Audio capture of system output; output routing | system audio capture on macOS; no routing | XRS-15 remote audio routing (Could) | capture exists; routing later |
+| G16 | Encoding for remote screen/audio streams (H.264/Opus) | none (frames are JPEG/PCM) | yes: FC-39, FC-46 | `encode` group, per-OS hardware where available |
+| G17 | Scrolling capture | none | XRS-26 (Idea) | later |
+| G18 | Camera, microphone | done (macOS) | not an Xross feature in the inventory; keep as optional group | `capture.camera`, `capture.mic` |
+| G19 | Clipboard, files, shelf | not monio | Xross has its own | out of scope |
+
+Priority for Xross (decided here, no owner question needed): G1, G3, G4, G5 together with G2 first (single-window control and computer use depend on them), then G7 and G10 (screenshot, recording), then G14 (CrossFlow), G16 (streaming), G12 in parallel with all of them. Windows and Linux get the same group names; an OS that cannot offer a group returns a typed refusal.
