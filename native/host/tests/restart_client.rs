@@ -1,6 +1,7 @@
 //! Rust client and `HostHandle` across a restart (goal item C): `restart()` emits `Restarted` once, and a client
 //! connected before it fails every later call with the typed `stopped` + `hostRestarted` (not a generic I/O error)
 //! and never reaches the new host. REAL host children (SIMULATED provider).
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #[path = "restart_support/mod.rs"]
 mod support;
 

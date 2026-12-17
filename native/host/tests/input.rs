@@ -1,3 +1,4 @@
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #![cfg(feature = "input-control")]
 //! Group `input-control`: `input.act` and the MCP input tools. All runs use the SIMULATED providers (synthetic
 //! capture sources, fixture trees, `SyntheticInput`: window B stands for an app that ignores background pixel

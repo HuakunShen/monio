@@ -1,3 +1,5 @@
+use crate::options::HostOptions;
+use crate::transport::{self, Listener, Stream};
 use monio_native_core::capture::{Hub, Provider};
 use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_core::permissions::{PermissionProbe, SyntheticProbe};
@@ -5,9 +7,7 @@ use monio_native_core::protocol::*;
 use monio_native_core::wire::{self, MAX_FRAME};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,12 +16,14 @@ const MAX_CONNECTIONS: usize = 32;
 const MAX_SUBS: usize = 8;
 const MAX_ID_LEN: usize = 64;
 const MAX_OPS: usize = 256;
+#[cfg_attr(windows, allow(dead_code))]
 const MAX_TICKETS: usize = 64;
+#[cfg_attr(windows, allow(dead_code))]
 const MAX_DATA_PER_SESSION: usize = 4;
 /// Hard cap for one raw data-channel frame; a larger one is dropped (the reader gets an error header).
+#[cfg_attr(windows, allow(dead_code))]
 const MAX_DATA_FRAME: usize = 64 * 1024 * 1024;
 const STALE_AFTER_MS: u64 = 2000;
-const MAX_SOCKET_PATH: usize = 100; // sun_path is ~104 bytes
 
 /// Stand-in for the host's local consent UI. Default is deny-all (no pixels).
 #[derive(Clone, Debug)]
@@ -292,7 +294,7 @@ pub struct RunningHost {
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
-    _lock: std::fs::File, // exclusive flock held for the host's lifetime
+    _lock: transport::Lock, // exclusive lock held for the host's lifetime
 }
 impl RunningHost {
     /// Host-side hard stop of one session; does not wait for the client or any blocked read.
@@ -327,7 +329,7 @@ impl RunningHost {
         #[cfg(any(feature = "input-hook", feature = "input-inject"))]
         self.shared.hook.host_exit();
         self.stop.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.socket); // unblock accept
+        transport::wake_listener(&self._lock, &self.socket); // unblock accept
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -365,11 +367,11 @@ struct Session {
     lease_until: Mutex<std::time::Instant>,
     hard_until: std::time::Instant, // a lease can be renewed, never past this
     /// Attached data connections; closed when the session stops.
-    data_streams: Mutex<Vec<(u64, UnixStream)>>,
+    data_streams: Mutex<Vec<(u64, Stream)>>,
 }
 
 struct Shared {
-    streams: Mutex<HashMap<u64, UnixStream>>,
+    streams: Mutex<HashMap<u64, Stream>>,
     next_conn: AtomicU64,
     hub: Arc<Hub>,
     token: String,
@@ -377,7 +379,7 @@ struct Shared {
     host_caps: Vec<String>,
     preauth: Duration,
     /// Pre-auth deadlines watched by ONE thread: (deadline, stream, authed flag).
-    deadlines: Mutex<Vec<(std::time::Instant, UnixStream, Arc<AtomicBool>)>>,
+    deadlines: Mutex<Vec<(std::time::Instant, Stream, Arc<AtomicBool>)>>,
     lease: Duration,
     policy: Option<SessionPolicy>,
     require_challenge: bool,
@@ -385,6 +387,8 @@ struct Shared {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// One-time data-channel tickets: ticket -> (session id, subscription id, expiry).
     tickets: Mutex<HashMap<String, (String, String, std::time::Instant)>>,
+    #[cfg(all(windows, test))]
+    test_bypass_data_gate_nc: AtomicBool,
     probe: Box<dyn PermissionProbe>,
     conns: AtomicU64,
     counters: Mutex<HashMap<(String, String), u64>>, // simulated fixture state
@@ -414,30 +418,35 @@ struct Shared {
     hook: crate::input_hook::InputHookHost,
 }
 
-fn secure_dir(p: &Path) -> std::io::Result<()> {
-    if !p.exists() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(p)?;
-    }
-    let md = std::fs::symlink_metadata(p)?;
-    if md.file_type().is_symlink() || !md.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "runtime dir is not a plain directory",
-        ));
-    }
-    if unsafe { libc::geteuid() } != std::os::unix::fs::MetadataExt::uid(&md) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "runtime dir owned by another user",
-        ));
-    }
-    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))
+#[cfg(not(windows))]
+const fn data_channel_disabled_on_windows(_sh: &Shared) -> bool {
+    false
 }
 
+#[cfg(all(windows, not(test)))]
+#[allow(dead_code)]
+const fn data_channel_disabled_on_windows(_sh: &Shared) -> bool {
+    true
+}
+
+#[cfg(all(windows, test))]
+fn data_channel_disabled_on_windows(sh: &Shared) -> bool {
+    !sh.test_bypass_data_gate_nc.load(Ordering::SeqCst)
+}
+
+/// Starts a host with default settings.
 pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<RunningHost> {
+    start_with(cfg, provider, DesktopBackends::default())
+}
+
+/// `start` with explicit [`HostOptions`] (Windows-branch API; the options are empty today and map to the default
+/// desktop backends). Merge note I-1: the macOS `start_with` takes [`DesktopBackends`], so this one has its own name.
+pub fn start_with_options(
+    cfg: HostConfig,
+    provider: Arc<dyn Provider>,
+    opts: HostOptions,
+) -> std::io::Result<RunningHost> {
+    let HostOptions {} = opts; // exhaustive: a new field does not compile until it is handled here
     start_with(cfg, provider, DesktopBackends::default())
 }
 
@@ -447,34 +456,7 @@ pub fn start_with(
     provider: Arc<dyn Provider>,
     desktop: DesktopBackends,
 ) -> std::io::Result<RunningHost> {
-    secure_dir(&cfg.runtime_dir)?;
-    let socket = cfg.runtime_dir.join("host.sock");
-    if socket.as_os_str().len() > MAX_SOCKET_PATH {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "socket path too long",
-        ));
-    }
-    // Exclusive lifetime lock: only the holder may reclaim, bind, or unlink.
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(cfg.runtime_dir.join("host.lock"))?;
-    {
-        use std::os::fd::AsRawFd;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AddrInUse,
-                "a host is already running here",
-            ));
-        }
-    }
-    if socket.exists() {
-        // We hold the lock, so any leftover socket is dead by construction.
-        std::fs::remove_file(&socket)?;
-    }
+    let (socket, mut lock) = transport::prepare_endpoint(&cfg.runtime_dir)?;
     if cfg.token.as_ref().is_some_and(|t| t.len() < 32) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -484,20 +466,10 @@ pub fn start_with(
     let token = cfg.token.clone().unwrap_or_else(|| random_hex(32));
     let write_token_file = cfg.token.is_none();
     let token_path = cfg.runtime_dir.join("host.token");
-    let listener = UnixListener::bind(&socket)?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let listener: Listener = transport::bind_listener(&mut lock, &socket)?;
     if write_token_file {
         // Publish the token only after a successful bind, atomically.
-        use std::io::Write;
-        let tmp = cfg.runtime_dir.join("host.token.tmp");
-        let _ = std::fs::remove_file(&tmp);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(token.as_bytes())?;
-        std::fs::rename(&tmp, &token_path)?;
+        transport::write_token_file(&cfg.runtime_dir, &token_path, &token)?;
     }
     let hub = Hub::new(provider);
     #[cfg(feature = "trajectory")]
@@ -518,6 +490,8 @@ pub fn start_with(
         policy: cfg.session_policy,
         deadlines: Mutex::new(Vec::new()),
         tickets: Mutex::new(HashMap::new()),
+        #[cfg(all(windows, test))]
+        test_bypass_data_gate_nc: AtomicBool::new(false),
         require_challenge: cfg.require_challenge,
         peer_requirement: cfg.peer_requirement,
         lease: Duration::from_millis(if cfg.lease_ms == 0 {
@@ -594,37 +568,16 @@ pub fn start_with(
             }
         });
     }
+    let socket_for_accept = socket.clone();
+    let token_for_accept = token_path.clone();
     let thread = std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            if stop2.load(Ordering::SeqCst) {
-                break;
-            }
-            let Ok(c) = conn else {
-                std::thread::sleep(Duration::from_millis(10)); // e.g. EMFILE: do not spin
-                continue;
-            };
-            if shared.conns.fetch_add(1, Ordering::SeqCst) as usize >= MAX_CONNECTIONS {
-                shared.conns.fetch_sub(1, Ordering::SeqCst);
-                continue; // drop: over the global limit
-            }
-            let sh = shared.clone();
-            let cid = sh.next_conn.fetch_add(1, Ordering::SeqCst);
-            match c.try_clone() {
-                Ok(clone) => {
-                    sh.streams.lock().unwrap().insert(cid, clone);
-                }
-                Err(_) => {
-                    sh.conns.fetch_sub(1, Ordering::SeqCst);
-                    continue; // unregistered connections could not be closed at shutdown
-                }
-            }
-            std::thread::spawn(move || {
-                // A panic must not leak the slot, stream registration, or session.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(&sh, c)));
-                sh.streams.lock().unwrap().remove(&cid);
-                sh.conns.fetch_sub(1, Ordering::SeqCst);
-            });
-        }
+        accept_loop(
+            listener.incoming(),
+            shared,
+            stop2,
+            socket_for_accept,
+            token_for_accept,
+        );
     });
     Ok(RunningHost {
         socket,
@@ -637,34 +590,64 @@ pub fn start_with(
     })
 }
 
-fn peer_uid(s: &UnixStream) -> Option<u32> {
-    use std::os::fd::AsRawFd;
-    #[cfg(target_os = "macos")]
-    unsafe {
-        let (mut u, mut g) = (0, 0);
-        (libc::getpeereid(s.as_raw_fd(), &mut u, &mut g) == 0).then_some(u)
-    }
-    #[cfg(target_os = "linux")]
-    unsafe {
-        let mut c: libc::ucred = std::mem::zeroed();
-        let mut l = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        (libc::getsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut c as *mut _ as *mut _,
-            &mut l,
-        ) == 0)
-            .then_some(c.uid)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = s;
-        None
+fn accept_loop<I>(
+    incoming: I,
+    shared: Arc<Shared>,
+    stop2: Arc<AtomicBool>,
+    #[cfg_attr(not(windows), allow(unused_variables))] socket_for_accept: PathBuf,
+    #[cfg_attr(not(windows), allow(unused_variables))] token_for_accept: PathBuf,
+) where
+    I: Iterator<Item = std::io::Result<Stream>>,
+{
+    for conn in incoming {
+        if stop2.load(Ordering::SeqCst) {
+            break;
+        }
+        let c = match conn {
+            Ok(c) => c,
+            #[cfg(windows)]
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
+                // Terminal Windows pool listener failure (e.g. pool thread panicked or stopped):
+                // stop the host immediately so endpoint/token do not outlive the listener.
+                if !stop2.swap(true, Ordering::SeqCst) {
+                    for st in shared.streams.lock().unwrap().values() {
+                        let _ = st.shutdown(std::net::Shutdown::Both);
+                    }
+                    let _ = std::fs::remove_file(&socket_for_accept);
+                    let _ = std::fs::remove_file(&token_for_accept);
+                }
+                break;
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(10)); // e.g. EMFILE / Unix ECONNABORTED: do not spin
+                continue;
+            }
+        };
+        if shared.conns.fetch_add(1, Ordering::SeqCst) as usize >= MAX_CONNECTIONS {
+            shared.conns.fetch_sub(1, Ordering::SeqCst);
+            continue; // drop: over the global limit
+        }
+        let sh = shared.clone();
+        let cid = sh.next_conn.fetch_add(1, Ordering::SeqCst);
+        match c.try_clone() {
+            Ok(clone) => {
+                sh.streams.lock().unwrap().insert(cid, clone);
+            }
+            Err(_) => {
+                sh.conns.fetch_sub(1, Ordering::SeqCst);
+                continue; // unregistered connections could not be closed at shutdown
+            }
+        }
+        std::thread::spawn(move || {
+            // A panic must not leak the slot, stream registration, or session.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(&sh, c)));
+            sh.streams.lock().unwrap().remove(&cid);
+            sh.conns.fetch_sub(1, Ordering::SeqCst);
+        });
     }
 }
 
-fn reply(c: &mut UnixStream, id: &Value, r: Result<Value, RpcError>) -> bool {
+fn reply(c: &mut Stream, id: &Value, r: Result<Value, RpcError>) -> bool {
     let body = match r {
         Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
         Err(e) => json!({"jsonrpc":"2.0","id":id,"error":e.to_json()}),
@@ -719,8 +702,10 @@ struct Req {
     params: Value,
 }
 
-fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
-    if peer_uid(&c) != Some(unsafe { libc::geteuid() }) {
+fn handle(sh: &Arc<Shared>, mut c: Stream) {
+    // One absolute deadline covers admission and hello.
+    let due = std::time::Instant::now() + sh.preauth;
+    if !transport::admit(&mut c, due) {
         return;
     }
     if !crate::peer::peer_allowed(&c, sh.peer_requirement.as_deref()) {
@@ -733,11 +718,10 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
     if let Ok(c2) = c.try_clone() {
         // Total (not per-read) deadline for hello, so a byte-per-9s client cannot hold a slot.
         // One watcher thread serves every connection (no thread per connection).
-        sh.deadlines.lock().unwrap().push((
-            std::time::Instant::now() + sh.preauth,
-            c2,
-            authed_flag.clone(),
-        ));
+        sh.deadlines
+            .lock()
+            .unwrap()
+            .push((due, c2, authed_flag.clone()));
     }
     // Reader thread: parses requests and handles session.stop OUT OF BAND, so a stop
     // is never queued behind a blocked read on this connection.
@@ -852,13 +836,23 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
 
 /// Data connection: a JSON header frame, then exactly `len` raw bytes, per request. Pull model, so a slow
 /// reader never queues frames (the hub already keeps only the latest) and never touches the control channel.
-fn serve_data(sh: &Arc<Shared>, c: &mut UnixStream, id: &Value, p: &Value, authed: &AtomicBool) {
-    let fail = |c: &mut UnixStream, e: RpcError| {
+fn serve_data(sh: &Arc<Shared>, c: &mut Stream, id: &Value, p: &Value, authed: &AtomicBool) {
+    let fail = |c: &mut Stream, e: RpcError| {
         let _ = wire::write_frame(
             c,
             &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"error":e.to_json()})).unwrap(),
         );
     };
+    if data_channel_disabled_on_windows(sh) {
+        return fail(
+            c,
+            RpcError::new(
+                ErrorCode::Unsupported,
+                "data.attach",
+                "data channel requires W-S5b process-bound tickets on Windows",
+            ),
+        );
+    }
     let bad = || RpcError::new(ErrorCode::NotAuthorized, "data.attach", "bad ticket");
     let Some(ticket) = p.get("ticket").and_then(Value::as_str) else {
         return fail(c, bad());
@@ -1090,6 +1084,7 @@ fn read_checked(
 
 #[cfg(feature = "audio")]
 /// Next audio chunk of this subscriber's FIFO (waits up to `timeout_ms`, max 10 s). Stop wins.
+#[cfg_attr(windows, allow(dead_code))]
 fn audio_read_checked(
     sh: &Arc<Shared>,
     s: &Arc<Session>,
@@ -1498,6 +1493,13 @@ fn dispatch(
         "capture.dataChannel" => {
             let s = need_session(session)?;
             require(&s, "screen.read", "capture.dataChannel")?;
+            if data_channel_disabled_on_windows(sh) {
+                return Err(RpcError::new(
+                    ErrorCode::Unsupported,
+                    "capture.dataChannel",
+                    "data channel requires W-S5b process-bound tickets on Windows",
+                ));
+            }
             let sid = param(&p, "subscription")?;
             if sh.hub.session_of(sid).as_deref() != Some(&s.id)
                 || !s.writable.load(Ordering::SeqCst)
@@ -1565,6 +1567,13 @@ fn dispatch(
         "audio.dataChannel" => {
             let s = need_session(session)?;
             require(&s, "audio.system", "audio.dataChannel")?;
+            if data_channel_disabled_on_windows(sh) {
+                return Err(RpcError::new(
+                    ErrorCode::Unsupported,
+                    "audio.dataChannel",
+                    "data channel requires W-S5b process-bound tickets on Windows",
+                ));
+            }
             let sid = param(&p, "subscription")?;
             if sh.hub.audio.session_of(sid).as_deref() != Some(&s.id)
                 || !s.writable.load(Ordering::SeqCst)
@@ -2351,12 +2360,509 @@ mod tests {
     use super::*;
     #[test]
     fn oversize_reply_becomes_resource_limit_not_a_dropped_connection() {
-        let (mut a, mut b) = UnixStream::pair().unwrap();
+        let (mut a, mut b) = transport::test_pair().unwrap();
         let big = json!({"x": "y".repeat(MAX_FRAME)});
         assert!(reply(&mut a, &json!("1"), Ok(big)));
         let raw = wire::read_frame(&mut b).unwrap().unwrap();
         let v: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(v["error"]["data"]["code"], "resourceLimit");
         assert_eq!(v["id"], "1");
+    }
+
+    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[test]
+    fn windows_running_host_stops_when_accept_returns_connection_aborted() {
+        let rt = std::env::temp_dir().join(format!("monio-srv-ca-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&rt);
+        let h = start(
+            HostConfig {
+                runtime_dir: rt.clone(),
+                approve: Approve::All,
+                granted_capabilities: vec!["screen.read".into()],
+                token: None,
+                preauth_ms: 0,
+                lease_ms: 0,
+                session_policy: None,
+                require_challenge: true,
+                peer_requirement: None,
+            },
+            monio_native_core::capture::SyntheticProvider::lab(Duration::from_millis(5)),
+        )
+        .unwrap();
+
+        let mut c = monio_native_client::Client::connect(&rt, "srv-ca").unwrap();
+        c.open_session().unwrap();
+        assert!(rt.join("host.endpoint").exists());
+        assert!(rt.join("host.token").exists());
+
+        let core_ref = match &h._lock.0 {
+            transport::LockKind::Win(w) => w.pool_lock.as_ref().unwrap().core().clone(),
+            _ => unreachable!(),
+        };
+        // Trigger ConnectionAborted in accept() while RunningHost is still held.
+        core_ref.set_test_panic_while_running(true);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while (rt.join("host.endpoint").exists() || rt.join("host.token").exists())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !rt.join("host.endpoint").exists(),
+            "host.endpoint must be removed when accept returns ConnectionAborted"
+        );
+        assert!(
+            !rt.join("host.token").exists(),
+            "host.token must be removed when accept returns ConnectionAborted"
+        );
+        assert!(c.targets().is_err(), "active client stream must close");
+        assert_eq!(core_ref.open_handle_count(), 48);
+
+        h.shutdown();
+        assert_eq!(core_ref.open_handle_count(), 0);
+        let _ = std::fs::remove_dir_all(&rt);
+    }
+
+    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[test]
+    fn windows_running_host_shutdown_is_bounded_when_pool_thread_stalls() {
+        let rt = std::env::temp_dir().join(format!("monio-srv-stall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&rt);
+        let mut h = start(
+            HostConfig {
+                runtime_dir: rt.clone(),
+                approve: Approve::All,
+                granted_capabilities: vec!["screen.read".into()],
+                token: None,
+                preauth_ms: 0,
+                lease_ms: 0,
+                session_policy: None,
+                require_challenge: true,
+                peer_requirement: None,
+            },
+            monio_native_core::capture::SyntheticProvider::lab(Duration::from_millis(5)),
+        )
+        .unwrap();
+
+        let (stall_tx, stall_rx) = std::sync::mpsc::channel();
+        let core_ref = match &mut h._lock.0 {
+            transport::LockKind::Win(w) => {
+                let pl = w.pool_lock.as_mut().unwrap();
+                pl.set_join_timeout(Duration::from_millis(150));
+                pl.core().set_test_stall_before_park_rx(stall_rx);
+                pl.core().clone()
+            }
+            _ => unreachable!(),
+        };
+
+        let t0 = std::time::Instant::now();
+        h.shutdown();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "RunningHost::shutdown hung for {:?}",
+            t0.elapsed()
+        );
+        assert!(!rt.join("host.endpoint").exists());
+        assert!(!rt.join("host.token").exists());
+        assert!(core_ref.test_join_timed_out());
+        assert_eq!(core_ref.open_handle_count(), 48);
+
+        // Lock file must still be held (second host start in same dir fails with AddrInUse).
+        let err = start(
+            HostConfig {
+                runtime_dir: rt.clone(),
+                approve: Approve::None,
+                granted_capabilities: vec![],
+                token: None,
+                preauth_ms: 0,
+                lease_ms: 0,
+                session_policy: None,
+                require_challenge: false,
+                peer_requirement: None,
+            },
+            monio_native_core::capture::SyntheticProvider::lab(Duration::from_millis(5)),
+        )
+        .err()
+        .expect("host.lock must remain locked while pool thread is wedged");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+
+        let _ = stall_tx.send(());
+    }
+
+    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[ignore = "child-process helper invoked by windows_t_shut_5_real_start_token_fail_and_second_process_race"]
+    #[test]
+    fn windows_t_shut_5_squatter_helper() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+        };
+        use windows::Win32::System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+            PIPE_WAIT,
+        };
+        use windows::core::PCWSTR;
+
+        let try_create = |pipe_name: &str, first: bool| -> bool {
+            let w: Vec<u16> = OsStr::new(pipe_name).encode_wide().chain(Some(0)).collect();
+            let mut mode = FILE_FLAG_OVERLAPPED | PIPE_ACCESS_DUPLEX;
+            if first {
+                mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+            }
+            let h = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(w.as_ptr()),
+                    mode,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    48,
+                    64 * 1024,
+                    64 * 1024,
+                    0,
+                    None,
+                )
+            };
+            if h == INVALID_HANDLE_VALUE {
+                false
+            } else {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                true
+            }
+        };
+
+        let ep = PathBuf::from(std::env::var("MONIO_TSHUT5_EP").unwrap());
+        let ready = PathBuf::from(std::env::var("MONIO_TSHUT5_READY").unwrap());
+        let stop = PathBuf::from(std::env::var("MONIO_TSHUT5_STOP").unwrap());
+        let out = std::env::var("MONIO_TSHUT5_OUT").unwrap();
+        std::fs::write(&ready, b"ready").unwrap();
+
+        let mut attempts = 0u64;
+        let mut violations = 0u64;
+        while !stop.exists() {
+            let Ok(raw) = std::fs::read(&ep) else {
+                std::thread::yield_now();
+                continue;
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+                continue;
+            };
+            let Some(pipe_name) = v.get("pipe").and_then(|p| p.as_str()) else {
+                continue;
+            };
+            let a_ok = try_create(pipe_name, true);
+            let b_ok = try_create(pipe_name, false);
+            if std::fs::read(&ep).ok().as_deref() == Some(raw.as_slice()) {
+                attempts += 1;
+                if a_ok || b_ok {
+                    violations += 1;
+                }
+            }
+        }
+        std::fs::write(&out, format!("{attempts} {violations}")).unwrap();
+    }
+
+    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[test]
+    fn windows_t_shut_5_real_start_token_fail_and_second_process_race() {
+        let w = std::env::temp_dir().join(format!("monio-srv-tshut5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&w);
+        let rt = w.join("rt");
+        std::fs::create_dir_all(rt.join("host.token.tmp")).unwrap();
+
+        let ep = rt.join("host.endpoint");
+        let ready = w.join("ready.flag");
+        let stop = w.join("stop.flag");
+        let out = w.join("out.txt");
+
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "server::tests::windows_t_shut_5_squatter_helper",
+                "--nocapture",
+            ])
+            .env("MONIO_TSHUT5_EP", &ep)
+            .env("MONIO_TSHUT5_READY", &ready)
+            .env("MONIO_TSHUT5_STOP", &stop)
+            .env("MONIO_TSHUT5_OUT", &out)
+            .spawn()
+            .unwrap();
+
+        let dl = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && std::time::Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "tshut5 squatter helper ready timeout");
+
+        // Hold host.endpoint published for 250 ms before write_token_file fails, across 3 rounds,
+        // so the second process reliably hammers (a) FIRST_PIPE_INSTANCE and (b) ordinary 48.
+        crate::transport::windows_wire::set_test_pre_token_pause_ms(250);
+        for _ in 0..3 {
+            let err = start(
+                HostConfig {
+                    runtime_dir: rt.clone(),
+                    approve: Approve::All,
+                    granted_capabilities: vec!["screen.read".into()],
+                    token: None,
+                    preauth_ms: 0,
+                    lease_ms: 0,
+                    session_policy: None,
+                    require_challenge: true,
+                    peer_requirement: None,
+                },
+                monio_native_core::capture::SyntheticProvider::lab(Duration::from_millis(5)),
+            )
+            .err()
+            .expect("start() must fail when host.token.tmp is blocked");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(!ep.exists());
+            assert!(!rt.join("host.token").exists());
+        }
+        crate::transport::windows_wire::set_test_pre_token_pause_ms(0);
+
+        std::fs::write(&stop, b"stop").unwrap();
+        assert!(child.wait().unwrap().success());
+        let txt = std::fs::read_to_string(&out).unwrap();
+        let nums: Vec<u64> = txt.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        println!(
+            "T-SHUT-5(server): attempts={} violations={}",
+            nums[0], nums[1]
+        );
+        assert!(
+            nums[0] >= 20,
+            "T-SHUT-5 squatter must observe >= 20 real races while host.endpoint existed, got {}",
+            nums[0]
+        );
+        assert_eq!(
+            nums[1], 0,
+            "T-SHUT-5 squatter succeeded while host.endpoint existed"
+        );
+
+        std::fs::remove_dir(rt.join("host.token.tmp")).unwrap();
+        let h = start(
+            HostConfig {
+                runtime_dir: rt.clone(),
+                approve: Approve::All,
+                granted_capabilities: vec!["screen.read".into()],
+                token: None,
+                preauth_ms: 0,
+                lease_ms: 0,
+                session_policy: None,
+                require_challenge: true,
+                peer_requirement: None,
+            },
+            monio_native_core::capture::SyntheticProvider::lab(Duration::from_millis(5)),
+        )
+        .unwrap();
+        assert!(monio_native_client::Client::connect(&rt, "tshut5-ok").is_ok());
+        h.shutdown();
+        let _ = std::fs::remove_dir_all(&w);
+    }
+
+    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[test]
+    fn windows_g1_data_channel_refused_and_tickets_stay_empty_and_nc() {
+        let rt = std::env::temp_dir().join(format!("monio-srv-g1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&rt);
+        let h = start(
+            HostConfig {
+                runtime_dir: rt.clone(),
+                approve: Approve::All,
+                granted_capabilities: vec!["screen.read".into(), "audio.system".into()],
+                token: None,
+                preauth_ms: 0,
+                lease_ms: 0,
+                session_policy: None,
+                require_challenge: true,
+                peer_requirement: None,
+            },
+            monio_native_core::capture::SyntheticProvider::lab(Duration::from_millis(5)),
+        )
+        .unwrap();
+
+        let mut c = monio_native_client::Client::connect(&rt, "g1-check").unwrap();
+        c.open_session_with(&[
+            "metadata.list",
+            "target.select",
+            "screen.read",
+            "audio.system",
+        ])
+        .unwrap();
+        let t = c.targets().unwrap().remove(0).target;
+        c.pick(&t).unwrap();
+        let sub = c.subscribe(&t, 30).unwrap();
+        let asub = c.call("audio.subscribe", json!({})).unwrap()["subscription"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 1) G-1 positive: both ticket issuance methods & attach fail Unsupported, tickets table empty.
+        let e_cap = c
+            .call("capture.dataChannel", json!({"subscription": sub}))
+            .unwrap_err();
+        assert!(matches!(
+            e_cap,
+            monio_native_client::ClientError::Rpc(ref r) if r.code == ErrorCode::Unsupported
+        ));
+        let e_aud = c
+            .call("audio.dataChannel", json!({"subscription": asub}))
+            .unwrap_err();
+        assert!(matches!(
+            e_aud,
+            monio_native_client::ClientError::Rpc(ref r) if r.code == ErrorCode::Unsupported
+        ));
+        assert!(
+            h.shared.tickets.lock().unwrap().is_empty(),
+            "tickets table must remain empty when G-1 refuses data channels"
+        );
+        let e_att = monio_native_client::DataChannel::attach(&rt.join("host.sock"), "forged", 1024)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            e_att,
+            monio_native_client::ClientError::Rpc(ref r) if r.code == ErrorCode::Unsupported
+        ));
+
+        // 2) Negative control (G-1c): bypassing the refusal gate mints tickets and attaches.
+        h.shared
+            .test_bypass_data_gate_nc
+            .store(true, Ordering::SeqCst);
+        let t1 = c
+            .call("capture.dataChannel", json!({"subscription": sub}))
+            .unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(h.shared.tickets.lock().unwrap().len(), 1);
+        let _t2 = c
+            .call("audio.dataChannel", json!({"subscription": asub}))
+            .unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(h.shared.tickets.lock().unwrap().len(), 2);
+        assert!(
+            monio_native_client::DataChannel::attach(&rt.join("host.sock"), &t1, 64 * 1024 * 1024)
+                .is_ok(),
+            "G-1c negative control must observe attach succeeding when gate is bypassed"
+        );
+
+        h.shutdown();
+        let _ = std::fs::remove_dir_all(&rt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_transient_connection_aborted_does_not_stop_host() {
+        let rt = std::env::temp_dir().join(format!("m-ca-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&rt);
+        let (socket, mut lock) = transport::prepare_endpoint(&rt).unwrap();
+        let token = "t".repeat(40);
+        let token_path = rt.join("host.token");
+        let listener = transport::bind_listener(&mut lock, &socket).unwrap();
+        transport::write_token_file(&rt, &token_path, &token).unwrap();
+
+        let hub = Hub::new(monio_native_core::capture::SyntheticProvider::lab(
+            Duration::from_millis(5),
+        ));
+        let shared = Arc::new(Shared {
+            streams: Mutex::new(HashMap::new()),
+            next_conn: AtomicU64::new(1),
+            hub: hub.clone(),
+            token,
+            approve: Approve::All,
+            host_caps: vec!["screen.read".into()],
+            policy: None,
+            deadlines: Mutex::new(Vec::new()),
+            tickets: Mutex::new(HashMap::new()),
+            require_challenge: true,
+            peer_requirement: None,
+            lease: Duration::from_secs(60),
+            preauth: Duration::from_secs(10),
+            sessions: Mutex::new(HashMap::new()),
+            probe: Box::new(SyntheticProbe {
+                granted: vec!["screen.read".into()],
+            }),
+            conns: AtomicU64::new(0),
+            counters: Mutex::new(HashMap::new()),
+            desktop: DesktopBackends::default(),
+            #[cfg(feature = "ui-tree")]
+            snapshots: monio_native_core::uitree::SnapshotStore::with_prefix(&hub.host_epoch),
+            #[cfg(feature = "display")]
+            display: crate::display::DisplayHost::new(None),
+            #[cfg(feature = "record")]
+            record: crate::record::RecordHost::new(None),
+            #[cfg(feature = "trajectory")]
+            traj: crate::trajectory::TrajHost::new(None),
+            #[cfg(feature = "record")]
+            minted_recordings: Mutex::new(HashSet::new()),
+            #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+            hook: crate::input_hook::InputHookHost::new(None),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<Stream>>();
+        let tx_real = tx.clone();
+        let stop_fwd = stop.clone();
+        std::thread::spawn(move || {
+            for item in listener.incoming() {
+                if stop_fwd.load(Ordering::SeqCst) {
+                    break;
+                }
+                if tx_real.send(item).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let sh_acc = shared.clone();
+        let stop_acc = stop.clone();
+        let sock_acc = socket.clone();
+        let tok_acc = token_path.clone();
+        let accept_th = std::thread::spawn(move || {
+            accept_loop(rx.into_iter(), sh_acc, stop_acc, sock_acc, tok_acc);
+        });
+        let host = RunningHost {
+            socket,
+            token_path,
+            hub,
+            shared,
+            stop,
+            thread: Some(accept_th),
+            _lock: lock,
+        };
+
+        let mut c1 = monio_native_client::Client::connect(&rt, "unix-before").unwrap();
+        c1.open_session().unwrap();
+
+        // Inject a transient ECONNABORTED into Unix accept_loop.
+        tx.send(Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "injected transient ECONNABORTED",
+        )))
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Existing client, socket/token files, and new connections MUST all continue working!
+        assert!(
+            host.socket.exists(),
+            "Unix socket must remain after ECONNABORTED"
+        );
+        assert!(
+            host.token_path.exists(),
+            "Unix token must remain after ECONNABORTED"
+        );
+        assert!(c1.targets().is_ok(), "existing client must remain alive");
+        let mut c2 = monio_native_client::Client::connect(&rt, "unix-after").unwrap();
+        c2.open_session().unwrap();
+        assert_eq!(c2.targets().unwrap().len(), 3);
+
+        drop(tx);
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&rt);
     }
 }

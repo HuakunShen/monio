@@ -8,8 +8,15 @@ use std::time::Duration;
 pub const POLL: Duration = Duration::from_millis(500);
 
 /// The current parent pid (record it once, at process start).
+#[cfg(unix)]
 pub fn current_ppid() -> i32 {
     unsafe { libc::getppid() }
+}
+
+/// Non-unix: there is no parent watch (the host binary is disabled on Windows, merge I-1).
+#[cfg(not(unix))]
+pub fn current_ppid() -> i32 {
+    0
 }
 
 /// Spawns the watcher. It sends `()` once when the parent pid no longer equals `start_ppid`, then returns.

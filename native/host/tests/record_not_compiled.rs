@@ -1,3 +1,4 @@
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #![cfg(not(feature = "record"))]
 //! Trim check for group `record`: a host built WITHOUT the feature reports `notCompiledIn`, never grants a forged
 //! `--grant screen.record`, answers `record.*` with `unsupported` + `notCompiledIn`, and refuses the record flags.

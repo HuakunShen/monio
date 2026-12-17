@@ -3,6 +3,7 @@
 //! be refused before it reaches the helper, so the command log must not exist after the refusals. Positive control:
 //! a host WITH the grant makes the same helper receive commands. (`host.describe` and `targets.list` are metadata and
 //! are always available by design, so they are not probes here.)
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #[path = "s04_support/mod.rs"]
 mod support;
 

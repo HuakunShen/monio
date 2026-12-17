@@ -1,3 +1,4 @@
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #![cfg(feature = "ui-tree")]
 //! Host restart (goal item C): every id host #1 minted is refused by host #2 on the SAME runtime dir with the typed
 //! `stopped` + reason `hostRestarted`, never silently accepted and never a generic error. REAL host processes

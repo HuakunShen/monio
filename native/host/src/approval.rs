@@ -7,15 +7,19 @@
 //! argument, never through a shell.
 use crate::server::SessionPolicy;
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_LABEL: usize = 80;
+#[cfg(unix)]
 const MAX_OUT: u64 = 4096;
 
 pub fn sanitize_label(l: &str) -> String {
@@ -104,6 +108,7 @@ fn run_once(
     requested: &[String],
     timeout: Duration,
 ) -> Vec<String> {
+    #[cfg(unix)]
     {
         let Ok(mut child) = Command::new(approver)
             .arg(label)
@@ -158,5 +163,10 @@ fn run_once(
                     .collect()
             })
             .unwrap_or_default()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (approver, label, peer, requested, timeout);
+        vec![]
     }
 }

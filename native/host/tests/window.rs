@@ -1,3 +1,4 @@
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #![cfg(feature = "window")]
 //! Group `window`: `window.list` and `monio_list_windows`. All runs use the SIMULATED providers (`--synthetic`:
 //! synthetic capture sources A, B, C and the synthetic window list A, B, C plus off-screen D). The REAL macOS

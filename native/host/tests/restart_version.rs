@@ -2,6 +2,7 @@
 //! `minClientVersion`; an old or other-major client is refused (`unsupported` + `versionMismatch`) at
 //! `session.open` BEFORE any capability is granted; a newer-minor client is served and its unknown features are
 //! ignored. Fake clients speak raw JSON-RPC to a REAL host (SIMULATED provider).
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #[path = "restart_support/mod.rs"]
 mod support;
 

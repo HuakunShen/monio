@@ -729,12 +729,14 @@ dependencies = [
  "http-body-util",
  "libc",
  "monio-native-core",
+ "monio-native-host",
  "rmcp",
  "schemars",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "windows",
 ]
 
 [[package]]
@@ -763,9 +765,15 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
+ "windows",
 ]
+
+[[package]]
+name = "monio-native-windows"
+version = "0.0.1"
 
 [[package]]
 name = "monio-record-manifest"

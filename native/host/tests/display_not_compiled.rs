@@ -1,3 +1,4 @@
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
 #![cfg(not(feature = "display"))]
 //! Trimming: a host built WITHOUT the `display` feature (the default) reports the group `notCompiledIn`, refuses the
 //! capability at `session.open` even with a FORGED `--grant screen.display.read`, answers its methods with

@@ -53,6 +53,9 @@ fn frame(c: &mut Client, sub: &str) -> (String, u64) {
     let (_, p) = c.next_frame(sub, 2000).unwrap();
     parse_synthetic(&p).unwrap()
 }
+fn raw_conn(d: &std::path::Path) -> monio_native_host::transport::Stream {
+    monio_native_host::transport::connect_raw(d).unwrap()
+}
 
 #[test]
 fn three_windows_are_isolated_and_each_has_its_own_marker() {
@@ -221,7 +224,7 @@ fn auth_version_framing_and_permission_probe() {
         code(Client::connect_with(&sock, &tok, "x", 99).err().unwrap()),
         ErrorCode::VersionMismatch
     );
-    let mut raw = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    let mut raw = raw_conn(&d);
     monio_native_core::wire::write_frame(
         &mut raw,
         br#"{"jsonrpc":"2.0","id":"1","method":"targets.list"}"#,
@@ -232,7 +235,7 @@ fn auth_version_framing_and_permission_probe() {
         .unwrap();
     assert!(String::from_utf8_lossy(&r).contains("notAuthorized"));
     use std::io::Write;
-    let mut raw2 = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    let mut raw2 = raw_conn(&d);
     raw2.write_all(&u32::MAX.to_be_bytes()).unwrap(); // oversize prefix: dropped, nothing allocated
     assert!(
         monio_native_core::wire::read_frame(&mut raw2)
@@ -259,6 +262,7 @@ fn auth_version_framing_and_permission_probe() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn second_host_refused_and_dead_socket_reclaimed() {
     let (h, p, d) = host("dup", Approve::All);
