@@ -21,6 +21,9 @@ let package = Package(
     // Native-host SDK pieces (see ../native): read-only permission checks, and
     // single-window ScreenCaptureKit capture that never falls back to a display crop.
     .library(name: "MonioConsent", targets: ["MonioConsent"]),
+    // Agent cursor overlay (a visible, click-through cursor for what an agent is doing) and its command tool.
+    .library(name: "MonioAgentCursor", targets: ["MonioAgentCursor"]),
+    .executable(name: "monio-cursor", targets: ["MonioCursorTool"]),
     .library(name: "MonioCapture", targets: ["MonioCapture"]),
     .executable(name: "monio-consent-probe", targets: ["MonioConsentProbe"]),
     .executable(name: "monio-fixture-window", targets: ["MonioFixtureWindow"]),
@@ -36,6 +39,8 @@ let package = Package(
     .executableTarget(name: "MonioCaptureDemo", dependencies: ["MonioInput"]),
     .executableTarget(name: "MonioSelfTest", dependencies: ["MonioInput"]),
     .target(name: "MonioConsent"),
+    .target(name: "MonioAgentCursor"),
+    .executableTarget(name: "MonioCursorTool", dependencies: ["MonioAgentCursor"]),
     .target(name: "MonioCapture", dependencies: ["MonioConsent"]),
     .executableTarget(name: "MonioConsentProbe", dependencies: ["MonioConsent", "MonioCapture"]),
     .executableTarget(name: "MonioFixtureWindow"),
@@ -45,5 +50,6 @@ let package = Package(
     .executableTarget(name: "MonioCaptureHelper", dependencies: ["MonioConsent", "MonioCapture"]),
     .testTarget(name: "MonioInputTests", dependencies: ["MonioInput"]),
     .testTarget(name: "MonioConsentTests", dependencies: ["MonioConsent"]),
+    .testTarget(name: "MonioAgentCursorTests", dependencies: ["MonioAgentCursor"]),
   ]
 )
