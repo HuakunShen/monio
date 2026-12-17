@@ -176,6 +176,36 @@ public final class MonioHostClient: @unchecked Sendable {
 
   private init(sock: FramedSocket, path: String) { self.sock = sock; self.sockPath = path }
 
+  /// Connect with a token the embedder holds in memory (it passed the token to the host over `--token-fd`, so there is
+  /// no token file). The same endpoint checks and challenge handshake as `connect(runtimeDir:name:)` apply.
+  public init(runtimeDir: String, label: String, token: String) throws {
+    try assertPrivateEndpoint(runtimeDir)
+    let path = runtimeDir + "/host.sock"
+    self.sock = try FramedSocket(path: path)
+    self.sockPath = path
+    do {
+      guard let ch = try call("host.challenge") as? [String: Any], let serverNonce = ch["serverNonce"] as? String else {
+        throw MonioHostClientError.protocolViolation("no serverNonce")
+      }
+      var nonce = [UInt8](repeating: 0, count: 32)
+      guard SecRandomCopyBytes(kSecRandomDefault, 32, &nonce) == errSecSuccess else { throw MonioHostClientError.io("random failed") }
+      let clientNonce = nonce.map { String(format: "%02x", $0) }.joined()
+      let hello = try call("host.hello", [
+        "major": monioProtocolMajor, "minor": 1, "clientName": label, "clientNonce": clientNonce,
+        "proof": monioProof(token: token, label: "client", parts: [serverNonce, clientNonce, label]),
+      ])
+      guard let h = hello as? [String: Any], let epoch = h["hostEpoch"] as? String else {
+        throw MonioHostClientError.protocolViolation("bad hello")
+      }
+      let want = monioProof(token: token, label: "host", parts: [clientNonce, serverNonce, epoch])
+      guard constantTimeEqual(want, String(describing: h["hostProof"] ?? "")) else {
+        throw MonioHostClientError.authFailed("host failed to prove it holds the token")
+      }
+      self.hostEpoch = epoch
+      self.features = h["features"] as? [String] ?? []
+    } catch { sock.close(); throw error }
+  }
+
   /// Connect with the token file in `runtimeDir` (same-user filesystem access).
   public static func connect(runtimeDir: String, name: String = "swift") throws -> MonioHostClient {
     try assertPrivateEndpoint(runtimeDir)

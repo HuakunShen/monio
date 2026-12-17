@@ -24,6 +24,7 @@ let package = Package(
     // Swift client of monio-host and a MediaSource built on it.
     .library(name: "MonioHostClient", targets: ["MonioHostClient"]),
     .library(name: "MonioHostSource", targets: ["MonioHostSource"]),
+    .library(name: "MonioHostHandle", targets: ["MonioHostHandle"]),
     // Media (optional; a screenshot-only consumer never links these): core types + hub, and the OBS browser-source bridge.
     .library(name: "MonioMediaCore", targets: ["MonioMediaCore"]),
     .library(name: "MonioOBSBridge", targets: ["MonioOBSBridge"]),
@@ -73,6 +74,7 @@ let package = Package(
     .target(name: "MonioConsent"),
     .target(name: "MonioHostClient"),
     .target(name: "MonioHostSource", dependencies: ["MonioHostClient", "MonioMediaCore"]),
+    .target(name: "MonioHostHandle", dependencies: ["MonioHostClient"], exclude: ["README.md"]),
     .target(name: "MonioMediaCore"),
     .target(name: "MonioOBSBridge", dependencies: ["MonioMediaCore"]),
     .executableTarget(name: "MonioOBSDemo", dependencies: ["MonioMediaCore", "MonioOBSBridge", "MonioCapture", "MonioScreenTrack", "MonioSystemAudio", "MonioOBSControl", "MonioHostClient", "MonioHostSource"]),
@@ -97,6 +99,7 @@ let package = Package(
     .executableTarget(name: "MonioInputHelper", dependencies: ["MonioAXRead"]),
     .testTarget(name: "MonioInputTests", dependencies: ["MonioInput"]),
     .testTarget(name: "MonioHostClientTests", dependencies: ["MonioHostClient", "MonioHostSource", "MonioMediaCore"]),
+    .testTarget(name: "MonioHostHandleTests", dependencies: ["MonioHostHandle", "MonioHostClient"]),
     .testTarget(name: "MonioConsentTests", dependencies: ["MonioConsent"]),
     .testTarget(name: "MonioMediaCoreTests", dependencies: ["MonioMediaCore"]),
     .testTarget(name: "MonioOBSControlTests", dependencies: ["MonioOBSControl"]),
