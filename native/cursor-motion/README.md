@@ -34,49 +34,11 @@ Fitts range `min_ms..=max_ms` (280..=1100 by default). `Some(100.0)` gives 280 m
   The file holds 464 sample lines: 16 per case.
 - `examples/golden_vectors.rs`: regenerates the file from the Rust port
   (`cargo run -p monio-cursor-motion --example golden_vectors > native/cursor-motion/testdata/golden-vectors.txt`).
-- `tools/mutation/run_mutants.py`: 36 single-line mutants of `src/lib.rs` (34 written for review 19,
-  plus M35 and M36 from review 21: min or max limit ignored, default kept). Every mutant must make
-  the tests fail. Exit status:
-
-  | exit | meaning |
-  |---|---|
-  | 0 | all 36 killed |
-  | 1 | at least one mutant survived |
-  | 2 | the unmutated tests do not pass (no mutant result is reported) |
-  | 3 | refused: unsafe or ambiguous paths (nothing written or deleted) |
-  | 4 | environment or integrity error: run aborted, no result reported |
-
-  A mutant counts as KILLED only when cargo exits non-zero and prints a `test result: FAILED`
-  line with at least one failed test. Anything else stops the run with exit 4: a build error,
-  a cargo signal, an error without a failed test, a disk-full message, zero tests, or a run
-  directory, marker or `--work` folder that was replaced during the run.
-
-  The runner works on a copy. It creates one new directory under `--work` with `os.mkdir`, keeps
-  file descriptors for `--work` and for that directory, and records their identities (device and
-  inode). Each check compares identities with the recorded values. Cleanup deletes the directory
-  through those descriptors only, never by path. A replaced or moved folder is not deleted. Paths
-  are refused (exit 3) when `--work` is the same as, inside or an ancestor of `--native-dir`
-  (compared by identity), when either path is a symlink, or when `native/` (except `target/`)
-  contains a symlink. Run it from a Data2 scratch area, with `TMPDIR` and `CARGO_HOME` outside
-  `$HOME`:
-
-  ```sh
-  python3 native/cursor-motion/tools/mutation/run_mutants.py \
-    --native-dir <copy-or-tree>/native --work <existing scratch directory>
-  ```
-
-  Do not run it in a live worktree: copy `native/` to a scratch area first.
-
-  `tools/mutation/test_run_mutants.py` (25 tests) runs on sentinel-marked copies under `$TMPDIR`
-  and covers: refusals (paths, symlinks), a broken baseline, a clean run, and fault injection.
-  The faults use a stand-in `cargo` (real cargo everywhere else): a failure without a failed test,
-  a signal, disk full, a mutant build error, a removed marker, a marker copied into a replacement
-  folder, a run directory or `--work` folder replaced by a symlink or a folder. Against the
-  previous runner (commit 9dd8171) 17 of these tests fail.
-
-  Equivalent mutants (no observable change for any input) are not in this list by design.
-  Two were found: the heading fade starting at 0.6 instead of 0.65 (the fade term is 0 at its
-  start, so both versions give 1 there), and removing the distance check inside `sample`
+- Mutation check: a one-off scratch tool (not part of this crate) ran 36 single-line mutants of
+  `src/lib.rs` against the tests and killed all of them. The tool was removed from the repository
+  (see the commit that removed it); its logs are kept outside the repository. Two equivalent
+  mutants can never be killed and were left out: the heading fade starting at 0.6 instead of
+  0.65 (the fade term is 0 at its start), and removing the distance check inside `sample`
   (`plan` already sets the duration to 0 for distances under 0.5).
 
 ## Swift cross-check (Mac)
