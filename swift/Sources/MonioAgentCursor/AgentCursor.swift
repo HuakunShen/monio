@@ -12,7 +12,7 @@ import QuartzCore
 
 public struct CursorStyle: Sendable {
   public var color: NSColor = NSColor(calibratedRed: 0.28, green: 0.66, blue: 1.0, alpha: 1)
-  public var size: CGFloat = 40
+  public var size: CGFloat = 28
   public var halo = true
   public var float = true
   public var rotateWithHeading = true
@@ -75,13 +75,13 @@ public final class AgentCursor {
     // leans up-left at rest (`restTilt`).
     let p = CGMutablePath()
     p.move(to: CGPoint(x: 0, y: 0))
-    p.addLine(to: CGPoint(x: s * 0.34, y: -s * 0.86))
-    p.addLine(to: CGPoint(x: 0, y: -s * 0.66))
-    p.addLine(to: CGPoint(x: -s * 0.34, y: -s * 0.86))
+    p.addLine(to: CGPoint(x: s * 0.40, y: -s * 0.90))
+    p.addLine(to: CGPoint(x: 0, y: -s * 0.70))
+    p.addLine(to: CGPoint(x: -s * 0.40, y: -s * 0.90))
     p.closeSubpath()
     return p
   }
-  private let restTilt: Double = 0.5  // radians counter-clockwise (tip leans up-left)
+  private let restTilt: Double = 0.62  // radians counter-clockwise (tip leans up-left)
 
   private func rebuildSprite() {
     let s = style.size
@@ -95,23 +95,22 @@ public final class AgentCursor {
     }
     var move = CGAffineTransform(translationX: center.x, y: center.y)
     arrow.path = spritePath(s).copy(using: &move)
-    // Dark navy core, bright blue rim (round joins give the rounded corners), blue glow around it.
-    let w = s * 0.13
-    arrow.fillColor = NSColor(calibratedRed: 0.04, green: 0.10, blue: 0.26, alpha: 1).cgColor
-    arrow.strokeColor = style.color.cgColor
-    arrow.lineWidth = w
+    // Solid session-colour arrowhead with a thin white rim (round joins give the rounded corners) and a tight glow.
+    arrow.fillColor = style.color.cgColor
+    arrow.strokeColor = NSColor.white.withAlphaComponent(0.95).cgColor
+    arrow.lineWidth = s * 0.13
     arrow.lineJoin = .round
     arrow.shadowColor = style.color.cgColor
-    arrow.shadowOpacity = 0.95
-    arrow.shadowRadius = s * 0.45
+    arrow.shadowOpacity = 0.9
+    arrow.shadowRadius = s * 0.28
     arrow.shadowOffset = .zero
     // Soft radial halo centred on the body of the arrow (about 0.45 s below the tip, before tilt).
     halo.type = .radial
-    let r = s * 1.7
+    let r = s * 1.05
     let cyUnit = (center.y - s * 0.45) / panel.frame.height
     halo.startPoint = CGPoint(x: 0.5, y: cyUnit)
     halo.endPoint = CGPoint(x: 0.5 + r / panel.frame.width, y: cyUnit + r / panel.frame.height)
-    halo.colors = [style.color.withAlphaComponent(0.55).cgColor, style.color.withAlphaComponent(0.22).cgColor, style.color.withAlphaComponent(0).cgColor]
+    halo.colors = [style.color.withAlphaComponent(0.34).cgColor, style.color.withAlphaComponent(0.12).cgColor, style.color.withAlphaComponent(0).cgColor]
     halo.locations = [0, 0.45, 1]
     halo.isHidden = !style.halo
   }
