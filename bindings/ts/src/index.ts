@@ -8,11 +8,30 @@ import crypto from "node:crypto";
 export const PROTOCOL_MAJOR = 0;
 const MAX_FRAME = 256 * 1024;
 
-export type ErrorCode =
-  | "unsupported" | "consentNeeded" | "denied" | "restartSuggested" | "staleTarget" | "staleFrame"
-  | "notAuthorized" | "busy" | "resourceLimit" | "freshUnavailable" | "protectedContent"
-  | "clientTooSlow" | "hostRestarted" | "versionMismatch" | "outcomeUnknown" | "badRequest"
-  | "notFound" | "stopped";
+/** The host's closed code set (wire strings of `monio-native-core` `ErrorCode`, camelCase). */
+export const ERROR_CODES = [
+  "unsupported", "consentNeeded", "denied", "restartSuggested", "staleTarget", "staleFrame",
+  "notAuthorized", "busy", "resourceLimit", "freshUnavailable", "protectedContent",
+  "clientTooSlow", "hostRestarted", "versionMismatch", "outcomeUnknown", "badRequest",
+  "notFound", "stopped", "conflict", "internal",
+] as const;
+export type ErrorCode = (typeof ERROR_CODES)[number];
+
+/**
+ * Refinement of `code` carried in the wire `reason` field (the code set stays closed). Known values from
+ * the record (R2) and trajectory (R7) groups and the desktop-control groups. Branch on `code` first;
+ * a reason is a detail, and a host may add new ones, so the type also admits any string.
+ */
+export const ERROR_REASONS = [
+  "notCompiledIn", "backendUnavailable", "staleElementToken", "unknownElementToken", "notGranted",
+  "sessionStopped", "hostExit", "secureField", "outsideWindow", "foregroundRequired",
+  "accessibilityNotGranted", "targetNotApproved", "elementOutsideWindow", "wrongState",
+  "alreadyRecording", "alreadyActive", "limitAboveCeiling", "limitReached", "notSupported",
+  "indicatorMissing", "indicatorFailed", "storageUnavailable", "sourceFailed", "finalizeFailed",
+  "typedTextNotAllowed", "badParams", "unsupportedManifestVersion", "badManifest", "exists",
+  "consentNeeded",
+] as const;
+export type ErrorReason = (typeof ERROR_REASONS)[number] | (string & {});
 
 export class MonioError extends Error {
   readonly code: ErrorCode;
@@ -21,13 +40,21 @@ export class MonioError extends Error {
   readonly nextAction: string | null;
   readonly correlationId: string;
   readonly effect: string;
+  readonly reason: ErrorReason | null;
   constructor(code: ErrorCode, stage: string, message: string, retryable: boolean,
-              nextAction: string | null, correlationId: string, effect: string) {
+              nextAction: string | null, correlationId: string, effect: string, reason: ErrorReason | null = null) {
     super(`${code} at ${stage}: ${message}`);
     this.name = "MonioError";
     this.code = code; this.stage = stage; this.retryable = retryable;
     this.nextAction = nextAction; this.correlationId = correlationId; this.effect = effect;
+    this.reason = reason;
   }
+}
+
+/** Builds the typed error from a JSON-RPC error object's `data` (the host's RpcError). */
+export function monioErrorFromData(e: any): MonioError {
+  return new MonioError(e.code, e.stage, e.message, e.retryable, e.nextAction ?? null, e.correlationId, e.effect,
+    typeof e.reason === "string" ? e.reason : null);
 }
 
 export interface TargetInfo { target: string; kind: string; app: string; geometryRevision: number; title: string | null }
@@ -53,16 +80,17 @@ export class MonioClient implements AsyncDisposable {
 
   private constructor(sock: net.Socket) {
     this.#sock = sock;
-    sock.on("data", (d) => this.#onData(d));
+    sock.on("data", (d: Buffer) => this.#onData(d)); // typed: TS 5.9 infers string | Buffer
     const fail = () => this.#failAll(new Error("host connection closed"));
     sock.on("close", fail);
     sock.on("error", fail);
   }
 
   /** Connect with the token file in runtimeDir (same-user filesystem access; see DEF-auth-1). */
-  static async connect(opts: { runtimeDir: string; name?: string; signal?: AbortSignal }): Promise<MonioClient> {
+  static async connect(opts: { runtimeDir: string; name?: string; token?: string; signal?: AbortSignal }): Promise<MonioClient> {
     assertPrivateEndpoint(opts.runtimeDir);
-    const token = fs.readFileSync(path.join(opts.runtimeDir, "host.token"), "utf8");
+    // A host started with --token-fd keeps the token in memory (no host.token file): pass it in.
+    const token = opts.token ?? fs.readFileSync(path.join(opts.runtimeDir, "host.token"), "utf8");
     const sock = net.createConnection(path.join(opts.runtimeDir, "host.sock"));
     await new Promise<void>((res, rej) => {
       const onAbort = () => { sock.destroy(); rej(opts.signal!.reason ?? new Error("aborted")); };
@@ -110,7 +138,7 @@ export class MonioClient implements AsyncDisposable {
       if (msg.error) {
         const e = msg.error.data;
         if (!e || typeof e.code !== "string") { p.reject(new Error(`malformed error: ${JSON.stringify(msg.error)}`)); continue; }
-        p.reject(new MonioError(e.code, e.stage, e.message, e.retryable, e.nextAction ?? null, e.correlationId, e.effect));
+        p.reject(monioErrorFromData(e));
       } else p.resolve(msg.result);
     }
   }
@@ -208,7 +236,7 @@ export class DataChannel implements AsyncDisposable {
     if (String(msg.id) !== id) { this.#sock.destroy(); throw new Error("id mismatch"); }
     if (msg.error) {
       const e = msg.error.data;
-      throw new MonioError(e.code, e.stage, e.message, e.retryable, e.nextAction ?? null, e.correlationId, e.effect);
+      throw monioErrorFromData(e);
     }
     return msg.result;
   }
@@ -293,3 +321,6 @@ function proof(token: string, label: string, parts: string[]): string {
   }
   return h.digest("hex");
 }
+
+// Host lifecycle (spawn, single start per runtime dir, restart, stop, crash detection). See handle.ts.
+export * from "./handle.ts";
