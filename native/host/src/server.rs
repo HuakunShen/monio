@@ -539,6 +539,15 @@ fn dispatch(
         }
         "session.close" => {
             let s = need_session(session)?;
+            // Stop is terminal for the connection: a stopped session cannot be closed and
+            // reopened to get a fresh write gate. The client must disconnect.
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(RpcError::new(
+                    ErrorCode::Stopped,
+                    "session.close",
+                    "session was stopped; disconnect to start over",
+                ));
+            }
             stop_now(sh, &s);
             sh.sessions.lock().unwrap().remove(&s.id);
             *session = None;

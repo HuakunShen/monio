@@ -64,10 +64,12 @@ Also done: TS abort-listener leak, malformed-frame guard, TS endpoint owner/mode
 (`ui.act` must be requested explicitly), token length check in `start()`, `embed-clean.sh` ready timeout and no hardcoded temp dir.
 
 Open (CAN-DEFER, close before a real provider/input is wired):
-DEF-stop-sticky after a host-side stop the client can reopen a session (needs per-session approval, DEF-authz-2b);
+DEF-stop-sticky: CLOSED for close-and-reopen (stopped session refuses `session.close`, test in defs.rs); a fresh connection with the token can still open a new session (DEF-authz-2b);
 DEF-conn-9 one sleeping watchdog thread per connection (use a single deadline watcher);
 DEF-fd-1 `--token-fd` read has no timeout and the CLI fd path is untested;
 DEF-ts-3 `connect` does not pass its AbortSignal to hello; an aborted `capture.next` still consumes the host frame;
 DEF-swift-1 `MonioWindowStream` mutable state is not fully locked and `didStopWithError` is not surfaced;
 DEF-swift-2 stream size is in points, and only `.complete` frames are forwarded so a static window will read stale;
 DEF-consent-1 `owner` reports the checking process although attribution is unproven; `input.observe` should use `CGPreflightListenEventAccess`.
+
+Auth/authz designs (embedder-owned fd, HMAC challenge handshake, leases and approval callback) are in `DESIGN-auth.md`; DEF-auth-1b and DEF-authz-2b stay DESIGNED, not built.

@@ -519,3 +519,21 @@ fn token_shorter_than_32_bytes_is_refused() {
     cf.token = Some(String::new());
     assert!(start(cf, lab()).is_err());
 }
+
+#[test]
+fn stopped_session_cannot_be_closed_and_reopened() {
+    let d = dir("stopsticky");
+    let h = host("stopsticky", lab());
+    let _ = d;
+    let mut c = Client::connect(&h.1, "c").unwrap();
+    let sid = c.open_session().unwrap();
+    assert!(h.0.stop_session(&sid));
+    let e = c.call("session.close", serde_json::json!({})).unwrap_err();
+    assert_eq!(code(e), ErrorCode::Stopped);
+    let e = c.open_session().unwrap_err();
+    assert_eq!(
+        code(e),
+        ErrorCode::Busy,
+        "still the same (stopped) session; no fresh gate"
+    );
+}
