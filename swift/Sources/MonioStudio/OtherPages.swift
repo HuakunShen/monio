@@ -11,31 +11,34 @@ struct CapturePage: View {
   @ObservedObject var permissions: PermissionsModel
   @ObservedObject var capture: CaptureModel
 
-  private var real: Bool { permissions.snapshot[.screenRecording].isGranted }
+  private var plan: CaptureSourcePlan { state.captureSource }
+  private var real: Bool { plan.isReal }
 
   var body: some View {
     PageScaffold {
       PageHeader(page: .capture) {
-        if real {
-          MonioPill("ScreenCaptureKit", systemImage: "checkmark.seal", tint: .green)
-        } else {
-          MonioPill("synthetic frames", systemImage: "wand.and.stars", tint: .orange)
-        }
+        MonioPill(plan.badge, systemImage: real ? "checkmark.seal" : "wand.and.stars", tint: real ? .green : .orange)
       }
       MonioCard {
         VStack(alignment: .leading, spacing: MonioTheme.Spacing.sm) {
-          Text(real ? "Region screenshot" : "Region screenshot (synthetic)").font(.headline)
+          Text(real ? "Region screenshot" : "Region screenshot (SIMULATED)").font(.headline)
           Text(real
             ? "Freezes the screen, lets you drag a region and returns it as a PNG. Screen Recording is allowed for this build."
-            : "Screen Recording is not allowed for this build, so the picker runs on synthetic frames (a gradient with a coordinate grid). Allow it in System Settings for real pixels.")
+            : "The picker runs on synthetic frames (a gradient with a coordinate grid), not your screen. Real pixels need Screen Recording allowed for this build, and Synthetic switched off.")
             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+          Picker("Frames", selection: $capture.forceSynthetic) {
+            Text("Real when allowed").tag(false)
+            Text("Synthetic (SIMULATED)").tag(true)
+          }
+          .pickerStyle(.segmented).frame(width: 320)
+          .disabled(capture.phase == .picking)
           HStack(spacing: MonioTheme.Spacing.xs) {
             Button {
               Task { await capture.pick(realAllowed: real) }
             } label: { Label("Select region", systemImage: "viewfinder") }
               .buttonStyle(.brand)
               .disabled(capture.phase == .picking)
-            if !real {
+            if !real && !capture.forceSynthetic {
               Button("Open Settings") { NSWorkspace.shared.open(MonioPermission.screenRecording.settingsURL) }
                 .buttonStyle(.soft)
             }
@@ -80,11 +83,14 @@ struct CapturePage: View {
         }
         HStack(spacing: MonioTheme.Spacing.xs) {
           Text(shot.sizeText).font(.system(.callout, design: .monospaced))
-          if shot.synthetic { MonioPill("synthetic frames", tint: .orange) }
+          if shot.synthetic { MonioPill("SIMULATED: synthetic frames", tint: .orange) }
           Spacer()
           Button("Copy PNG") { capture.copyPNG() }.buttonStyle(.soft)
-          Button("Save PNG…") { capture.savePNG() }.buttonStyle(.brand)
+          Button("Save PNG…") { capture.savePNG() }.buttonStyle(.brand).disabled(StudioLaunch.options.automated)
         }
+        Divider()
+        Text("Annotate").font(.headline)
+        AnnotateView(result: shot)
       }
     }
   }
@@ -214,13 +220,41 @@ struct OBSPage: View {
 struct MCPPage: View {
   @ObservedObject var host: HostStatusModel
   @State private var port = 8765
+  @State private var selectedTools: Set<String> = []
 
   var body: some View {
-    let config = MCPConfig(runtimeDir: host.runtimeDir.trimmingCharacters(in: .whitespaces), httpPort: port)
+    let tools = MCPToolCatalog.all.map(\.name).filter { selectedTools.contains($0) }
+    let config = MCPConfig(runtimeDir: host.mcpRuntimeDir, httpPort: port, tools: tools)
     PageScaffold {
       PageHeader(page: .mcp)
       MonioSection("Host", systemImage: "server.rack") {
         MonioCard { hostDescribe }
+      }
+      MonioSection("monio mcp", systemImage: "chevron.left.forwardslash.chevron.right") {
+        MonioCard {
+          VStack(alignment: .leading, spacing: MonioTheme.Spacing.md) {
+            CodeBlock(title: tools.isEmpty ? "Command (default tool set)" : "Command (narrowed with --tools)", text: config.stdioCommandLine)
+            Text("--tools only narrows: name the tools a client may use. Tools that record, trace or act are off until named. \(MCPToolCatalog.hookAndInjectNote)")
+              .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if host.ownsHost {
+              Text("This host keeps its token in memory, so a separate `monio mcp` process cannot connect to it. Start a host with a token file for an external MCP client.")
+                .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), alignment: .leading)], alignment: .leading, spacing: 6) {
+              ForEach(MCPToolCatalog.all) { tool in
+                Toggle(
+                  isOn: Binding(
+                    get: { selectedTools.contains(tool.name) },
+                    set: { on in if on { selectedTools.insert(tool.name) } else { selectedTools.remove(tool.name) } })
+                ) {
+                  Text(tool.name).font(.system(.caption, design: .monospaced))
+                }
+                .toggleStyle(.checkbox)
+                .help("\(tool.group): \(tool.note)")
+              }
+            }
+          }
+        }
       }
       MonioSection("Claude Code", systemImage: "terminal") {
         MonioCard {
@@ -258,12 +292,13 @@ struct MCPPage: View {
         groupRow("backendUnavailable", summary.backendUnavailable, .orange)
         groupRow("notCompiledIn", summary.notCompiledIn, .gray)
       }
-    case .stopped(let reason):
-      Label("Not connected: \(reason). Choose a runtime directory on Overview.", systemImage: "bolt.slash").font(.callout).foregroundStyle(.secondary)
-    case .notChecked, .checking:
+    case .stopped(let reason), .dropped(let reason):
+      Label("Not connected: \(reason). Start the host on Overview.", systemImage: "bolt.slash").font(.callout).foregroundStyle(.secondary)
+    case .binaryNotFound:
+      Label(HostCardText.detail(.binaryNotFound, synthetic: false), systemImage: "bolt.slash").font(.callout).foregroundStyle(.secondary)
+    case .notChecked, .checking, .starting:
       HStack {
-        Text("Not connected yet.").font(.callout).foregroundStyle(.secondary)
-        Button("Check host") { host.check() }.buttonStyle(.soft)
+        Text("Not connected yet. Start the host on Overview.").font(.callout).foregroundStyle(.secondary)
       }
     }
   }

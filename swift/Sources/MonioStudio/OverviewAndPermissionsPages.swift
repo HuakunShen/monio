@@ -15,19 +15,20 @@ struct OverviewPage: View {
     PageScaffold {
       PageHeader(page: .overview)
       HStack(alignment: .top, spacing: MonioTheme.Spacing.md) {
-        hostCard
+        HostCard(host: host)
         permissionCard
       }
+      GrantsSection(host: host)
       HStack(alignment: .top, spacing: MonioTheme.Spacing.md) {
         MonioCard {
           VStack(alignment: .leading, spacing: MonioTheme.Spacing.sm) {
             Text("Capture").font(.headline)
-            MonioPill(state.screenAllowed ? "ScreenCaptureKit" : "synthetic frames",
-                      systemImage: state.screenAllowed ? "checkmark.seal" : "wand.and.stars",
-                      tint: state.screenAllowed ? .green : .orange)
-            Text(state.screenAllowed
+            MonioPill(state.captureSource.badge,
+                      systemImage: state.captureSource.isReal ? "checkmark.seal" : "wand.and.stars",
+                      tint: state.captureSource.isReal ? .green : .orange)
+            Text(state.captureSource.isReal
               ? "Screen Recording is allowed, so region pick uses real pixels."
-              : "Screen Recording is not allowed for this build; region pick runs on synthetic frames.")
+              : "Region pick runs on synthetic frames (SIMULATED).")
               .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
           }
         }
@@ -43,6 +44,10 @@ struct OverviewPage: View {
         HStack(spacing: MonioTheme.Spacing.sm) {
           Button { state.go(.capture) } label: { Label("Select region", systemImage: "viewfinder") }
             .buttonStyle(.brand)
+          Button { state.go(.record) } label: { Label("Record", systemImage: "record.circle") }
+            .buttonStyle(.soft)
+          Button { state.go(.edit) } label: { Label("Edit", systemImage: "scissors") }
+            .buttonStyle(.soft)
           Button { state.go(.sources) } label: { Label("Pick sources", systemImage: "play.rectangle") }
             .buttonStyle(.soft)
           Button { state.go(.obs) } label: { Label("Publish to OBS", systemImage: "dot.radiowaves.left.and.right") }
@@ -51,43 +56,6 @@ struct OverviewPage: View {
             .buttonStyle(.soft)
         }
       }
-    }
-  }
-
-  private var hostCard: some View {
-    MonioCard {
-      VStack(alignment: .leading, spacing: MonioTheme.Spacing.sm) {
-        HStack(spacing: MonioTheme.Spacing.xs) {
-          MonioStatusDot(color: hostColor, pulsing: host.state.isRunning)
-          Text(host.state.headline).font(.headline)
-        }
-        Text(hostDetail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        TextField("monio-host runtime directory", text: $host.runtimeDir)
-          .textFieldStyle(.roundedBorder)
-          .onSubmit { host.check() }
-        HStack(spacing: MonioTheme.Spacing.xs) {
-          Button("Check host") { host.check() }.buttonStyle(.brand)
-          Button("Choose…") { host.chooseDirectory() }.buttonStyle(.soft)
-        }
-      }
-    }
-  }
-
-  private var hostColor: Color {
-    switch host.state {
-    case .running: .green
-    case .stopped: .red
-    case .checking: .orange
-    case .notChecked: .gray
-    }
-  }
-
-  private var hostDetail: String {
-    switch host.state {
-    case .notChecked: "Studio connects to a running monio-host. Set MONIO_HOST_DIR or choose its runtime directory."
-    case .checking: "Connecting and calling host.describe."
-    case .stopped(let reason): reason
-    case .running(let summary): "monio-host \(summary.version), \(summary.available.count) groups available, \(summary.notCompiledIn.count) not compiled in."
     }
   }
 

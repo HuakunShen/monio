@@ -29,6 +29,8 @@ struct RootView: View {
     case .overview: OverviewPage(state: state, permissions: state.permissions, host: state.host)
     case .permissions: PermissionsPage(state: state, permissions: state.permissions)
     case .capture: CapturePage(state: state, permissions: state.permissions, capture: state.capture)
+    case .record: RecordPage(state: state, host: state.host, record: state.record)
+    case .edit: EditPage(state: state, edit: state.edit, record: state.record)
     case .sources: SourcesPage(state: state, permissions: state.permissions, media: state.media)
     case .obs: OBSPage(media: state.media)
     case .mcp: MCPPage(host: state.host)

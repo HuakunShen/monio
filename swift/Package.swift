@@ -128,7 +128,7 @@ let package = Package(
     .target(name: "MonioDesignKit", exclude: ["README.md"]),
     .executableTarget(name: "MonioDesignGallery", dependencies: ["MonioDesignKit"]),
     .testTarget(name: "MonioDesignKitTests", dependencies: ["MonioDesignKit"]),
-    .executableTarget(name: "MonioStudio", dependencies: ["MonioDesignKit", "MonioPermissionKit", "MonioPermissionGuide", "MonioPicker", "MonioPickerUI", "MonioHostClient", "MonioHostSource", "MonioMediaCore", "MonioOBSBridge", "MonioOBSControl", "MonioMic", "MonioCamera", "MonioScreenTrack", "MonioSystemAudio", "MonioCapture"], exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .executableTarget(name: "MonioStudio", dependencies: ["MonioDesignKit", "MonioPermissionKit", "MonioPermissionGuide", "MonioPicker", "MonioPickerUI", "MonioHostClient", "MonioHostSource", "MonioMediaCore", "MonioOBSBridge", "MonioOBSControl", "MonioMic", "MonioCamera", "MonioScreenTrack", "MonioSystemAudio", "MonioCapture", "MonioHostHandle", "MonioRecordManifest", "MonioEditorCore", "MonioEditorRender"], exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioStudioTests", dependencies: ["MonioStudio"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .target(name: "MonioRecordManifest"),
     .target(name: "MonioRecorder", dependencies: ["MonioRecordManifest"], exclude: ["README.md", "FRAGMENT-RESULTS.md"], swiftSettings: [.swiftLanguageMode(.v5)]),

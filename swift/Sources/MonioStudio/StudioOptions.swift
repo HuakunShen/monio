@@ -4,6 +4,7 @@
 //   --render-png PATH         render the page offscreen to a PNG and exit (no window; vibrancy is not drawn)
 //   --print-window-id         print the window number once the window exists
 //   --auto-quit-seconds N     terminate after N seconds
+//   --synthetic               start the Studio-owned host with --synthetic and force synthetic capture frames
 
 import Foundation
 
@@ -14,6 +15,10 @@ struct StudioOptions: Equatable {
   var renderPNG: String?
   var printWindowID = false
   var autoQuitSeconds: Double?
+  var synthetic = false
+
+  /// True for runs driven by a script: no save, open or export panel may appear.
+  var automated: Bool { autoQuitSeconds != nil || renderPNG != nil }
 
   static func parse(_ args: [String]) -> StudioOptions {
     var options = StudioOptions()
@@ -38,6 +43,8 @@ struct StudioOptions: Equatable {
         options.printWindowID = true
       case "--auto-quit-seconds":
         if let value = next(), let seconds = Double(value), seconds >= 0 { options.autoQuitSeconds = seconds }
+      case "--synthetic":
+        options.synthetic = true
       default:
         break
       }

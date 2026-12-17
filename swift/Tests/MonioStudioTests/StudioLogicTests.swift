@@ -5,14 +5,15 @@ import XCTest
 @testable import MonioStudio
 
 final class PageRoutingTests: XCTestCase {
-  func testSevenPagesInOrder() {
+  // J-2 added Record and Edit after Capture: nine pages, Command-1...9.
+  func testNinePagesInOrder() {
     XCTAssertEqual(
       StudioPage.allCases.map(\.rawValue),
-      ["overview", "permissions", "capture", "sources", "obs", "mcp", "about"])
+      ["overview", "permissions", "capture", "record", "edit", "sources", "obs", "mcp", "about"])
   }
 
-  func testShortcutDigitsAreOneThroughSeven() {
-    XCTAssertEqual(StudioPage.allCases.map(\.shortcutDigit), [1, 2, 3, 4, 5, 6, 7])
+  func testShortcutDigitsAreOneThroughNine() {
+    XCTAssertEqual(StudioPage.allCases.map(\.shortcutDigit), [1, 2, 3, 4, 5, 6, 7, 8, 9])
   }
 
   func testShortcutMapsToPageAndBack() {
@@ -24,7 +25,8 @@ final class PageRoutingTests: XCTestCase {
 
   func testShortcutOutsideRangeIsNil() {
     XCTAssertNil(StudioPage.page(forShortcut: "0"))
-    XCTAssertNil(StudioPage.page(forShortcut: "8"))
+    XCTAssertNil(StudioPage.page(forShortcut: "a"))
+    XCTAssertEqual(StudioPage.page(forShortcut: "4"), .record)
     XCTAssertNil(StudioPage.page(forShortcut: "x"))
   }
 

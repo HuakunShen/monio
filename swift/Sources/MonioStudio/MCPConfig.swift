@@ -70,3 +70,39 @@ struct MCPConfig: Equatable {
     ])
   }
 }
+
+/// The tools `monio mcp --tools` can name (native/capabilities.toml `mcp_tools`). Input hook and input inject have NO
+/// MCP tools by design: they are embedder-only RPC, so they are not here and never will be offered by this page.
+struct MCPToolInfo: Equatable, Identifiable {
+  let name: String
+  let group: String
+  let note: String
+  var id: String { name }
+}
+
+enum MCPToolCatalog {
+  static let all: [MCPToolInfo] = [
+    MCPToolInfo(name: "monio_describe", group: "core", note: "what this host can do"),
+    MCPToolInfo(name: "monio_list_targets", group: "screen", note: "windows that may be read"),
+    MCPToolInfo(name: "monio_read_frame", group: "screen", note: "one frame of an approved window"),
+    MCPToolInfo(name: "monio_list_windows", group: "window", note: "window list"),
+    MCPToolInfo(name: "monio_get_window_state", group: "ui-tree", note: "accessibility snapshot"),
+    MCPToolInfo(name: "monio_click", group: "input-control", note: "acts in one approved window"),
+    MCPToolInfo(name: "monio_type_text", group: "input-control", note: "acts in one approved window"),
+    MCPToolInfo(name: "monio_press_key", group: "input-control", note: "acts in one approved window"),
+    MCPToolInfo(name: "monio_scroll", group: "input-control", note: "acts in one approved window"),
+    MCPToolInfo(name: "monio_drag", group: "input-control", note: "acts in one approved window"),
+    MCPToolInfo(name: "monio_set_value", group: "input-control", note: "acts in one approved window"),
+    MCPToolInfo(name: "monio_record_start", group: "record", note: "starts a recording; off unless named"),
+    MCPToolInfo(name: "monio_record_stop", group: "record", note: "stops it"),
+    MCPToolInfo(name: "monio_record_state", group: "record", note: "reads its state"),
+    MCPToolInfo(name: "monio_trajectory_start", group: "trajectory", note: "starts an audit folder; off unless named"),
+    MCPToolInfo(name: "monio_trajectory_stop", group: "trajectory", note: "stops it"),
+    MCPToolInfo(name: "monio_trajectory_state", group: "trajectory", note: "reads its state"),
+    MCPToolInfo(name: "monio_list_displays", group: "display", note: "displays"),
+    MCPToolInfo(name: "monio_screenshot_display", group: "display", note: "one display screenshot; needs approval"),
+  ]
+
+  static let hookAndInjectNote =
+    "Input hook and input inject are never MCP tools. They exist only as host RPC for the embedding app, behind an owner policy and an indicator."
+}
