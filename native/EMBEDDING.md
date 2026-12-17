@@ -18,5 +18,49 @@ Rust: `monio_native_client::Client::connect(runtime_dir, "my-app")`, then `descr
 ## What it can do today vs what Xross needs
 See the gap table in `PARITY.md`. Capture of windows (macOS), system audio (macOS), camera/mic (Swift sources), OBS bridge (Swift) exist. Accessibility tree, background input, display capture, file recording, encoding and CrossFlow input in the host do not exist yet; they are the next work items, in that order.
 
+## Recording and trajectory (groups `record` and `trajectory`; off by default)
+Cargo features `record` and `trajectory`; neither is in the default build. A recording of one approved window and a
+trajectory (the audit folder of this session's turns) start only from an explicit RPC (`record.start`,
+`trajectory.start`) on a session that holds the capability. No host config, CLI flag, profile or MCP default starts
+either one, and the host never starts anything by itself. Everything in this build is SIMULATED: the only recorder
+provider is `--record-provider synthetic` (placeholder bytes, valid manifest). The REAL helper recorder is not merged.
+
+What the embedder (host owner) provides; CLI flags shown:
+- **Recordings directory** `--recordings-dir ABS_DIR`: a plain 0700 directory owned by the host's uid. The host takes
+  `owner.lock` on it, so one host records into it at a time. Without it the group is unavailable (`storageUnavailable`).
+- **Indicator**: a hook the embedder installs (`RecordConfig.indicator`), told about start, pause, resume, stopping and
+  ended. Without one the group is unavailable (`indicatorMissing`), and nothing is granted. A hook that panics stops the
+  recording (fail closed). `--record-indicator stderr` is for tests and debug builds only (refused in release builds).
+- **Ceilings**: `--record-max-seconds`, `--record-max-bytes`, `--record-min-free-bytes`. A session may ask for lower limits,
+  never higher. Paused wall time is capped at twice the max duration.
+- **Trajectory folder** `--trajectory-dir ABS_DIR` (private, same rules), `--trajectory-max-turns`, `--trajectory-max-bytes`
+  (above 1024), `--trajectory-retain none|session`, and `--trajectory-export allow|deny` (default deny). An embedder
+  installs its own export policy in `TrajectoryConfig.export_policy`; no policy means refused.
+
+Lifecycle and retention:
+- A recording belongs to the session that started it. Session stop, lease expiry, disconnect or host shutdown finalize it
+  (reason `sessionEnded` or `hostExit`). A finished recording stays in the directory until its owner session calls
+  `record.release` (the host returns `dir` and `manifest` and forgets it) or `record.discard` (the host deletes the
+  folder; it does not move it to the Trash, so this differs from design 05 D3).
+- A trajectory is one active per host. `trajectory.export` (needs `artifact.export` and the policy) renames the folder to
+  its final name and hands over the path. Unexported trajectories are deleted when their owner session ends or the host
+  shuts down. `retain none` also deletes at `trajectory.stop`.
+- Screenshots and typed text follow the trajectory redaction rules (only approved windows; text as length by default),
+  tested in `host/tests/trajectory_redaction.rs`.
+
+Recovery:
+- A crash (`kill -9`) leaves a `<id>.partial` folder. The next host on the same directory lists it as `recoverable` with
+  `complete: false`. The host never deletes, renames or exports it, and adoption (`adoptPartial`) is refused as
+  `notSupported` because the owner's adopt hook does not exist yet. A finished recording is `<id>.rec` with a manifest
+  that says `complete: true`; only that folder counts as complete.
+
+MCP (`monio mcp --tools ...`, off until named):
+- `monio_record_start|stop|state` and `monio_trajectory_start|stop|state`. A tool whose capability the session does not
+  hold answers a tool error with reason `notGranted`. No tool takes a path. `release`, `discard` and `export` are not MCP
+  tools. An MCP recording cannot request system audio or the microphone, because the MCP session asks only for `screen.record`.
+
+Not verified: the fragmented MP4/M4A readability question (design 05 section 2.5), the TCC attribution of a recording
+helper, a real recording of any window, and Windows or Linux.
+
 ## Not verified
 Whether macOS attributes a spawned child's permission to the embedder or to the helper (design 19 test T1, must be run first); embedding in Xross itself (round 1 does not touch Xross); Windows and Linux hosts.
