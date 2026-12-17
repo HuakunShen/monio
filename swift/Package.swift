@@ -50,7 +50,7 @@ let package = Package(
     .target(name: "MonioConsent"),
     .target(name: "MonioMediaCore"),
     .target(name: "MonioOBSBridge", dependencies: ["MonioMediaCore"]),
-    .executableTarget(name: "MonioOBSDemo", dependencies: ["MonioMediaCore", "MonioOBSBridge"]),
+    .executableTarget(name: "MonioOBSDemo", dependencies: ["MonioMediaCore", "MonioOBSBridge", "MonioCapture", "MonioScreenTrack", "MonioSystemAudio"]),
     .target(name: "MonioMic", dependencies: ["MonioMediaCore"]),
     .target(name: "MonioCamera", dependencies: ["MonioMediaCore"]),
     .target(name: "MonioScreenTrack", dependencies: ["MonioMediaCore", "MonioCapture", "MonioConsent"]),

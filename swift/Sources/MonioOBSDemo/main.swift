@@ -1,17 +1,37 @@
-// monio-obs-demo: publish the synthetic test pattern + tone to a loopback URL for an OBS Browser Source.
-//   monio-obs-demo [--seconds N]      prints the URL, runs until N seconds pass (default: until Ctrl-C)
+// monio-obs-demo: publish tracks to a loopback URL for an OBS Browser Source.
+//   monio-obs-demo [--seconds N] [--window <app-substring>] [--system-audio]
+// Default is the synthetic pattern + tone (SIMULATED). --window / --system-audio use real capture (need Screen Recording).
 import Foundation
+import MonioCapture
 import MonioMediaCore
 import MonioOBSBridge
+import MonioScreenTrack
+import MonioSystemAudio
 
-let hub = MediaHub()
-hub.register(TestPatternVideo()); hub.register(TestToneAudio())
-let server = BridgeServer(hub: hub)
-try server.start()
-let pub = server.publish(PublicationSpec(video: "test-video", audio: "test-audio"))
-print(pub.url); fflush(stdout)
 let args = CommandLine.arguments
-if let i = args.firstIndex(of: "--seconds"), i + 1 < args.count, let s = Double(args[i + 1]) {
-  DispatchQueue.main.asyncAfter(deadline: .now() + s) { server.unpublish(pub); server.stop(); exit(0) }
+let hub = MediaHub()
+hub.register(TestPatternVideo()); hub.register(TestToneAudio()); hub.register(SystemAudioSource())
+let server = BridgeServer(hub: hub)
+
+func log(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
+
+Task {
+  var vid = "test-video", aud = "test-audio"
+  if let i = args.firstIndex(of: "--window"), i + 1 < args.count {
+    let q = args[i + 1].lowercased()
+    do {
+      let ws = try await MonioCapture.listWindows()
+      if let w = ws.first(where: { $0.app.lowercased().contains(q) && $0.frame.width > 200 }) {
+        hub.register(WindowSource(window: w)); vid = "window:\(w.windowID)"; log("window: \(w.app) / \(w.title)")
+      } else { log("no matching window") }
+    } catch { log("window list failed: \(error)") }
+  }
+  if args.contains("--system-audio") { aud = "system-audio" }
+  do { try server.start() } catch { log("server: \(error)"); exit(1) }
+  let pub = server.publish(PublicationSpec(video: vid, audio: aud))
+  print(pub.url); fflush(stdout)
+  if let i = args.firstIndex(of: "--seconds"), i + 1 < args.count, let s = Double(args[i + 1]) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + s) { server.unpublish(pub); server.stop(); exit(0) }
+  }
 }
 dispatchMain()
