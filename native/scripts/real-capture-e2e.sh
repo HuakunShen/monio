@@ -9,7 +9,7 @@ FIXTURE_APP="${FIXTURE_APP:-monio-fixture-window}"
 SB=/Volumes/Portable2TB/build/monio-swift/debug
 (cd "$ROOT/swift" && swift build --scratch-path /Volumes/Portable2TB/build/monio-swift 2>&1 | tail -1)
 (cd "$ROOT/native" && cargo build -q -p monio-native-host)
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/rce.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:?set TMPDIR to a short private dir on the data volume}/rce.XXXXXX")"
 trap 'kill ${FX:-0} ${HP:-0} 2>/dev/null || true; rm -rf "$WORK"' EXIT
 "$SB/monio-fixture-window" > "$WORK/fx.out" & FX=$!
 sleep 3

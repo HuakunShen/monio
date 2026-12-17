@@ -43,7 +43,7 @@ func png(_ buf: CVPixelBuffer) -> (Data, Int, Int)? {
 final class Streams: @unchecked Sendable {
   private var m: [String: MonioWindowStream] = [:]
   private let l = NSLock()
-  func set(_ id: String, _ s: MonioWindowStream) { l.lock(); m[id] = s; l.unlock() }
+  func set(_ id: String, _ s: MonioWindowStream) -> MonioWindowStream? { l.lock(); defer { l.unlock() }; let old = m[id]; m[id] = s; return old }
   func take(_ id: String) -> MonioWindowStream? { l.lock(); defer { l.unlock() }; return m.removeValue(forKey: id) }
 }
 let streams = Streams()
@@ -62,13 +62,15 @@ func handle(_ line: String) async {
   case "start":
     guard let id = cmd["id"] as? String, let wid = UInt32(id) else { return emit(["t": "error", "id": "", "msg": "bad id"]) }
     let fps = (cmd["fps"] as? Int) ?? 30
+    let gen = (cmd["gen"] as? Int) ?? 0
+    if let old = streams.take(id) { await old.stop() }  // never leave an earlier stream orphaned
     let s = MonioWindowStream()
     do {
       try await s.start(windowID: wid, maxFps: fps) { f in
         guard let (d, w, h) = png(f.buffer) else { return emit(["t": "error", "id": id, "msg": "frame too large to encode"]) }
-        emit(["t": "frame", "id": id, "seq": f.seq, "w": w, "h": h], payload: d)
+        emit(["t": "frame", "id": id, "gen": gen, "seq": f.seq, "w": w, "h": h], payload: d)
       }
-      streams.set(id, s)
+      if let old = streams.set(id, s) { await old.stop() }
     } catch { emit(["t": "stopped", "id": id, "msg": "\(error)"]) }
   case "stop":
     if let id = cmd["id"] as? String, let s = streams.take(id) { await s.stop() }
@@ -77,10 +79,13 @@ func handle(_ line: String) async {
   }
 }
 
-// Read commands on a plain thread; run each in a Task. EOF on stdin means the host is gone: exit.
+// Commands run strictly in order on ONE task: a stop can never overtake the start it follows.
+let (commands, cont) = AsyncStream<String>.makeStream()
+Task { for await line in commands { await handle(line) } }
+// Read commands on a plain thread. EOF on stdin means the host is gone: exit.
 let reader = Thread {
   while let line = readLine() {
-    Task { await handle(line) }
+    cont.yield(line)
   }
   exit(0)
 }

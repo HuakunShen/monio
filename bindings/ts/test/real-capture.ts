@@ -49,4 +49,17 @@ for (const t0 of fixtures) {
   ok++;
 }
 if (ok !== 2) { console.log("FAIL: expected both fixture windows, got", ok); process.exit(1); }
+// Start/stop race regression (round-5 must-fix): rapid subscribe, dispose, resubscribe of one window.
+{
+  const t = await c.pick(fixtures[0].target);
+  for (let k = 0; k < 3; k++) {
+    const quick = await c.subscribe(t.target, { maxFps: 10 });
+    quick.dispose(); // stop may land while the helper is still starting the stream
+  }
+  await using again = await c.subscribe(t.target, { maxFps: 10 });
+  const f = await again.next({ timeoutMs: 5000 });
+  const rgb = pngCenter(Buffer.from(f.payload));
+  if (f.status !== "live" || !rgb.some((v) => v > 100)) { console.log("FAIL: restart", f.status, rgb); process.exit(1); }
+  console.log("restart after rapid subscribe/dispose: live frame PASS");
+}
 console.log("REAL CAPTURE PASS (ScreenCaptureKit via Swift helper, Rust host, TS client)");

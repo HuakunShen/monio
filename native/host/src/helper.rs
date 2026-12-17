@@ -18,7 +18,9 @@ const MAX_PAYLOAD: usize = 192 * 1024;
 
 struct Inner {
     stdin: Mutex<ChildStdin>,
-    sinks: Mutex<HashMap<String, Sink>>,
+    sinks: Mutex<HashMap<String, (u64, Sink)>>, // id -> (start generation, sink)
+    start_gen: AtomicU64,
+    last_list: Mutex<Vec<SourceDesc>>,
     list: Mutex<Option<Vec<Value>>>,
     cv: Condvar,
     list_lock: Mutex<()>,
@@ -49,6 +51,8 @@ impl HelperProvider {
         let inner = Arc::new(Inner {
             stdin: Mutex::new(stdin),
             sinks: Mutex::new(HashMap::new()),
+            start_gen: AtomicU64::new(1),
+            last_list: Mutex::new(vec![]),
             list: Mutex::new(None),
             cv: Condvar::new(),
             list_lock: Mutex::new(()),
@@ -114,7 +118,15 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
             }
             Some("frame") => {
                 let id = h.get("id").and_then(Value::as_str).unwrap_or_default();
-                let sink = i.sinks.lock().unwrap().get(id).cloned();
+                let fgen = h.get("gen").and_then(Value::as_u64).unwrap_or(0);
+                // Frames of an earlier start of the same window id must never reach a newer sink.
+                let sink = i
+                    .sinks
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .filter(|(g, _)| *g == fgen)
+                    .map(|(_, s)| s.clone());
                 if let Some(sink) = sink {
                     seq_fallback += 1;
                     sink(RawFrame {
@@ -146,11 +158,20 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
 struct Guard {
     i: Arc<Inner>,
     id: String,
+    start_gen: u64,
 }
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.i.sinks.lock().unwrap().remove(&self.id);
-        send(&self.i, json!({"cmd": "stop", "id": self.id}));
+        let mut sinks = self.i.sinks.lock().unwrap();
+        // Only remove our own registration: a newer start of the same id keeps its sink and stream.
+        if sinks
+            .get(&self.id)
+            .is_some_and(|(g, _)| *g == self.start_gen)
+        {
+            sinks.remove(&self.id);
+            drop(sinks);
+            send(&self.i, json!({"cmd": "stop", "id": self.id}));
+        }
     }
 }
 
@@ -175,7 +196,8 @@ impl Provider for HelperProvider {
         while slot.is_none() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return vec![];
+                // Failure is not "no windows": keep the last answer instead of reaping every capture.
+                return self.inner.last_list.lock().unwrap().clone();
             }
             slot = self.inner.cv.wait_timeout(slot, left).unwrap().0;
         }
@@ -188,7 +210,8 @@ impl Provider for HelperProvider {
             .filter_map(|w| w["id"].as_str().map(String::from))
             .collect();
         incs.retain(|k, _| live.contains(k));
-        wins.iter()
+        let out: Vec<SourceDesc> = wins
+            .iter()
             .filter_map(|w| {
                 let id = w["id"].as_str()?.to_string();
                 let inc = *incs
@@ -216,11 +239,21 @@ impl Provider for HelperProvider {
                     geometry_revision: 0,
                 })
             })
-            .collect()
+            .collect();
+        *self.inner.last_list.lock().unwrap() = out.clone();
+        out
     }
     fn start(&self, id: &str, _inc: u64, sink: Sink) -> Result<Box<dyn Any + Send>, RpcError> {
-        self.inner.sinks.lock().unwrap().insert(id.into(), sink);
-        if !send(&self.inner, json!({"cmd": "start", "id": id, "fps": 30})) {
+        let start_gen = self.inner.start_gen.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .sinks
+            .lock()
+            .unwrap()
+            .insert(id.into(), (start_gen, sink));
+        if !send(
+            &self.inner,
+            json!({"cmd": "start", "id": id, "fps": 30, "gen": start_gen}),
+        ) {
             self.inner.sinks.lock().unwrap().remove(id);
             return Err(RpcError::new(
                 ErrorCode::Unsupported,
@@ -231,6 +264,7 @@ impl Provider for HelperProvider {
         Ok(Box::new(Guard {
             i: self.inner.clone(),
             id: id.into(),
+            start_gen,
         }))
     }
 }
