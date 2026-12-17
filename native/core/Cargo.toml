@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 description = "Monio native host core: protocol, errors, sessions, capture hub (no OS dependencies)"
 
+[features]
+default = ["audio"]
+audio = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

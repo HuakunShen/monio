@@ -32,7 +32,7 @@ cat > "$OUT/Contents/Info.plist" <<PL
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
-<key>NSScreenCaptureUsageDescription</key><string>Monio Demo shows the content of the windows you choose.</string>
+$(python3 "$ROOT/native/scripts/profile-usage-plist.py" cua)
 </dict></plist>
 PL
 codesign --force --sign "${SIGN_ID:--}" "$OUT" 2>&1 | tail -1

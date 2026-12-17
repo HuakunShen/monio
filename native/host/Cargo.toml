@@ -13,6 +13,10 @@ name = "monio_native_host"
 name = "monio-host"
 path = "src/main.rs"
 
+[features]
+default = ["audio"]
+audio = ["monio-native-core/audio"]
+
 [dependencies]
 monio-native-core.workspace = true
 serde.workspace = true
@@ -23,3 +27,5 @@ getrandom.workspace = true
 
 [dev-dependencies]
 monio-native-client.workspace = true
+rmcp = { version = "3", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
+tokio = { version = "1", features = ["rt", "macros", "process", "time"] }

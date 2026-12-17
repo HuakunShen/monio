@@ -2,8 +2,11 @@
 //! on macOS) speaking a line-JSON + raw-payload protocol over stdio. The helper never prompts;
 //! Screen Recording must already be granted to the responsible process. Frames are PNG and
 //! travel over the control channel in v0 (a data channel is future work).
+#[cfg(feature = "audio")]
 use monio_native_core::audio::{AudioChunk, AudioSink};
-use monio_native_core::capture::{Provider, RawFrame, Sink, SourceDesc, now_ns};
+#[cfg(feature = "audio")]
+use monio_native_core::capture::now_ns;
+use monio_native_core::capture::{Provider, RawFrame, Sink, SourceDesc};
 use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_core::permissions::Status;
 use serde_json::{Value, json};
@@ -17,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Per window: (start generation, host-side output sequence, pixel size, last valid picture).
-type LastPicture = (u64, u64, [u32; 2], Option<Vec<u8>>);
+type LastPicture = (u64, u64, [u32; 2], Option<Arc<[u8]>>);
 
 /// Largest payload accepted from the helper. Frames over the control limit (256 KiB, minus base64)
 /// are only readable through the data channel.
@@ -37,11 +40,15 @@ struct Inner {
     incs: Mutex<HashMap<String, u64>>,
     next_inc: AtomicU64,
     /// The one shared system-audio capture: (start generation, sink, next seq, helper->host clock offset).
+    #[cfg(feature = "audio")]
     audio: Mutex<Option<AudioRun>>,
     /// Helper's answer to `audio_start`: Ok(()) or the refusal reason.
+    #[cfg(feature = "audio")]
     audio_ack: Mutex<Option<(u64, Result<(), String>)>>,
+    #[cfg(feature = "audio")]
     audio_cv: Condvar,
 }
+#[cfg(feature = "audio")]
 struct AudioRun {
     agen: u64,
     sink: AudioSink,
@@ -90,8 +97,11 @@ impl HelperProvider {
             list_lock: Mutex::new(()),
             incs: Mutex::new(HashMap::new()),
             next_inc: AtomicU64::new(1),
+            #[cfg(feature = "audio")]
             audio: Mutex::new(None),
+            #[cfg(feature = "audio")]
             audio_ack: Mutex::new(None),
+            #[cfg(feature = "audio")]
             audio_cv: Condvar::new(),
         });
         let i2 = inner.clone();
@@ -171,6 +181,7 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                     i.perm_cv.notify_all();
                 }
             }
+            #[cfg(feature = "audio")]
             Some("audio_started") | Some("audio_error") => {
                 let agen = h.get("gen").and_then(Value::as_u64).unwrap_or(0);
                 let r = if h.get("t").and_then(Value::as_str) == Some("audio_started") {
@@ -187,6 +198,7 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                 *i.audio_ack.lock().unwrap() = Some((agen, r));
                 i.audio_cv.notify_all();
             }
+            #[cfg(feature = "audio")]
             Some("audio_stopped") => {
                 let agen = h.get("gen").and_then(Value::as_u64).unwrap_or(0);
                 let mut a = i.audio.lock().unwrap();
@@ -195,6 +207,7 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                 }
                 eprintln!("monio-host: helper: {h}");
             }
+            #[cfg(feature = "audio")]
             Some("audio") => {
                 let agen = h.get("gen").and_then(Value::as_u64).unwrap_or(0);
                 let helper_ns = h.get("ptsNs").and_then(Value::as_u64).unwrap_or(0) as i128;
@@ -269,11 +282,11 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                             h.get("w").and_then(Value::as_u64).unwrap_or(0) as u32,
                             h.get("h").and_then(Value::as_u64).unwrap_or(0) as u32,
                         ],
-                        payload,
+                        Arc::<[u8]>::from(payload),
                     )
                 };
                 let out_seq = last.get(&id).filter(|l| l.0 == fgen).map_or(1, |l| l.1 + 1);
-                last.insert(id.clone(), (fgen, out_seq, size, Some(body.clone())));
+                last.insert(id.clone(), (fgen, out_seq, size, Some(Arc::clone(&body))));
                 sink(RawFrame {
                     seq: out_seq,
                     captured_at: Instant::now(),
@@ -311,8 +324,12 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
     }
     i.dead.store(true, Ordering::SeqCst);
     i.sinks.lock().unwrap().clear();
-    *i.audio.lock().unwrap() = None;
+    #[cfg(feature = "audio")]
+    {
+        *i.audio.lock().unwrap() = None;
+    }
     i.cv.notify_all();
+    #[cfg(feature = "audio")]
     i.audio_cv.notify_all();
     i.perm_cv.notify_all();
 }
@@ -342,11 +359,13 @@ impl Drop for Guard {
     }
 }
 
+#[cfg(feature = "audio")]
 /// Stops the shared audio capture in the helper when the last subscriber leaves.
 struct AudioGuard {
     i: Arc<Inner>,
     agen: u64,
 }
+#[cfg(feature = "audio")]
 impl Drop for AudioGuard {
     fn drop(&mut self) {
         let mut a = self.i.audio.lock().unwrap();
@@ -359,9 +378,11 @@ impl Drop for AudioGuard {
 }
 
 impl Provider for HelperProvider {
+    #[cfg(feature = "audio")]
     fn supports_audio(&self) -> bool {
         true
     }
+    #[cfg(feature = "audio")]
     fn start_audio(&self, sink: AudioSink) -> Result<Box<dyn Any + Send>, RpcError> {
         let unsupported = |m: &str| RpcError::new(ErrorCode::Unsupported, "audio.subscribe", m);
         if self.inner.dead.load(Ordering::SeqCst) {

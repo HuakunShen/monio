@@ -124,3 +124,106 @@ Rebuilding did not drop the grants this time (they were re-granted by the owner 
 ## CUA-only cut, full-product view (2026-12-17)
 Swift: `slim-check.sh` builds the three CUA products (capture helper, demo app, approver) and scans nm+strings: 0 markers of MonioMediaCore/Mic/Camera/SystemAudio/OBSBridge/ScreenTrack, AVCaptureDevice*, AVAudioEngine, NWListener, camera/mic usage strings; the Sample is the positive control (2834 markers). Re-run: PASS x3.
 Rust: `monio-native-core::audio` (hub, FIFO, tickets) and the `audio.*` RPC methods are always compiled into `monio-host`, but contain no OS code and no capture: `audio.system` is only advertised when the helper reports it, and the only audio capture code lives in the Swift helper (`AudioCapture.swift`), a separate product. A Cargo feature to drop the ~protocol-only audio module is possible but not done; no camera, microphone, recorder or OBS code exists on the Rust side at all.
+
+## Rust `audio` Cargo feature (2026-12-17)
+`monio-native-core` and `monio-native-host` get a default-on `audio` feature. `cargo build -p monio-native-host --no-default-features` has 0 audio symbols (nm); only the protocol capability-name list in `permissions.rs` still mentions "audio.*" strings. Default tests: 63 pass; no-default tests: 59 pass; clippy clean for both.
+Caveat: `monio-native-client` depends on core with default features, so a consumer using that crate must set `default-features = false` on core itself.
+
+## Live "Add to OBS" against a real OBS 33.0.3 (2026-12-17, GUI-driven)
+Enabled Tools -> WebSocket Server Settings in OBS with its own generated password (read from "Show Connect Info"), Apply.
+`monio-obs-demo --obs-add "Monio Test"` (same OBSClient the Sample uses): connected (obs-websocket auth OK, "OBS 33.0.3"), created Browser Source "Monio" in scene "Monio Test"; OBS showed the live source (screenshot), nothing recorded or streamed by us. PASS.
+The Sample's own "Add to OBS" button returned `authFailed` when the password was injected with cua-driver (AX set_value / synthetic keystrokes into the SwiftUI SecureField): unresolved, likely the automation not updating the field's binding; the client path itself is proven by the CLI. A human typing into the field is the remaining check.
+Afterwards OBS's WebSocket server was switched OFF again. The "Monio" source remains in scene "Monio Test" (created by us).
+
+## Sample "Add to OBS" button, end to end (2026-12-17) PASS
+The earlier `authFailed` came from the automation not reaching the SwiftUI SecureField. The Sample now also pre-fills the password field from `MONIO_OBS_PASSWORD` (for headless runs; never stored).
+Run: OBS WebSocket enabled via GUI -> Sample launched with the env -> Test pattern -> Publish -> Add to OBS: first press returned `refused("an input named Monio already exists")` (designed refusal of an existing name, proves auth); after deleting the old source in OBS, second press: "Added Browser Source “Monio” to Scene", Sample showed `viewers: 1` (OBS's browser source connected to the bridge).
+OBS WebSocket server switched OFF again afterwards (4455 no listener); the Sample was closed.
+Also: workspace dep `monio-native-core` is now `default-features = false`, so `monio-native-client` no longer re-enables core audio; `audio` comes only through the host feature.
+
+## Host picker no longer env-only (2026-12-17)
+The Sample has a "monio-host runtime dir (optional)" field + "Use host" button (the env `MONIO_HOST_DIR` still pre-fills it); filling it re-lists sources with the host's windows and "Host system audio". Built and slim-checked (source level); the packaged `.app` was NOT rebuilt to avoid resetting the ad-hoc camera/mic grants, so this UI is not click-tested yet.
+
+## Host picker click-test result (2026-12-17)
+Launched with `MONIO_HOST_DIR` pre-filling the new field (host runtime dir on the internal volume): the video picker listed 17 "Host: <app>" windows: PASS.
+Not confirmed: typing the path into the field with cua-driver (AX set_value does not update the SwiftUI binding, and synthetic keystrokes did not reach the field), so the typed path "Use host" still needs one human check. A connect failure now shows as `host: <error>` in the Sample.
+Found on the way: with the runtime dir on the external volume `/Volumes/Portable2TB`, macOS shows "MonioSample would like to access files on a removable volume" and the Sample's AX tree stays unresolved until the owner answers; use a runtime dir on the internal volume for hosts the Sample connects to, or answer the prompt once.
+
+## Stable signing: grants survive a rebuild (2026-12-17)
+Sample signed with the Apple Development identity (designated requirement = identifier + certificate CN, not the cdhash). Owner granted Camera + Microphone once; after rebuilding and relaunching the Sample, it still shows "Camera: granted" / "Microphone: granted" without asking again. PASS.
+
+## Sync probe moved onto the shared clock (2026-12-17)
+The earlier 117 ms flash-to-click offset was partly generator phase: the video flash counted frames from its own start and the audio click counted samples from its own start. Both now key off `MediaClock` (`SyncProbe`: first 100 ms of every wall-clock second), so a perfect pipeline shows about 0 offset and any remaining offset is transport + the page's shared play-out delay. Swift tests pass (incl. new `testSyncProbeUsesTheSharedClockForVideoAndAudio`; the audio-level test listens 1.1 s because the click now follows the wall clock).
+NOT yet re-measured: the OBS recording with the new probe (the 117 ms figure is stale and should not be quoted as pipeline latency).
+
+### Stream-level re-measurement (2026-12-17, SIMULATED sources, no OBS)
+`node native/scripts/stream-sync-check.mjs` reads the bridge websocket for 10 s and pairs each flash's first video frame pts with the first audio chunk pts whose peak > 0.3: 10 flashes, 10 clicks, 10 pairs, audio-minus-video offset min -13.3 / median -13.2 / max -12.9 ms (stable; one 30 fps frame is 33 ms, so source alignment is within one frame). This replaces the stale 117 ms as the SOURCE-side figure. The end-to-end figure through OBS (page play-out delay + OBS capture) is still not re-measured.
+
+### End-to-end OBS re-measurement attempt (2026-12-17): NOT completed
+Tried to repoint the existing OBS Browser Source "Monio" at a fresh demo URL and record. Findings for the next attempt:
+- Setting the URL field with cua-driver `set_value` shows the new value in the AX readback but Qt/OBS does not commit it: after OK the source still pointed at the old URL and the 28.8 s recording showed "Monio: reconnecting" (no flashes, no clicks). A recording made this way proves nothing.
+- OBS's Properties dialog is not the key window, so background and foreground keystrokes are refused or land on the main OBS window. Use the Sample's "Add to OBS" on a fresh source name (needs obs-websocket on) or remove the old source first, rather than editing the URL by hand.
+- Click coordinates for cua-driver are pixels of the LAST screenshot taken (its size depends on `max_dimension`), not window points.
+The earlier recording was deleted. The source-side result (median -13 ms) above stands; end-to-end through OBS is still unmeasured.
+
+### End-to-end through real OBS (2026-12-17, OBS 33.0.3, SIMULATED sources, GUI-driven): PASS
+Method that worked: OBS WebSocket enabled via Tools menu (own password), old "Monio" source removed in the OBS GUI, `monio-obs-demo --obs-add Scene` created the Browser Source with the live URL (the page connected: moving bar + frame counter, no "reconnecting"), Start/Stop Recording via the OBS buttons (25.6 s, h264 + AAC). Afterwards the WebSocket server was switched off again (port 4455 closed) and the demo stopped.
+Result with `native/scripts/obs-recording-sync.py` (flash strip luma vs 1 kHz click onset in the recorded file): 26 flashes, 26 clicks, 26 pairs; audio-minus-video offset min +1 / median +2 / max +5 ms (60 fps container, so one frame is 16.7 ms). Audio peak 0.95, no black frames. This is the figure to quote for the bridge + OBS Browser Source path with the shared 120 ms play-out delay; it replaces the stale 117 ms.
+Not claimed: real camera/mic physical latency (needs an external stimulus), and this is OBS's recorded timeline, not glass-to-glass.
+The recording shows the owner's screen (OBS scene also has Screen Capture), so it was deleted after measuring; only numbers are kept.
+
+## Negative test for the cut, found a real gap (2026-12-17)
+Drive doc 16 §3/§5: a capability whose backend is not compiled in must not be granted even if `--grant` is passed. A new test `native/host/tests/no_audio.rs` (only built with `--no-default-features`) started a host with `granted_capabilities = ["audio.system"]` and asked for it: the old code GRANTED `audio.system` and only `audio.subscribe` failed. Fix: `NOT_COMPILED_IN` in `host/src/server.rs` (empty with the `audio` feature, `["audio.system"]` without); `session.open` now puts such capabilities in `denied`. Verified: the test passes; workspace tests pass (default and host `--no-default-features`, with TMPDIR on the internal volume because the external APFS is `noowners`), clippy -D warnings clean for both. Note: a host test that calls `RunningHost::stop_all()` while the client is dropped hung; use `drop(h)` like the other tests.
+
+## Doc 16 delivery evidence: sizes, symbols, permission strings (2026-12-17)
+Rust `monio-host` release (stripped by default profile, macOS arm64, separate target dir per build): default (audio on) 1,451,184 bytes, 77 symbols matching "audio"; `--no-default-features` 1,384,208 bytes (-66,976 B, -4.6 %), 0 audio symbols. Not a full-app size: the Swift helper and the app bundle are separate (debug builds: `monio-capture-helper` 448,640 B, `monio-approver` 386,560 B, `monio-obs-demo` 1,111,568 B; `MonioDemo.app` 936 KiB, `MonioSample.app` 1,844 KiB on disk).
+Permission strings in the built bundles' Info.plist: MonioDemo (the CUA-like screen demo) declares only `NSScreenCaptureUsageDescription`; MonioSample declares screen, camera and microphone. So the cut app asks for no camera or microphone use text, as doc 16 requires. `native/scripts/slim-check.sh` additionally shows 0 media/listener markers in helper, demo-app and approver.
+Not done: release-mode Swift sizes, cold-start p50/p95 and RSS per profile (doc 16 performance budget), per-profile Info.plist generation from one config (`native/profiles/` TOML), and a signed-package check.
+
+## IO04 partly done: video fan-out no longer deep-copies per subscriber (2026-12-17)
+Doc 14 flagged `f.payload.clone()` in the Rust host hub. `RawFrame.payload`, the per-subscription queue, the helper's last-picture cache and `Subscription::take/latest` now carry `Arc<[u8]>`: each frame is allocated once and every subscriber holds a reference. New unit test `capture::tests::subscribers_share_one_payload_allocation` (two subscribers on one lab window, same frame => `Arc::ptr_eq`). Workspace tests, host `--no-default-features` tests, clippy -D warnings (both) and fmt pass. Audio payloads (`audio.rs`) still use `Vec<u8>` (copied per subscriber; PCM chunks are small).
+Not done from IO04: counting Swift PNG encodes per subscriber count, and the helper still produces PNG/JPEG before fan-out; `data.read` still base64s in the JSON path (the dataChannel path is separate).
+
+## Doc 16 performance budget, Rust host (2026-12-17, M-series Mac, release, `--synthetic`, n=15 per run, two runs each)
+Cold start to listening socket: default p50 6.8 / 6.6 ms, p95 9.0 / 8.8 ms; `--no-default-features` p50 6.8 / 7.8 ms, p95 8.4 / 8.7 ms. Idle RSS (0.3 s after start): 6.08 vs 6.09 MiB. Conclusion: dropping the `audio` feature changes binary size (-4.6 %) and removes the audio symbols but gives NO measurable cold-start or idle-RSS difference; the audio module is protocol-only, so no budget is claimed for it. Script: `native/scripts/host-coldstart.py <host-binary>...`. Not measured: Swift helper and Sample app cold start/RSS, per-track memory, any non-synthetic provider.
+
+## 10-minute soak of the bridge (2026-12-17, SIMULATED sources, headless, two viewers) — IO07/IO09 partial
+`node native/scripts/bridge-soak.mjs 600`: `monio-obs-demo` (1280x720 JPEG @30 fps + 48 kHz stereo PCM) with two websocket viewers. Result: viewer A and B each received 17,999 video frames (30.0 fps, identical, no frame missing) and viewer A 59,978 audio chunks (about 100/s); 0 video gaps over 100 ms, worst gap 87 ms; 8.8 Mbit/s per viewer; demo process RSS 14.6 -> 14.7 MiB over 600 s (no growth). Debug build, simulated sources, no OBS in the loop. Not measured: real camera/mic soak, 2 fps AI read alongside, JS pause of 2 s (IO07), 1080p60/1440p120/4K120 (IO09), CPU/GPU.
+
+## Profiles as one config source + checker (2026-12-17) — IO08 partial
+`native/profiles/{cua,studio}.toml` hold each profile's cargo features, Swift products, app bundle, deny markers, forbidden Info.plist keys and refused capabilities. `native/scripts/profile-check.sh <id>` (system Python 3.9, tiny TOML-subset reader) scans the built products (nm + strings) and the bundle's Info.plist against the profile. Results: `cua` PASS (helper, demo-app, approver: 0 denied markers; no camera/mic/audio-capture usage strings in MonioDemo.app); `studio` PASS (nothing denied that it contains). Negative control `profiles/control-fail.toml` (forbids what the Sample has) FAILS as required: 2858 markers, camera and microphone usage strings found.
+Still NOT generated from this config: the Swift composition targets, the Info.plist, the cargo build command and the package manifest (the checker only verifies artifacts; the build is still hand-written). The `cua` profile still lists `refused_capabilities` that no script reads yet (the Rust negative test `host/tests/no_audio.rs` covers audio.system).
+
+### Info.plist usage strings now come from the profile (2026-12-17)
+`profiles/<id>.toml` lines `usage_<Key> = "text"` are the only source of the usage descriptions: `native/scripts/profile-usage-plist.py <id>` prints them and both `build-demo-app.sh` (profile cua) and `build-sample-app.sh` (profile studio) splice them into Info.plist. `profile-check.sh` also fails a profile that both allows (`usage_*`) and denies (`deny_plist_keys`) the same key. Rebuilt both apps: MonioDemo has only the screen string, MonioSample screen+camera+microphone; cua/studio checks PASS, control-fail still FAILS. Still hand-written: Swift composition targets, the cargo command and the package manifest.
+
+### Rust host built from the profile (2026-12-17)
+`native/scripts/profile-build.sh <id>` reads `cargo_features` from `profiles/<id>.toml` and builds `monio-host` with `--no-default-features --features <list>` in its own target dir (`/Volumes/Portable2TB/build/monio-profile-<id>`), printing the size and audio-symbol count. cua: 1,386,144 bytes, 0 audio symbols; studio: 1,453,552 bytes, 77 audio symbols. Swift composition targets and the package manifest are still hand-written.
+
+## Doc 18 read in full; DEMO/SLIM status against it (2026-12-17)
+Checked against doc 18 section 4:
+- DEMO0 (synthetic bars+pulse recorded back from OBS): PASS (recording, then offset +2 ms median, see above).
+- DEMO1 (real picture + real sound, 30 s playback, repeat connect does not duplicate the source): PASS for real camera+mic (30.15 s) and for host-shared window; duplicate-name refusal observed. "Denied audio still allows silent preview" not exercised.
+- DEMO2 (optional OBS auto-add): wrong password -> `authFailed` observed; duplicate name -> refused (observed); App abnormal exit: `kill -9` of the publisher leaves 0 listeners on its port (lsof 2 -> 0, checked now). NOT tested: browser source missing, scene reload, permission revoke while publishing.
+- DEMO3 (remote devices through Xross): not applicable in this repo round (first round forbids Xross production changes).
+- SLIM: markers 0 in cua products, plist strings per profile, binary sizes, cold start/RSS for the Rust host recorded; still unreported: signed install size and process counts for the Swift products.
+Doc 18 also asks for the baselines `cargo test --workspace` (done), `swift test` (done), and `(cd bindings/ts && node --test ...)` (re-run: 6 tests pass).
+
+### Typed host dir in the Sample: PASS (2026-12-17)
+Clipboard paste (`clipboard_write` + cmd+v) enters text into the SwiftUI field where AX `set_value` does not commit. With a synthetic `monio-host --approve all` in `/Volumes/Portable2TB/tmp/mh`, pasting that path and clicking "Use host" made the Video source list show `Host: FixtureOne` and `Host: FixtureTwo` next to the camera and the test pattern. First connect to a host dir on an external volume triggers a macOS "access files on a removable volume" prompt for MonioSample (answered by the owner). Host stopped by pid afterwards.
+
+## MCP is native, in the `monio` binary (2026-12-17, owner correction)
+The owner pointed out that, like cua-driver, the MCP entry must be part of the native product and must not need a JavaScript runtime; TypeScript stays only as a client SDK. The earlier Node `bindings/ts/src/mcp.ts` (stdio + HTTP) was therefore DELETED.
+Now: `native/client/src/mcp.rs`, started with `monio --runtime-dir DIR mcp [--http [PORT]]` (Rust, std only: no async runtime, no new dependency). JSON-RPC 2.0 on stdio (newline-delimited) by default, or `POST /mcp` on 127.0.0.1 with a random 32-byte bearer token printed once on stderr, constant-time compare, any `Origin` header refused (403), wrong `Host` refused (403), 1 MiB body cap, 5 s read timeout. Two read-only tools: `monio_list_targets`, `monio_read_frame` (image content). No injection, camera, microphone, recording or OBS tool; the session asks only for the read-only capabilities and the host's own approval policy stays the authority (without `--grant screen.read` the read is refused, observed). It connects lazily, and drops the connection after any error so grants are re-checked.
+Evidence (SIMULATED provider): `native/host/tests/mcp.rs`: stdio (initialize, exactly the 2 tools, 3 targets, a frame containing `SRC-*`, unknown target and unknown tool `isError`, unknown method -32601) and HTTP (no token 401, wrong token 401, Origin 403, bad Host 403, tools work 200, notification 202). `cargo test --workspace` 66 passed 0 failed, clippy -D warnings (default and host `--no-default-features`), fmt, bindings/ts 6 tests.
+Not done: run from a real MCP client against a real window (needs Screen Recording granted to the host's helper), Streamable-HTTP SSE streaming (replies are plain JSON), a Swift/Sample-App embedded variant. The `monio` binary is read-only and contains no media code, so it can ship in the CUA profile.
+
+## MCP: now on the official `rmcp` SDK (2026-12-17, supersedes the hand-written server)
+
+The first native MCP (`client/src/mcp.rs`) was hand-written on std only. The owner objected: a hand-written server cannot be trusted to cover every MCP feature, and maintaining it costs more than depending on the SDK. A comparison confirmed the trade-off (hand-written 833 KB / 36 crates; minimal rmcp stdio server 1.45 MB / 85 crates, tokio required), and the official `rmcp` 3.15 client talked to the hand-written server fine, but that only proved the subset we implemented. Decision: use `rmcp`.
+
+- `monio mcp [--http [PORT]]` is now an `rmcp` server (tools via `#[tool_router]`, protocol negotiation, lifecycle and the Streamable HTTP transport are the SDK's). Same two read-only tools, same lazy host connection.
+- Cargo feature `mcp` on `monio-native-client` (default on). `--no-default-features` builds the small CLI without tokio/rmcp/axum: release `monio` is 747 KB without it, 7.1 MB with it (default release profile, not size-tuned).
+- HTTP guard around the SDK service (axum): 127.0.0.1 only, random bearer token printed once on stderr, constant-time compare, 401 without it; the SDK rejects any `Origin` header (origin validation on, empty allow-list) and non-loopback `Host`; body capped at 1 MiB.
+- Tests (`host/tests/mcp.rs`, synthetic host, SIMULATED): the official rmcp *client* drives both stdio and Streamable HTTP (handshake, list tools, list targets, read frame with the synthetic marker, unknown target is a tool error, unknown tool is refused); raw TCP checks 401 (no/wrong token) and 403 (Origin, Host). Workspace tests, clippy `-D warnings` with and without the feature pass.
+- Not verified: Claude Code or MCP Inspector as clients, `read_frame` against a real window (needs Screen Recording for the host helper, an owner action). The old hand-written server and its standalone conformance probe were removed.

@@ -1,0 +1,11 @@
+id = "studio"
+cargo_features = ["audio"]
+swift_products = ["monio-capture-helper", "monio-sample-app"]
+app_bundle = "MonioSample.app"
+usage_NSScreenCaptureUsageDescription = "Monio Sample shows the windows you choose and can capture system audio."
+usage_NSCameraUsageDescription = "Monio Sample shows the camera you choose and can hand it to OBS."
+usage_NSMicrophoneUsageDescription = "Monio Sample meters the microphone you choose and can hand it to OBS."
+deny = ["listener-on-lan", "virtual-driver", "obs-plugin"]
+deny_markers = []
+deny_plist_keys = []
+refused_capabilities = []

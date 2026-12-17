@@ -32,6 +32,13 @@ pub enum Approve {
     Apps(Vec<String>),
 }
 
+/// Capabilities whose backend is not compiled into this build. They are refused at `session.open` even when the
+/// operator passed `--grant` or a policy would allow them (a cut build must not advertise or grant what it lacks).
+#[cfg(feature = "audio")]
+const NOT_COMPILED_IN: &[&str] = &[];
+#[cfg(not(feature = "audio"))]
+const NOT_COMPILED_IN: &[&str] = &["audio.system"];
+
 /// Decides which of the requested capabilities a session may have: `(client label, requested) -> allowed`.
 /// The label is self-declared and untrusted. A panic denies everything (fail closed).
 /// (kernel-observed peer, self-declared client label, capabilities still requested) -> capabilities allowed.
@@ -581,14 +588,17 @@ fn serve_data(sh: &Arc<Shared>, c: &mut UnixStream, id: &Value, p: &Value, authe
     let Some((sid, sub_id, exp)) = entry.filter(|e| e.2 > std::time::Instant::now()) else {
         return fail(c, bad());
     };
-    let (Some(s), sub, asub) = (
-        sh.sessions.lock().unwrap().get(&sid).cloned(),
-        sh.hub.subscription(&sub_id),
-        sh.hub.audio.get(&sub_id),
-    ) else {
+    let Some(s) = sh.sessions.lock().unwrap().get(&sid).cloned() else {
         return fail(c, bad());
     };
-    if sub.is_none() && asub.is_none() {
+    let sub = sh.hub.subscription(&sub_id);
+    #[cfg(feature = "audio")]
+    let asub = sh.hub.audio.get(&sub_id);
+    #[cfg(feature = "audio")]
+    let unbound = sub.is_none() && asub.is_none();
+    #[cfg(not(feature = "audio"))]
+    let unbound = sub.is_none();
+    if unbound {
         return fail(c, bad());
     }
     let _ = exp;
@@ -656,35 +666,39 @@ fn serve_data(sh: &Arc<Shared>, c: &mut UnixStream, id: &Value, p: &Value, authe
             let mut l = s.lease_until.lock().unwrap();
             *l = (std::time::Instant::now() + sh.lease).min(s.hard_until);
         }
-        if req.get("method").and_then(Value::as_str) == Some("data.readAudio") {
-            // Audio is a FIFO, never latest-wins; a ticket for pictures cannot read audio and vice versa.
-            let r = match &asub {
-                Some(a) => {
-                    audio_read_checked(sh, &s, a, rp.get("timeoutMs").and_then(Value::as_u64))
+        #[cfg(feature = "audio")]
+        {
+            if req.get("method").and_then(Value::as_str) == Some("data.readAudio") {
+                // Audio is a FIFO, never latest-wins; a ticket for pictures cannot read audio and vice versa.
+                let r = match &asub {
+                    Some(a) => {
+                        audio_read_checked(sh, &s, a, rp.get("timeoutMs").and_then(Value::as_u64))
+                    }
+                    None => Err(RpcError::new(
+                        ErrorCode::BadRequest,
+                        "data.readAudio",
+                        "this data channel is not bound to an audio subscription",
+                    )),
+                };
+                let sent = match r {
+                    Ok((meta, pl)) => {
+                        let h =
+                            json!({"jsonrpc":"2.0","id":rid,"result":{"meta":meta,"len":pl.len()}});
+                        wire::write_frame(c, &serde_json::to_vec(&h).unwrap()).is_ok()
+                            && std::io::Write::write_all(c, &pl).is_ok()
+                    }
+                    Err(e) => wire::write_frame(
+                        c,
+                        &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":rid,"error":e.to_json()}))
+                            .unwrap(),
+                    )
+                    .is_ok(),
+                };
+                if !sent || !s.writable.load(Ordering::SeqCst) {
+                    return;
                 }
-                None => Err(RpcError::new(
-                    ErrorCode::BadRequest,
-                    "data.readAudio",
-                    "this data channel is not bound to an audio subscription",
-                )),
-            };
-            let sent = match r {
-                Ok((meta, pl)) => {
-                    let h = json!({"jsonrpc":"2.0","id":rid,"result":{"meta":meta,"len":pl.len()}});
-                    wire::write_frame(c, &serde_json::to_vec(&h).unwrap()).is_ok()
-                        && std::io::Write::write_all(c, &pl).is_ok()
-                }
-                Err(e) => wire::write_frame(
-                    c,
-                    &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":rid,"error":e.to_json()}))
-                        .unwrap(),
-                )
-                .is_ok(),
-            };
-            if !sent || !s.writable.load(Ordering::SeqCst) {
-                return;
+                continue;
             }
-            continue;
         }
         let Some(sub) = &sub else {
             let e = RpcError::new(
@@ -745,7 +759,7 @@ fn read_checked(
     latest: bool,
     timeout_ms: Option<u64>,
     max_age_ms: Option<u64>,
-) -> Result<(FrameMeta, Vec<u8>), RpcError> {
+) -> Result<(FrameMeta, Arc<[u8]>), RpcError> {
     let stopped = || RpcError::new(ErrorCode::Stopped, "capture.read", "session stopped");
     if !s.writable.load(Ordering::SeqCst) {
         return Err(stopped());
@@ -790,6 +804,7 @@ fn read_checked(
     Ok((meta, pl))
 }
 
+#[cfg(feature = "audio")]
 /// Next audio chunk of this subscriber's FIFO (waits up to `timeout_ms`, max 10 s). Stop wins.
 fn audio_read_checked(
     sh: &Arc<Shared>,
@@ -927,10 +942,12 @@ fn dispatch(
                 host_epoch: sh.hub.host_epoch.clone(),
                 host_proof,
                 features: {
+                    #[allow(unused_mut)] // audio feature may push a second entry
                     let mut f = vec![format!(
                         "capture.{name}{}",
                         if sim { ".simulated" } else { "" }
                     )];
+                    #[cfg(feature = "audio")]
                     if sh.hub.provider_supports_audio() {
                         f.push(format!(
                             "audio.system{}",
@@ -983,8 +1000,9 @@ fn dispatch(
                     "unknown capability",
                 ));
             }
-            let (mut granted, mut denied): (Vec<String>, Vec<String>) =
-                requested.into_iter().partition(|c| allowed(c));
+            let (mut granted, mut denied): (Vec<String>, Vec<String>) = requested
+                .into_iter()
+                .partition(|c| !NOT_COMPILED_IN.contains(&c.as_str()) && allowed(c));
             if let Some(pol) = sh.policy.as_ref().filter(|_| !granted.is_empty()) {
                 let label = p.get("client").and_then(Value::as_str).unwrap_or("unknown");
                 let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
@@ -1186,12 +1204,14 @@ fn dispatch(
             );
             Ok(json!({"ticket": ticket, "maxFrameBytes": MAX_DATA_FRAME, "expiresInMs": 10_000}))
         }
+        #[cfg(feature = "audio")]
         "audio.subscribe" => {
             let s = need_session(session)?;
             require(&s, "audio.system", "audio.subscribe")?;
             if !s.writable.load(Ordering::SeqCst) {
                 return Err(RpcError::new(
                     ErrorCode::Stopped,
+                    #[cfg(feature = "audio")]
                     "audio.subscribe",
                     "session stopped",
                 ));
@@ -1199,6 +1219,7 @@ fn dispatch(
             if sh.hub.audio.session_count(&s.id) >= MAX_SUBS {
                 return Err(RpcError::new(
                     ErrorCode::ResourceLimit,
+                    #[cfg(feature = "audio")]
                     "audio.subscribe",
                     "too many subscriptions",
                 ));
@@ -1209,6 +1230,7 @@ fn dispatch(
                 sh.hub.audio.unsubscribe(sub.id());
                 return Err(RpcError::new(
                     ErrorCode::Stopped,
+                    #[cfg(feature = "audio")]
                     "audio.subscribe",
                     "session stopped",
                 ));
@@ -1218,6 +1240,7 @@ fn dispatch(
                 "delivery": "fifo", "format": monio_native_core::audio::AUDIO_FORMAT}),
             )
         }
+        #[cfg(feature = "audio")]
         "audio.dataChannel" => {
             let s = need_session(session)?;
             require(&s, "audio.system", "audio.dataChannel")?;
@@ -1227,6 +1250,7 @@ fn dispatch(
             {
                 return Err(RpcError::new(
                     ErrorCode::NotAuthorized,
+                    #[cfg(feature = "audio")]
                     "audio.dataChannel",
                     "unknown subscription",
                 ));
@@ -1237,6 +1261,7 @@ fn dispatch(
             if t.len() >= MAX_TICKETS {
                 return Err(RpcError::new(
                     ErrorCode::ResourceLimit,
+                    #[cfg(feature = "audio")]
                     "audio.dataChannel",
                     "too many outstanding tickets",
                 ));
@@ -1248,12 +1273,14 @@ fn dispatch(
             );
             Ok(json!({"ticket": ticket, "maxFrameBytes": MAX_DATA_FRAME, "expiresInMs": 10_000}))
         }
+        #[cfg(feature = "audio")]
         "audio.unsubscribe" => {
             let s = need_session(session)?;
             let sid = param(&p, "subscription")?;
             if sh.hub.audio.session_of(sid).as_deref() != Some(&s.id) {
                 return Err(RpcError::new(
                     ErrorCode::NotFound,
+                    #[cfg(feature = "audio")]
                     "audio.unsubscribe",
                     "unknown subscription",
                 ));

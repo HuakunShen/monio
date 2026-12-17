@@ -71,7 +71,7 @@ fn list_incarnations_generation_filter_error_header_and_stop_gen() {
     let guard = p.start("1", 1, sink).unwrap();
     std::thread::sleep(Duration::from_millis(500));
     let frames = got.lock().unwrap();
-    let payloads: Vec<Vec<u8>> = frames.iter().map(|f| f.payload.clone()).collect();
+    let payloads: Vec<Vec<u8>> = frames.iter().map(|f| f.payload.to_vec()).collect();
     assert_eq!(
         payloads,
         vec![b"GOOD".to_vec(), b"STILL".to_vec(), b"STILL".to_vec()],

@@ -3,6 +3,7 @@
 //!   monio --runtime-dir DIR status
 //!   monio --runtime-dir DIR permissions [capability]   (default screen.read)
 //!   monio --runtime-dir DIR targets
+//!   monio --runtime-dir DIR mcp [--http [PORT]]      (native MCP server, read-only; see src/mcp.rs)
 //!   monio --runtime-dir DIR read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]
 //!
 //! It is only a client: it can read what the host and its approval policy allow, nothing more. Frames go to
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: monio --runtime-dir DIR <status|permissions [capability]|targets|read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]>"
+        "usage: monio --runtime-dir DIR <mcp [--http [PORT]]|status|permissions [capability]|targets|read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]>"
     );
     std::process::exit(2)
 }
@@ -41,6 +42,19 @@ fn main() {
     let Some(cmd) = rest.first().cloned() else {
         usage()
     };
+    #[cfg(feature = "mcp")]
+    if cmd == "mcp" {
+        // Native MCP server (stdio by default; `--http [PORT]` for loopback HTTP). Connects lazily on the first tool call.
+        let s = monio_native_client::mcp::Server::new(&dir);
+        match rest.iter().position(|x| x == "--http") {
+            Some(i) => {
+                let port = rest.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(0);
+                s.serve_http(port).unwrap_or_else(|e| fail("http", e));
+            }
+            None => s.serve_stdio().unwrap_or_else(|e| fail("stdio", e)),
+        }
+        return;
+    }
     let mut c = Client::connect(&dir, "monio-cli").unwrap_or_else(|e| fail("connect", e));
     match cmd.as_str() {
         "status" => {

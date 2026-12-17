@@ -16,5 +16,5 @@ libc = "0.2"
 hmac = "0.12"
 sha2 = "0.10"
 getrandom = "0.3"
-monio-native-core = { path = "core" }
+monio-native-core = { path = "core", default-features = false }
 monio-native-client = { path = "client" }

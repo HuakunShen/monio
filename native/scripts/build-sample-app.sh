@@ -22,10 +22,11 @@ cat > "$OUT/Contents/Info.plist" <<PL
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
-<key>NSScreenCaptureUsageDescription</key><string>Monio Sample shows the windows you choose and can capture system audio.</string>
-<key>NSCameraUsageDescription</key><string>Monio Sample shows the camera you choose and can hand it to OBS.</string>
-<key>NSMicrophoneUsageDescription</key><string>Monio Sample meters the microphone you choose and can hand it to OBS.</string>
+$(python3 "$ROOT/native/scripts/profile-usage-plist.py" studio)
 </dict></plist>
 PL
+# Prefer a stable identity (TCC keys grants on the designated requirement, not the cdhash): $SIGN_ID, else the first
+# "Apple Development" identity in the keychain, else ad-hoc.
+if [ -z "${SIGN_ID:-}" ]; then SIGN_ID=$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -1); fi
 codesign --force --sign "${SIGN_ID:--}" "$OUT" 2>&1 | tail -1
 echo "built $OUT"

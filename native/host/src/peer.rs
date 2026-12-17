@@ -254,9 +254,47 @@ pub fn peer_info(s: &UnixStream) -> PeerInfo {
             None => PeerInfo::default(),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::peer_identity(s)
+            .map(|(pid, path)| PeerInfo {
+                pid: Some(pid),
+                path: Some(path),
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = s;
         PeerInfo::default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    /// Kernel-observed peer: pid from `SO_PEERCRED` (fixed when the peer connected), executable from
+    /// `/proc/<pid>/exe`. If the pid does not resolve (exited, or an exec race that makes `exe` unreadable)
+    /// the answer is `None` and the policy falls back to the self-declared label. Informational only: the
+    /// same-uid check and token handshake remain the gates (a pid can be reused after the peer exits).
+    pub fn peer_identity(s: &UnixStream) -> Option<(i32, String)> {
+        let mut c: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut l = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let ok = unsafe {
+            libc::getsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut c as *mut _ as *mut _,
+                &mut l,
+            )
+        } == 0;
+        if !ok || c.pid <= 0 {
+            return None;
+        }
+        let exe = std::fs::read_link(format!("/proc/{}/exe", c.pid)).ok()?;
+        Some((c.pid, exe.to_string_lossy().into_owned()))
     }
 }
