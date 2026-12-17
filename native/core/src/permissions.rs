@@ -8,6 +8,7 @@ pub const CAPABILITIES: &[&str] = &[
     "screen.record",
     "audio.mic",
     "audio.playback",
+    "audio.system",
     "camera.read",
     "input.observe",
     "input.grab",

@@ -61,6 +61,20 @@ final class Streams: @unchecked Sendable {
 }
 let streams = Streams()
 
+// One shared system-audio capture (the host starts it on the first audio subscriber, stops it on the last).
+final class AudioSlot: @unchecked Sendable {
+  private var cur: (gen: Int, a: HelperAudio)?
+  private let l = NSLock()
+  func swap(_ n: (gen: Int, a: HelperAudio)?) -> HelperAudio? { l.lock(); defer { l.unlock() }; let o = cur?.a; cur = n; return o }
+  func take(gen: Int?) -> HelperAudio? {
+    l.lock(); defer { l.unlock() }
+    guard let c = cur, gen == nil || c.gen == gen else { return nil }
+    cur = nil
+    return c.a
+  }
+}
+let audioSlot = AudioSlot()
+
 func handle(_ line: String) async {
   guard let d = line.data(using: .utf8), let cmd = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return }
   switch cmd["cmd"] as? String {
@@ -97,6 +111,21 @@ func handle(_ line: String) async {
       }
       if let old = streams.set(id, gen, s) { await old.stop() }
     } catch { emit(["t": "stopped", "id": id, "gen": gen, "msg": "\(error)"]) }
+  case "audio_start":
+    let gen = (cmd["gen"] as? Int) ?? 0
+    if let old = audioSlot.swap(nil) { await old.stop() }  // never leave an earlier audio capture running
+    let a = HelperAudio(gen: gen) { h, p in emit(h, payload: p) }
+    do {
+      _ = audioSlot.swap((gen, a))
+      try await a.start()
+      emit(["t": "audio_started", "gen": gen])
+    } catch {
+      _ = audioSlot.take(gen: gen)
+      await a.stop()
+      emit(["t": "audio_error", "gen": gen, "msg": "\(error.localizedDescription)"])
+    }
+  case "audio_stop":
+    if let a = audioSlot.take(gen: cmd["gen"] as? Int) { await a.stop() }
   case "stop":
     // A stop for an older start (generation mismatch) must not stop a newer stream of the same window.
     if let id = cmd["id"] as? String, let s = streams.take(id, gen: cmd["gen"] as? Int) { await s.stop() }

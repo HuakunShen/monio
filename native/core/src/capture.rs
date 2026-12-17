@@ -42,6 +42,19 @@ pub trait Provider: Send + Sync {
     fn check_permission(&self, _capability: &str) -> Option<crate::permissions::Status> {
         None
     }
+    /// Whether `start_audio` can work (advertised as the `audio.system` feature).
+    fn supports_audio(&self) -> bool {
+        false
+    }
+    /// Start the ONE shared system-audio capture; dropping the guard stops it. Must refuse (never
+    /// prompt) when the OS permission is missing.
+    fn start_audio(&self, _sink: crate::audio::AudioSink) -> Result<Box<dyn Any + Send>, RpcError> {
+        Err(RpcError::new(
+            ErrorCode::Unsupported,
+            "audio.subscribe",
+            "this provider has no system audio",
+        ))
+    }
     fn list(&self) -> Vec<SourceDesc>;
     /// Start one physical capture. Dropping the returned guard stops it.
     fn start(
@@ -90,6 +103,8 @@ pub struct Hub {
     start_cv: std::sync::Condvar, // signalled whenever an in-flight start resolves
     next_entry: AtomicU64,
     pub physical_captures_started: AtomicU64,
+    /// System audio: one shared capture, a bounded FIFO per subscriber.
+    pub audio: crate::audio::AudioHub,
 }
 
 #[derive(Clone)]
@@ -131,10 +146,21 @@ impl Hub {
             start_cv: std::sync::Condvar::new(),
             next_entry: AtomicU64::new(1),
             physical_captures_started: AtomicU64::new(0),
+            audio: Default::default(),
         })
     }
     pub fn provider_permission(&self, capability: &str) -> Option<crate::permissions::Status> {
         self.provider.check_permission(capability)
+    }
+    pub fn provider_supports_audio(&self) -> bool {
+        self.provider.supports_audio()
+    }
+    pub fn audio_subscribe(
+        &self,
+        session: &str,
+    ) -> Result<crate::audio::AudioSubscription, RpcError> {
+        self.audio
+            .subscribe(session, |sink| self.provider.start_audio(sink))
     }
     pub fn provider_name(&self) -> (&'static str, bool) {
         (self.provider.name(), self.provider.is_simulated())
@@ -407,10 +433,11 @@ impl Hub {
         for i in &ids {
             self.unsubscribe(i);
         }
+        let n_audio = self.audio.release_session(session);
         let mut st = self.st.lock().unwrap();
         st.refs.retain(|_, i| i.session != session);
         st.ref_index.retain(|(s, _, _), _| s != session);
-        ids.len()
+        ids.len() + n_audio
     }
     pub fn ref_count(&self) -> usize {
         self.st.lock().unwrap().refs.len()
@@ -536,6 +563,12 @@ impl Provider for SyntheticProvider {
     }
     fn is_simulated(&self) -> bool {
         true
+    }
+    fn supports_audio(&self) -> bool {
+        true
+    }
+    fn start_audio(&self, sink: crate::audio::AudioSink) -> Result<Box<dyn Any + Send>, RpcError> {
+        Ok(crate::audio::synthetic_tone(sink))
     }
     fn list(&self) -> Vec<SourceDesc> {
         self.sources.lock().unwrap().clone()
