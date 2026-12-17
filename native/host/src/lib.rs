@@ -4,8 +4,10 @@
 #![allow(clippy::result_large_err)]
 pub mod approval;
 pub mod helper;
+mod options;
 pub mod peer;
 pub mod server;
 pub mod transport;
+pub use options::HostOptions;
 pub use peer::PeerInfo;
-pub use server::{Approve, HostConfig, RunningHost, SessionPolicy, start};
+pub use server::{Approve, HostConfig, RunningHost, SessionPolicy, start, start_with};

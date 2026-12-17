@@ -1,3 +1,4 @@
+use crate::options::HostOptions;
 use crate::transport::{self, Listener, Stream};
 use monio_native_core::capture::{Hub, Provider};
 use monio_native_core::error::{ErrorCode, RpcError};
@@ -167,7 +168,18 @@ fn data_channel_disabled_on_windows(sh: &Shared) -> bool {
     !sh.test_bypass_data_gate_nc.load(Ordering::SeqCst)
 }
 
+/// Starts a host with default [`HostOptions`].
 pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<RunningHost> {
+    start_with(cfg, provider, HostOptions::default())
+}
+
+/// Starts a host. `opts` is checked before any file, socket or thread is created.
+pub fn start_with(
+    cfg: HostConfig,
+    provider: Arc<dyn Provider>,
+    opts: HostOptions,
+) -> std::io::Result<RunningHost> {
+    let HostOptions {} = opts; // exhaustive: a new field does not compile until it is handled here
     let (socket, mut lock) = transport::prepare_endpoint(&cfg.runtime_dir)?;
     if cfg.token.as_ref().is_some_and(|t| t.len() < 32) {
         return Err(std::io::Error::new(
