@@ -38,6 +38,10 @@ pub trait Provider: Send + Sync {
     fn payload_format(&self) -> &'static str {
         "application/octet-stream"
     }
+    /// Real permission state when the provider can measure it (None: use the host's probe).
+    fn check_permission(&self, _capability: &str) -> Option<crate::permissions::Status> {
+        None
+    }
     fn list(&self) -> Vec<SourceDesc>;
     /// Start one physical capture. Dropping the returned guard stops it.
     fn start(
@@ -128,6 +132,9 @@ impl Hub {
             next_entry: AtomicU64::new(1),
             physical_captures_started: AtomicU64::new(0),
         })
+    }
+    pub fn provider_permission(&self, capability: &str) -> Option<crate::permissions::Status> {
+        self.provider.check_permission(capability)
     }
     pub fn provider_name(&self) -> (&'static str, bool) {
         (self.provider.name(), self.provider.is_simulated())

@@ -33,6 +33,9 @@ function pngCenter(b: Buffer): [number, number, number] {
 const near = (a: number[], e: number[]) => a.every((v, i) => Math.abs(v - e[i]) <= 60);
 await using c = await MonioClient.connect({ runtimeDir: process.argv[2], name: "real-capture" });
 await c.openSession();
+const perm = await c.permission("screen.read");
+console.log("permissions.check screen.read:", perm.state, "evidence", perm.evidence, "owner", perm.owner);
+if (perm.evidence === "simulated") { console.log("FAIL: permission evidence is simulated with a real provider"); process.exit(1); }
 const ts = await c.targets();
 const fixtures = ts.filter((t) => t.app === process.env.FIXTURE_APP);
 console.log("listed windows:", ts.length, "fixture windows:", fixtures.length, "(titles of other apps stay hidden)");

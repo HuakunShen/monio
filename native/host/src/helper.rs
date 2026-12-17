@@ -4,6 +4,7 @@
 //! travel over the control channel in v0 (a data channel is future work).
 use monio_native_core::capture::{Provider, RawFrame, Sink, SourceDesc};
 use monio_native_core::error::{ErrorCode, RpcError};
+use monio_native_core::permissions::Status;
 use serde_json::{Value, json};
 use std::any::Any;
 use std::collections::HashMap;
@@ -21,6 +22,8 @@ struct Inner {
     sinks: Mutex<HashMap<String, (u64, Sink)>>, // id -> (start generation, sink)
     start_gen: AtomicU64,
     last_list: Mutex<Vec<SourceDesc>>,
+    perms: Mutex<HashMap<String, Value>>,
+    perm_cv: Condvar,
     list: Mutex<Option<Vec<Value>>>,
     cv: Condvar,
     list_lock: Mutex<()>,
@@ -53,6 +56,8 @@ impl HelperProvider {
             sinks: Mutex::new(HashMap::new()),
             start_gen: AtomicU64::new(1),
             last_list: Mutex::new(vec![]),
+            perms: Mutex::new(HashMap::new()),
+            perm_cv: Condvar::new(),
             list: Mutex::new(None),
             cv: Condvar::new(),
             list_lock: Mutex::new(()),
@@ -115,6 +120,15 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                         .unwrap_or_default(),
                 );
                 i.cv.notify_all();
+            }
+            Some("permission") => {
+                if let Some(c) = h.get("capability").and_then(Value::as_str) {
+                    i.perms
+                        .lock()
+                        .unwrap()
+                        .insert(c.into(), h["status"].clone());
+                    i.perm_cv.notify_all();
+                }
             }
             Some("frame") => {
                 let id = h.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -196,6 +210,28 @@ impl Provider for HelperProvider {
     }
     fn payload_format(&self) -> &'static str {
         "image/png"
+    }
+    fn check_permission(&self, capability: &str) -> Option<Status> {
+        let cap: String = capability.chars().take(64).collect();
+        self.inner.perms.lock().unwrap().remove(&cap);
+        if !send(&self.inner, json!({"cmd": "permission", "capability": cap})) {
+            return None;
+        }
+        let mut perms = self.inner.perms.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !perms.contains_key(&cap) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            perms = self.inner.perm_cv.wait_timeout(perms, left).unwrap().0;
+        }
+        let v = perms.remove(&cap)?;
+        drop(perms);
+        let mut st: Status = serde_json::from_value(v).ok()?;
+        // The helper measures ITSELF; which app the OS attributes the grant to is unproven (M02).
+        st.owner = None;
+        Some(st)
     }
     fn list(&self) -> Vec<SourceDesc> {
         let _g = self.inner.list_lock.lock().unwrap();

@@ -65,6 +65,14 @@ func handle(_ line: String) async {
          "w": Int($0.frame.width), "h": Int($0.frame.height)] as [String: Any]
       }])
     } catch { emit(["t": "error", "id": "", "msg": "\(error)"]) }
+  case "permission":
+    // Read-only preflight of the helper process itself; never prompts.
+    let cap = (cmd["capability"] as? String) ?? ""
+    if let d = try? JSONEncoder().encode(MonioConsent.check(cap)),
+      let o = try? JSONSerialization.jsonObject(with: d)
+    {
+      emit(["t": "permission", "capability": cap, "status": o])
+    }
   case "start":
     guard let id = cmd["id"] as? String, let wid = UInt32(id) else { return emit(["t": "error", "id": "", "msg": "bad id"]) }
     let fps = (cmd["fps"] as? Int) ?? 30

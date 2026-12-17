@@ -657,7 +657,12 @@ fn dispatch(
             Ok(json!({"closed": true}))
         }
         "permissions.check" => {
-            Ok(serde_json::to_value(sh.probe.check(param(&p, "capability")?)).unwrap())
+            let cap = param(&p, "capability")?;
+            let st = sh
+                .hub
+                .provider_permission(cap)
+                .unwrap_or_else(|| sh.probe.check(cap));
+            Ok(serde_json::to_value(st).unwrap())
         }
         "targets.list" => {
             let s = need_session(session)?;
