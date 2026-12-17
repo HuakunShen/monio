@@ -224,7 +224,7 @@ fn denial_starts_a_cooldown_and_the_waiting_queue_is_capped() {
         })
         .collect();
     let allowed: usize = ts.into_iter().map(|t| t.join().unwrap()).sum();
-    assert!(allowed <= 4 && allowed >= 1, "served {allowed}");
+    assert!((1..=4).contains(&allowed), "served {allowed}");
     assert!(std::fs::read_to_string(&log).unwrap().lines().count() <= 4);
     drop(h);
     let _ = std::fs::remove_dir_all(&w);
