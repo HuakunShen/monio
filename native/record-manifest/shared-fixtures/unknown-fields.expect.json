@@ -1,0 +1,2 @@
+{ "decodes": true, "complete": false, "recovered": false, "state": "hibernating", "durationSec": 5,
+  "trackCount": 2, "problemCodes": ["state_unknown", "track_kind_unknown"], "extensionKeys": ["vendor.x"] }

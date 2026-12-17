@@ -1,0 +1,7 @@
+{
+  "schema": "monio.recording",
+  "version": 1,
+  "recordingId": "min1",
+  "createdAt": "2026-12-18T10:00:00Z",
+  "state": "idle"
+}

@@ -1,0 +1,22 @@
+{
+  "schema": "monio.recording",
+  "version": 1,
+  "recordingId": "rec0partial7a",
+  "complete": false,
+  "recovered": true,
+  "state": "failed",
+  "reason": "hostExit",
+  "createdAt": "2026-12-18T11:30:00Z",
+  "clock": { "base": "hostMonotonicNs", "hostEpoch": "ab12cd34", "t0HostNs": "9000000000" },
+  "durationSec": 12.5,
+  "pausedSec": 0,
+  "segments": [ { "mediaStartSec": 0, "mediaEndSec": 12.5, "hostStartNs": "9000000000", "hostEndNs": "21500000000" } ],
+  "tracks": [
+    { "id": "video", "kind": "video", "file": "video.mp4", "trackIndex": 0, "codec": "h264",
+      "width": 1280, "height": 720, "fpsNominal": 30, "framesWritten": 375, "framesDropped": 0 }
+  ],
+  "driftWarning": false,
+  "nonMonotonic": 0,
+  "releasedAt": null,
+  "extensions": {}
+}
