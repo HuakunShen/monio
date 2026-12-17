@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
     ERROR_PIPE_CONNECTED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, GetLastError,
-    HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree, STATUS_PENDING, SetHandleInformation,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree, STATUS_INVALID_HANDLE, STATUS_PENDING,
+    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSidToSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
@@ -34,7 +34,7 @@ use windows::Win32::Storage::FileSystem::{
     CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
     FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_NONE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_ANONYMOUS,
-    SECURITY_SQOS_PRESENT,
+    SECURITY_SQOS_PRESENT, WRITE_DAC,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
@@ -282,11 +282,11 @@ fn ws1a_admit_preauth_deadline_cuts_off_silent_partial_and_shutdown() {
     assert_eq!(r2, Err(AdmitRefusal::PreauthTimeout));
     assert!(t1.elapsed() < Duration::from_millis(500));
 
-    // 3) NC-24b-trickle: byte-by-byte slow client (1 byte every 50 ms) cannot reset single `due`
+    // 3) NC-24b-trickle: byte-by-byte slow client (1 byte every 40 ms for 600 ms) cannot reset single `due`
     let (_n_tr, mut s_tr, c_tr) = spawn_pipe_pair("trickle", &sddl, 0);
     let trickle_th = std::thread::spawn(move || {
-        for _ in 0..3 {
-            std::thread::sleep(Duration::from_millis(50));
+        for _ in 0..15 {
+            std::thread::sleep(Duration::from_millis(40));
             let mut w = 0u32;
             let ok = unsafe {
                 windows::Win32::Storage::FileSystem::WriteFile(
@@ -305,7 +305,7 @@ fn ws1a_admit_preauth_deadline_cuts_off_silent_partial_and_shutdown() {
     let r_tr = admit_with_facts(&mut s_tr, t_tr + Duration::from_millis(120), &facts);
     assert_eq!(r_tr, Err(AdmitRefusal::PreauthTimeout));
     assert!(
-        t_tr.elapsed() < Duration::from_millis(500),
+        t_tr.elapsed() < Duration::from_millis(350),
         "trickle client pushed deadline out to {:?}",
         t_tr.elapsed()
     );
@@ -887,6 +887,138 @@ fn ws1a_child_helper() {
         "sleeper" => {
             std::thread::sleep(Duration::from_secs(30));
         }
+        "nc2_write_dac_open" => {
+            let pipe_name = std::env::var("MONIO_WS1A_PIPE").unwrap();
+            let expect = std::env::var("MONIO_WS1A_EXPECT").unwrap();
+            let res = try_open_raw_client_access(&pipe_name, WRITE_DAC.0);
+            match expect.as_str() {
+                "denied" => assert_eq!(
+                    res.err(),
+                    Some(ERROR_ACCESS_DENIED.0),
+                    "NC-2 expected ERROR_ACCESS_DENIED (5) for WRITE_DAC"
+                ),
+                "ok" => assert!(
+                    res.is_ok(),
+                    "NC-2c expected WRITE_DAC open Ok without OW ACE, got err={:?}",
+                    res.err()
+                ),
+                other => panic!("unknown MONIO_WS1A_EXPECT: {other}"),
+            }
+        }
+        "mf7_broken_stderr" => {
+            let pipe_name = std::env::var("MONIO_WS1A_PIPE").unwrap();
+            let lock_path = std::env::var("MONIO_WS1A_LOCK").unwrap();
+            let ep_path = std::path::PathBuf::from(std::env::var("MONIO_WS1A_EP").unwrap());
+            let out_path = std::env::var("MONIO_WS1A_OUT").unwrap();
+            let facts = host_facts_from_current_process().unwrap();
+            let sddl = build_pipe_sddl(&facts);
+
+            // Confirm parent closed stderr pipe read-end so stderr writes really fail.
+            let stderr_write_err = std::io::stderr().write_all(b"mf7-probe\n").is_err();
+            assert!(
+                stderr_write_err,
+                "MF-7 test precondition: stderr write must fail on broken pipe"
+            );
+
+            // Negative control (MF-7c): reproduce e64ae113 order (eprintln! BEFORE mem::forget)
+            // on this broken stderr pipe -> must panic and release the guard instead of keeping it.
+            struct NcLockGuard(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for NcLockGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            struct NcDropper(Option<NcLockGuard>);
+            impl Drop for NcDropper {
+                fn drop(&mut self) {
+                    eprintln!("monio-nc-should-panic-on-broken-stderr");
+                    if let Some(g) = self.0.take() {
+                        std::mem::forget(g);
+                    }
+                }
+            }
+            let nc_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let nc_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(NcDropper(Some(NcLockGuard(nc_released.clone()))));
+            }));
+            assert!(
+                nc_res.is_err(),
+                "MF-7c: eprintln! must panic on broken stderr"
+            );
+            assert!(
+                nc_released.load(Ordering::SeqCst),
+                "MF-7c: panic before mem::forget must drop lock guard"
+            );
+
+            // Positive test: PoolLock::drop with broken stderr + undeletable endpoint + 150 ms
+            // join timeout MUST NOT panic, MUST retain all 48 handles, and MUST keep lock file.
+            std::fs::write(&ep_path, b"undeletable").unwrap();
+            let w_ep = wide(ep_path.to_str().unwrap());
+            let ep_hold = unsafe {
+                CreateFileW(
+                    PCWSTR(w_ep.as_ptr()),
+                    GENERIC_READ.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+                .unwrap()
+            };
+            let ep_hold = OwnedHandle::new(ep_hold);
+
+            let w_lock = wide(&lock_path);
+            let lf = unsafe {
+                CreateFileW(
+                    PCWSTR(w_lock.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_DELETE,
+                    None,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+                .unwrap()
+            };
+            let lf = OwnedHandle::new(lf);
+
+            let (listener, mut lock) =
+                PipePoolListener::bind(&pipe_name, &sddl, PIPE_POOL, Some(lf)).unwrap();
+            lock.set_endpoint_path(ep_path.clone());
+            let (stall_tx, stall_rx) = mpsc::channel();
+            lock.core().set_test_stall_rx(stall_rx);
+            lock.set_join_timeout(Duration::from_millis(150));
+            let core_ref = lock.core().clone();
+
+            drop(listener);
+            drop(lock); // Exercises BOTH broken-stderr log sites (remove_endpoint_path + timeout)!
+
+            assert!(core_ref.test_join_timed_out());
+            assert_eq!(core_ref.open_handle_count(), PIPE_POOL as usize);
+
+            // Lock file MUST still be held open by this process (ERROR_SHARING_VIOLATION = 32).
+            let reopen_err = unsafe {
+                CreateFileW(
+                    PCWSTR(w_lock.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            }
+            .err()
+            .map(|e| e.code().0 as u32 & 0xFFFF);
+            assert_eq!(reopen_err, Some(ERROR_SHARING_VIOLATION.0));
+
+            let _ = std::fs::remove_file(&lock_path);
+            drop(ep_hold);
+            let _ = std::fs::remove_file(&ep_path);
+            let _ = stall_tx.send(());
+            std::fs::write(&out_path, b"OK").unwrap();
+        }
         other => panic!("unknown MONIO_WS1A_CHILD_ROLE: {other}"),
     }
 }
@@ -1220,11 +1352,15 @@ fn try_create_raw_pipe(pipe_name: &str, first: bool, max_instances: u32) -> Resu
 }
 
 fn try_open_raw_client(pipe_name: &str) -> Result<OwnedHandle, u32> {
+    try_open_raw_client_access(pipe_name, GENERIC_READ.0 | GENERIC_WRITE.0)
+}
+
+fn try_open_raw_client_access(pipe_name: &str, desired_access: u32) -> Result<OwnedHandle, u32> {
     let w = wide(pipe_name);
     let res = unsafe {
         CreateFileW(
             PCWSTR(w.as_ptr()),
-            GENERIC_READ.0 | GENERIC_WRITE.0,
+            desired_access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             None,
             OPEN_EXISTING,
@@ -1334,7 +1470,7 @@ fn ws1a_mf1_stop_unblocks_blocked_accept_and_negative_control() {
     let facts = host_facts_from_current_process().unwrap();
     let sddl = build_pipe_sddl(&facts);
 
-    // Positive control: stop() wakes pool FIRST, so blocked accept() unblocks and returns < 1 s.
+    // Positive control: stop() wakes blocked accept() via AcceptQueue and returns < 1 s.
     {
         let pname = unique_test_pipe("mf1-ok");
         let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
@@ -1362,10 +1498,85 @@ fn ws1a_mf1_stop_unblocks_blocked_accept_and_negative_control() {
         drop(lock);
     }
 
-    // Negative control (MF-1c): old order (take accept_rx before stop_pool) deadlocks while accept() blocks.
+    // Negative control (MF-1c): if stop_pool() skips waking AcceptQueue while the pool thread
+    // has not exited yet, accept() stays blocked instead of unblocking on stop().
     {
         let pname = unique_test_pipe("mf1-nc");
         let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        lock.core().set_test_skip_accept_wake_on_stop(true);
+        let (stall_tx, stall_rx) = mpsc::channel();
+        lock.core().set_test_stall_before_park_rx(stall_rx);
+        let listener = Arc::new(listener);
+        let l2 = listener.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let acc_th = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let r = l2.accept();
+            let _ = done_tx.send(r);
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+
+        listener.stop(&mut lock);
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(250)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "MF-1c: without AcceptQueue wake, accept() must remain blocked"
+        );
+
+        let _ = stall_tx.send(());
+        let core_ref = lock.core().clone();
+        let acc_res = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(acc_res, Err(ref e) if e.kind() == ErrorKind::ConnectionAborted));
+        acc_th.join().unwrap();
+        drop(listener);
+        drop(lock);
+        assert_eq!(core_ref.open_handle_count(), 0);
+    }
+}
+
+#[test]
+fn ws1a_mf6_stuck_pool_with_blocked_accept_bounds_stop_and_drop() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let tmp = std::env::temp_dir().join(format!("monio-mf6-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Positive test (MF-6): pool thread wedges BEFORE releasing/parking slots while accept()
+    // is blocked. Both `stop_pool` + `accept` join AND `PoolLock::drop` complete within the
+    // bounded timeout, endpoint file is removed, handles stay unclosed, and lock file stays locked.
+    {
+        let pname = unique_test_pipe("mf6-ok");
+        let ep = tmp.join("mf6.endpoint");
+        let lock_path = tmp.join("mf6.lock");
+        std::fs::write(&ep, pname.as_bytes()).unwrap();
+        let wlock = wide(lock_path.to_str().unwrap());
+        let lf = unsafe {
+            CreateFileW(
+                PCWSTR(wlock.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_DELETE,
+                None,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .unwrap()
+        };
+        let lf = OwnedHandle::new(lf);
+
+        let (listener, mut lock) =
+            PipePoolListener::bind(&pname, &sddl, PIPE_POOL, Some(lf)).unwrap();
+        lock.set_endpoint_path(ep.clone());
+        lock.set_join_timeout(Duration::from_millis(150));
+        let (stall_tx, stall_rx) = mpsc::channel();
+        lock.core().set_test_stall_before_park_rx(stall_rx);
+        let core_ref = lock.core().clone();
+
         let listener = Arc::new(listener);
         let l2 = listener.clone();
         let (started_tx, started_rx) = mpsc::channel();
@@ -1374,32 +1585,310 @@ fn ws1a_mf1_stop_unblocks_blocked_accept_and_negative_control() {
             l2.accept()
         });
         started_rx.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(60));
 
-        let l3 = listener.clone();
-        let core_ref = lock.core().clone();
-        let (done_tx, done_rx) = mpsc::channel();
-        let stop_th = std::thread::spawn(move || {
-            l3.test_stop_deadlock_order(&mut lock);
-            let _ = done_tx.send(lock);
-        });
-        // Old order MUST deadlock while accept() is blocked with 0 clients.
+        // Simulate `server::stop_inner` + `PoolLock::drop`: wake/stop, join accept thread, drop lock.
+        let t0 = Instant::now();
+        listener.stop(&mut lock);
+        let acc_res = acc_th.join().unwrap();
         assert!(
-            matches!(
-                done_rx.recv_timeout(Duration::from_millis(250)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ),
-            "MF-1c negative control expected deadlock with old lock order"
+            matches!(acc_res, Err(ref e) if e.kind() == ErrorKind::ConnectionAborted),
+            "blocked accept must wake immediately even while pool thread is wedged"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "stop + accept join hung for {:?}",
+            t0.elapsed()
+        );
+        drop(listener);
+        drop(lock);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "total stop + drop exceeded bound: {:?}",
+            t0.elapsed()
         );
 
-        // Break the deadlock via core_ref so stop_th can finish and clean up.
-        core_ref.test_force_stop_and_release(None);
-        let lock = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let _ = acc_th.join().unwrap();
-        stop_th.join().unwrap();
+        assert!(!ep.exists(), "endpoint must be deleted even if pool stuck");
+        assert!(
+            core_ref.test_join_timed_out(),
+            "5 s (150 ms) timeout must fire"
+        );
+        assert_eq!(
+            core_ref.open_handle_count(),
+            PIPE_POOL as usize,
+            "handles must stay open while wedged pool thread may still use them"
+        );
+        let reopen_err = unsafe {
+            CreateFileW(
+                PCWSTR(wlock.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .err()
+        .map(|e| e.code().0 as u32 & 0xFFFF);
+        assert_eq!(
+            reopen_err,
+            Some(ERROR_SHARING_VIOLATION.0),
+            "lock file must stay locked until process exit"
+        );
+
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = stall_tx.send(());
+    }
+
+    // Negative control (MF-6c): without AcceptQueue wake in `stop_pool` (e64ae113 behavior when
+    // pool thread stalls before dropping tx), `accept` stays wedged past the timeout and blocks stop.
+    {
+        let pname = unique_test_pipe("mf6-nc");
+        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        lock.set_join_timeout(Duration::from_millis(150));
+        lock.core().set_test_skip_accept_wake_on_stop(true);
+        let (stall_tx, stall_rx) = mpsc::channel();
+        lock.core().set_test_stall_before_park_rx(stall_rx);
+        let core_ref = lock.core().clone();
+
+        let listener = Arc::new(listener);
+        let l2 = listener.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (acc_done_tx, acc_done_rx) = mpsc::channel();
+        let acc_th = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let r = l2.accept();
+            let _ = acc_done_tx.send(r);
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+
+        listener.stop(&mut lock);
+        assert!(
+            matches!(
+                acc_done_rx.recv_timeout(Duration::from_millis(350)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "MF-6c: wedged pool without AcceptQueue wake must leave accept blocked"
+        );
+
+        // Unblock stalled pool thread so test cleans up without leaking.
+        let _ = stall_tx.send(());
+        let acc_res = acc_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(acc_res, Err(ref e) if e.kind() == ErrorKind::ConnectionAborted));
+        acc_th.join().unwrap();
         drop(listener);
         drop(lock);
         assert_eq!(core_ref.open_handle_count(), 0);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ws1a_mf7_broken_stderr_does_not_panic_and_keeps_lock_and_handles() {
+    let exe = std::env::current_exe().unwrap();
+    let tmp = std::env::temp_dir().join(format!("monio-mf7-stderr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let pname = unique_test_pipe("mf7-stderr");
+    let lock_path = tmp.join("mf7.lock");
+    let ep_path = tmp.join("mf7.endpoint");
+    let out_path = tmp.join("mf7.out");
+
+    let mut child = std::process::Command::new(&exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "transport::windows::tests::ws1a_child_helper",
+            "--nocapture",
+        ])
+        .env("MONIO_WS1A_CHILD_ROLE", "mf7_broken_stderr")
+        .env("MONIO_WS1A_PIPE", &pname)
+        .env("MONIO_WS1A_LOCK", &lock_path)
+        .env("MONIO_WS1A_EP", &ep_path)
+        .env("MONIO_WS1A_OUT", &out_path)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Immediately close read-end of child's stderr pipe so every stderr write fails!
+    drop(child.stderr.take());
+
+    let st = child.wait().unwrap();
+    assert!(st.success(), "mf7_broken_stderr child failed: {st}");
+    assert_eq!(std::fs::read_to_string(&out_path).unwrap(), "OK");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ws1a_mf7_running_panic_parks_all_48_while_endpoint_exists() {
+    let facts = host_facts_from_current_process().unwrap();
+    let sddl = build_pipe_sddl(&facts);
+    let tmp = std::env::temp_dir().join(format!("monio-mf7-panic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Positive test (MF-7 item 3): pool thread panics while RunState::Running AND endpoint exists.
+    // All 48 instances MUST be parked (not closed!), accept() MUST wake with Err, and squatters
+    // MUST still fail both (a) and (b) while endpoint remains on disk.
+    {
+        let pname = unique_test_pipe("mf7-runpanic");
+        let ep = tmp.join("mf7p.endpoint");
+        std::fs::write(&ep, pname.as_bytes()).unwrap();
+
+        let (listener, lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let mut lock = lock;
+        lock.set_endpoint_path(ep.clone());
+        let core_ref = lock.core().clone();
+
+        let listener = Arc::new(listener);
+        let l2 = listener.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let acc_th = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            l2.accept()
+        });
+        started_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Inject panic while Running (before stop is called, while `ep` still exists).
+        core_ref.set_test_panic_while_running(true);
+        let acc_res = acc_th.join().unwrap();
+        assert!(
+            matches!(acc_res, Err(ref e) if e.kind() == ErrorKind::ConnectionAborted),
+            "accept() must wake on pool thread panic"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !lock.is_pool_thread_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(lock.is_pool_thread_finished());
+
+        assert!(ep.exists(), "endpoint still exists right after pool panic");
+        assert_eq!(
+            core_ref.open_handle_count(),
+            PIPE_POOL as usize,
+            "all 48 handles must be parked while endpoint still exists"
+        );
+        assert_eq!(
+            try_create_raw_pipe(&pname, true, PIPE_POOL),
+            Err(ERROR_ACCESS_DENIED.0),
+            "squatter (a) must fail while endpoint exists"
+        );
+        assert_eq!(
+            try_create_raw_pipe(&pname, false, PIPE_POOL),
+            Err(ERROR_PIPE_BUSY.0),
+            "squatter (b) must fail while endpoint exists"
+        );
+
+        drop(listener);
+        drop(lock);
+        assert!(!ep.exists());
+        assert_eq!(core_ref.open_handle_count(), 0);
+        assert_eq!(
+            try_open_raw_client(&pname).err(),
+            Some(ERROR_FILE_NOT_FOUND.0)
+        );
+    }
+
+    // Negative control (MF-7c-panic): without PoolSlotsGuard parking handles on Running panic,
+    // all 48 handles close while `ep` still exists, allowing squatter (a) to steal the pipe name!
+    {
+        let pname = unique_test_pipe("mf7-runpanic-nc");
+        let ep = tmp.join("mf7p-nc.endpoint");
+        std::fs::write(&ep, pname.as_bytes()).unwrap();
+
+        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        lock.set_endpoint_path(ep.clone());
+        let core_ref = lock.core().clone();
+        core_ref.set_test_skip_park_on_panic(true);
+
+        core_ref.set_test_panic_while_running(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !lock.is_pool_thread_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(lock.is_pool_thread_finished());
+
+        assert!(ep.exists());
+        assert_eq!(core_ref.open_handle_count(), 0);
+        assert_eq!(
+            try_create_raw_pipe(&pname, true, PIPE_POOL),
+            Ok(()),
+            "MF-7c-panic: closing instead of parking on panic allows squatter while endpoint exists"
+        );
+
+        drop(listener);
+        drop(lock);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ws1a_nc_2_write_dac_refused_and_missing_ow_negative_control() {
+    let facts = host_facts_from_current_process().unwrap();
+    let exe = std::env::current_exe().unwrap();
+
+    // NC-2 (same-logon different child process): normal SDDL has (A;;RC;;;OW) + no WRITE_DAC on
+    // logon SID, so CreateFileW(WRITE_DAC) MUST fail with ERROR_ACCESS_DENIED (5).
+    {
+        let real_sddl = build_pipe_sddl(&facts);
+        let pname = unique_test_pipe("nc2-ok");
+        let (listener, mut lock) =
+            PipePoolListener::bind(&pname, &real_sddl, PIPE_POOL, None).unwrap();
+
+        let st = std::process::Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "transport::windows::tests::ws1a_child_helper",
+                "--nocapture",
+            ])
+            .env("MONIO_WS1A_CHILD_ROLE", "nc2_write_dac_open")
+            .env("MONIO_WS1A_PIPE", &pname)
+            .env("MONIO_WS1A_EXPECT", "denied")
+            .status()
+            .unwrap();
+        assert!(st.success(), "NC-2 child failed: {st}");
+
+        let acc = listener.accept_timeout(Duration::from_millis(100));
+        assert!(
+            matches!(acc, Err(ref e) if e.kind() == ErrorKind::TimedOut),
+            "denied WRITE_DAC open must not yield a connection"
+        );
+        listener.stop(&mut lock);
+    }
+
+    // NC-2c negative control: test-only SDDL omitting (A;;RC;;;OW) gives the owner implicit
+    // WRITE_DAC, so the same-user child's CreateFileW(WRITE_DAC) SUCCEEDS (`Ok`).
+    {
+        let no_ow_sddl = format!(
+            "O:{}D:P(A;;0x0012019F;;;{})S:(ML;;NWNR;;;ME)",
+            facts.user_sid, facts.logon_sid
+        );
+        let pname = unique_test_pipe("nc2-nc");
+        let (listener, mut lock) =
+            PipePoolListener::bind(&pname, &no_ow_sddl, PIPE_POOL, None).unwrap();
+
+        let st = std::process::Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "transport::windows::tests::ws1a_child_helper",
+                "--nocapture",
+            ])
+            .env("MONIO_WS1A_CHILD_ROLE", "nc2_write_dac_open")
+            .env("MONIO_WS1A_PIPE", &pname)
+            .env("MONIO_WS1A_EXPECT", "ok")
+            .status()
+            .unwrap();
+        assert!(st.success(), "NC-2c negative control child failed: {st}");
+        listener.stop(&mut lock);
     }
 }
 
@@ -1568,6 +2057,7 @@ fn ws1a_mf3_overlapped_cancelled_before_drop_on_spawn_fail_and_panic_and_nc() {
         )
         .unwrap();
         let core_ref = lock.core().clone();
+        core_ref.set_test_skip_park_on_panic(true);
         core_ref.set_test_panic_on_stop(true);
         listener.stop(&mut lock);
         drop(listener);
@@ -1653,9 +2143,10 @@ fn ws1a_t_shut_1_strict_handles_and_t_shut_1c() {
         .env("MONIO_WS1A_PIPE", &p_nc)
         .status()
         .unwrap();
-    assert!(
-        !st_nc.success(),
-        "T-SHUT-1c negative control MUST fail under strict handle checks"
+    assert_eq!(
+        st_nc.code(),
+        Some(STATUS_INVALID_HANDLE.0),
+        "T-SHUT-1c negative control MUST fail with STATUS_INVALID_HANDLE (0xC0000008)"
     );
 }
 
@@ -1749,7 +2240,15 @@ fn ws1a_t_shut_4_and_4c_second_process_and_endpoint_ordering() {
             .env("MONIO_WS1A_DURATION_MS", "1500")
             .spawn()
             .unwrap();
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
         while !ready.exists() {
+            if let Some(st) = child.try_wait().unwrap() {
+                panic!("squatter_loop child exited before signalling ready: {st}");
+            }
+            assert!(
+                Instant::now() < ready_deadline,
+                "squatter_loop child ready timeout"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
 
@@ -1819,7 +2318,15 @@ fn ws1a_t_shut_4_and_4c_second_process_and_endpoint_ordering() {
             .env("MONIO_WS1A_DURATION_MS", "800")
             .spawn()
             .unwrap();
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
         while !ready.exists() {
+            if let Some(st) = child.try_wait().unwrap() {
+                panic!("squatter_loop child exited before signalling ready: {st}");
+            }
+            assert!(
+                Instant::now() < ready_deadline,
+                "squatter_loop child ready timeout"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
 
@@ -1873,7 +2380,15 @@ fn ws1a_t_shut_4r_200_cycles_second_process() {
         .env("MONIO_WS1A_STOP_FLAG", &stop_flag)
         .spawn()
         .unwrap();
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
     while !ready.exists() {
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!("T-SHUT-4r child exited before signalling ready: {st}");
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "T-SHUT-4r child ready timeout"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 
@@ -1891,9 +2406,11 @@ fn ws1a_t_shut_4r_200_cycles_second_process() {
     assert!(child.wait().unwrap().success());
     let txt = std::fs::read_to_string(&out).unwrap();
     let nums: Vec<u64> = txt.split_whitespace().map(|s| s.parse().unwrap()).collect();
+    println!("T-SHUT-4r: attempts={} violations={}", nums[0], nums[1]);
     assert!(
-        nums[0] > 0,
-        "T-SHUT-4r second process must observe unchanged endpoint during 200 cycles"
+        nums[0] >= 20,
+        "T-SHUT-4r second process must observe >= 20 unchanged endpoints during 200 cycles, got {}",
+        nums[0]
     );
     assert_eq!(
         nums[1], 0,
@@ -1970,10 +2487,12 @@ fn ws1a_t_shut_6_closing_instances_parked_and_never_rearmed() {
                 None,
             )
         };
-        if rr.is_err() {
-            let e = unsafe { GetLastError().0 };
-            assert!(e == 109 || e == 233, "unexpected client read error {e}");
-        }
+        assert!(
+            rr.is_err(),
+            "T-SHUT-6 kept-open client read must fail on disconnect"
+        );
+        let e = unsafe { GetLastError().0 };
+        assert!(e == 109 || e == 233, "unexpected client read error {e}");
     }
 
     drop(lock);
@@ -2329,22 +2848,29 @@ fn two_logon_server() {
 }
 
 /// P-02 SSH Session 0 client role (marked #[ignore] because plain cargo test has only one logon).
-/// Requires `MONIO_TWO_LOGON_EXPECT` (`ok`, `denied`, `not_found`) and asserts the kernel outcome.
+/// Requires `MONIO_TWO_LOGON_EXPECT` (`ok`, `denied`, `not_found`, `write_dac_denied`) and asserts the kernel outcome.
 #[ignore = "needs two SSH logons"]
 #[test]
 fn two_logon_client() {
     let pipe_name = std::env::var("MONIO_TWO_LOGON_PIPE").expect("MONIO_TWO_LOGON_PIPE");
     let expect = std::env::var("MONIO_TWO_LOGON_EXPECT")
-        .expect("MONIO_TWO_LOGON_EXPECT must be set to ok|denied|not_found");
+        .expect("MONIO_TWO_LOGON_EXPECT must be set to ok|denied|not_found|write_dac_denied");
     let facts = host_facts_from_current_process().unwrap();
     println!(
         "two_logon_client user={} logon={} session={} expect={}",
         facts.user_sid, facts.logon_sid, facts.session_id, expect
     );
-    let res = try_open_raw_client(&pipe_name);
+    let desired_access = if expect == "write_dac_denied" {
+        WRITE_DAC.0
+    } else {
+        GENERIC_READ.0 | GENERIC_WRITE.0
+    };
+    let res = try_open_raw_client_access(&pipe_name, desired_access);
     match &res {
         Ok(h) => {
-            write_all_sync_handle(h.raw(), b"\x00\x00\x00\x01");
+            if desired_access != WRITE_DAC.0 {
+                write_all_sync_handle(h.raw(), b"\x00\x00\x00\x01");
+            }
             println!("two_logon_client open=OK");
         }
         Err(e) => {
@@ -2357,7 +2883,7 @@ fn two_logon_client() {
             "expected CreateFileW Ok, got err={:?}",
             res.err()
         ),
-        "denied" => assert_eq!(
+        "denied" | "write_dac_denied" => assert_eq!(
             res.err(),
             Some(ERROR_ACCESS_DENIED.0),
             "expected ERROR_ACCESS_DENIED (5)"

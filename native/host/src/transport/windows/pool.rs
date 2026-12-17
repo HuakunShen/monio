@@ -2,12 +2,12 @@ use super::OwnedHandle;
 use super::pipe::{PIPE_BUFFER_BYTES, PipeStream};
 use super::security::{create_non_inheritable_event, create_pipe_instance_with_flags};
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 #[cfg(test)]
@@ -23,6 +23,101 @@ use windows::Win32::System::Threading::{SetEvent, WaitForMultipleObjects, WaitFo
 const CLOSING_DRAIN_BUDGET: Duration = Duration::from_millis(250);
 const CLOSING_POLL_STEP: Duration = Duration::from_millis(10);
 const POOL_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Writes a diagnostic line to stderr without ever panicking if stderr is a broken/closed pipe
+/// (MF-7: avoids unwinding out of `PoolLock::drop` or `run_pool_thread`).
+fn log_stderr(args: std::fmt::Arguments<'_>) {
+    let mut err = io::stderr();
+    let _ = err.write_fmt(args);
+    let _ = err.write_all(b"\n");
+}
+
+struct AcceptQueueState {
+    stopped: bool,
+    queue: VecDeque<io::Result<PipeStream>>,
+}
+
+struct AcceptQueue {
+    state: Mutex<AcceptQueueState>,
+    cv: Condvar,
+}
+
+impl AcceptQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(AcceptQueueState {
+                stopped: false,
+                queue: VecDeque::new(),
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Enqueues an accepted stream unless stopped; returns `Some(item)` on stop so the caller
+    /// drops `PipeStream` outside every mutex (`14` §3 note 2).
+    fn push(&self, item: io::Result<PipeStream>) -> Option<io::Result<PipeStream>> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stopped {
+            return Some(item);
+        }
+        st.queue.push_back(item);
+        self.cv.notify_one();
+        None
+    }
+
+    /// Marks stopped, drains queued items so the caller drops them outside mutex, and wakes all
+    /// threads blocked in `accept` / `accept_timeout` (MF-6).
+    fn stop_and_drain(&self) -> Vec<io::Result<PipeStream>> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stopped = true;
+        let drained: Vec<_> = st.queue.drain(..).collect();
+        self.cv.notify_all();
+        drained
+    }
+
+    fn pop_blocking(&self) -> io::Result<PipeStream> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.stopped {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "listener stopped",
+                ));
+            }
+            if let Some(item) = st.queue.pop_front() {
+                return item;
+            }
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn pop_timeout(&self, timeout: Duration) -> io::Result<PipeStream> {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.stopped {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "listener stopped",
+                ));
+            }
+            if let Some(item) = st.queue.pop_front() {
+                return item;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "accept timed out"));
+            };
+            let (next_st, wait_res) = self
+                .cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = next_st;
+            if wait_res.timed_out() && st.queue.is_empty() && !st.stopped {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "accept timed out"));
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunState {
@@ -75,6 +170,7 @@ struct PoolState {
 
 pub(crate) struct PoolCore {
     state: Mutex<PoolState>,
+    accept_q: AcceptQueue,
     stop_ev: OwnedHandle,
     wake_ev: OwnedHandle,
     open_handles: Arc<AtomicUsize>,
@@ -91,9 +187,17 @@ pub(crate) struct PoolCore {
     #[cfg(test)]
     test_stall_gate: Mutex<Option<mpsc::Receiver<()>>>,
     #[cfg(test)]
+    test_stall_before_park_gate: Mutex<Option<mpsc::Receiver<()>>>,
+    #[cfg(test)]
+    test_skip_accept_wake_on_stop: AtomicBool,
+    #[cfg(test)]
+    test_skip_park_on_panic: AtomicBool,
+    #[cfg(test)]
     test_rearm_count: AtomicUsize,
     #[cfg(test)]
     test_panic_on_stop: AtomicBool,
+    #[cfg(test)]
+    test_panic_while_running: AtomicBool,
 }
 
 impl PoolCore {
@@ -103,7 +207,7 @@ impl PoolCore {
 
     #[cfg(test)]
     pub(crate) fn test_counts(&self) -> (usize, usize, usize) {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (st.closing.len(), st.rearm.len(), st.parked.len())
     }
 
@@ -123,15 +227,40 @@ impl PoolCore {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_test_stall_before_park_rx(&self, rx: mpsc::Receiver<()>) {
+        *self.test_stall_before_park_gate.lock().unwrap() = Some(rx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_skip_accept_wake_on_stop(&self, skip: bool) {
+        self.test_skip_accept_wake_on_stop
+            .store(skip, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_skip_park_on_panic(&self, skip: bool) {
+        self.test_skip_park_on_panic.store(skip, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_test_panic_on_stop(&self, panic_on_stop: bool) {
         self.test_panic_on_stop
             .store(panic_on_stop, Ordering::SeqCst);
     }
 
     #[cfg(test)]
+    pub(crate) fn set_test_panic_while_running(&self, panic_running: bool) {
+        self.test_panic_while_running
+            .store(panic_running, Ordering::SeqCst);
+        unsafe {
+            let _ = SetEvent(self.wake_ev.raw());
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_force_stop_and_release(&self, th: Option<JoinHandle<()>>) {
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.run == RunState::Running {
                 st.run = RunState::Stopping;
             }
@@ -140,11 +269,13 @@ impl PoolCore {
             let _ = SetEvent(self.stop_ev.raw());
             let _ = SetEvent(self.wake_ev.raw());
         }
+        let drained = self.accept_q.stop_and_drain();
+        drop(drained);
         if let Some(t) = th {
             let _ = t.join();
         }
         let to_close = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.run = RunState::Released;
             let mut v = Vec::new();
             v.append(&mut st.parked);
@@ -161,7 +292,7 @@ impl PoolCore {
 
     pub(crate) fn return_handle(&self, slot: usize, handle: TrackedPipeHandle) {
         let run = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match st.run {
                 RunState::Running => {
                     st.closing.push(ClosingEntry {
@@ -190,7 +321,7 @@ impl PoolCore {
             let _ = CancelIoEx(handle.raw(), None);
             let _ = DisconnectNamedPipe(handle.raw());
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match st.run {
             RunState::Stopping | RunState::Running => st.parked.push(handle),
             RunState::Released => {
@@ -336,7 +467,6 @@ pub(crate) struct PoolLock {
     join_timeout: Duration,
     endpoint_path: Option<PathBuf>,
     _lock_file: Option<OwnedHandle>,
-    accept_rx_for_cleanup: Option<mpsc::Receiver<io::Result<PipeStream>>>,
 }
 
 impl PoolLock {
@@ -346,10 +476,6 @@ impl PoolLock {
 
     pub(crate) fn set_endpoint_path(&mut self, path: PathBuf) {
         self.endpoint_path = Some(path);
-    }
-
-    pub(crate) fn attach_cleanup_rx(&mut self, rx: mpsc::Receiver<io::Result<PipeStream>>) {
-        self.accept_rx_for_cleanup = Some(rx);
     }
 
     #[cfg(test)]
@@ -391,7 +517,7 @@ impl PoolLock {
 
     pub(crate) fn stop_pool(&self) {
         let should_wake = {
-            let mut st = self.core.state.lock().unwrap();
+            let mut st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.run == RunState::Running {
                 st.run = RunState::Stopping;
                 true
@@ -404,6 +530,17 @@ impl PoolLock {
                 let _ = SetEvent(self.core.stop_ev.raw());
                 let _ = SetEvent(self.core.wake_ev.raw());
             }
+        }
+        #[cfg(test)]
+        let skip_accept_wake = self
+            .core
+            .test_skip_accept_wake_on_stop
+            .load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let skip_accept_wake = false;
+        if !skip_accept_wake {
+            let drained = self.core.accept_q.stop_and_drain();
+            drop(drained);
         }
     }
 
@@ -419,10 +556,10 @@ impl PoolLock {
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     Err(e) => {
-                        eprintln!(
+                        log_stderr(format_args!(
                             "monio: failed to remove endpoint file {} before closing pipes: {e}",
                             ep.display()
-                        );
+                        ));
                         break;
                     }
                 }
@@ -451,14 +588,7 @@ impl Drop for PoolLock {
             return;
         }
 
-        // Step 2: drain any unconsumed accepted streams before joining pool thread.
-        if let Some(rx) = self.accept_rx_for_cleanup.take() {
-            while let Ok(item) = rx.try_recv() {
-                drop(item);
-            }
-        }
-
-        // Step 2b: stop pool if still Running (covers failed start after bind/publish per Q-01).
+        // Step 2: stop pool and wake/drain accept queue immediately (covers failed start & MF-6).
         self.stop_pool();
 
         // Step 3: wait for pool thread WITHOUT holding core.state mutex, bounded by `join_timeout`.
@@ -473,26 +603,25 @@ impl Drop for PoolLock {
             if finished {
                 let _ = th.join();
             } else {
-                eprintln!(
-                    "monio: pool thread did not exit within {:?}; keeping handles and lock file until process exit",
-                    self.join_timeout
-                );
+                // v0.5 §1.1 + MF-7: retain handles, thread, and lock file BEFORE logging.
                 #[cfg(test)]
                 self.core.test_join_timed_out.store(true, Ordering::SeqCst);
-                // v0.5 §1.1: do not close handles the pool thread may still use; keep lock file
-                // locked until process exit.
                 std::mem::forget(self.core.clone());
                 if let Some(lf) = self._lock_file.take() {
                     std::mem::forget(lf);
                 }
                 std::mem::forget(th);
+                log_stderr(format_args!(
+                    "monio: pool thread did not exit within {:?}; keeping handles and lock file until process exit",
+                    self.join_timeout
+                ));
                 return;
             }
         }
 
         // Step 4: transition to Released and close all parked handles outside mutex.
         let to_close = {
-            let mut st = self.core.state.lock().unwrap();
+            let mut st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
             st.run = RunState::Released;
             let mut v = Vec::new();
             v.append(&mut st.parked);
@@ -536,8 +665,6 @@ impl Drop for PoolLock {
 
 pub(crate) struct PipePoolListener {
     core: Arc<PoolCore>,
-    accept_rx: Mutex<Option<mpsc::Receiver<io::Result<PipeStream>>>>,
-    ready_queue: Mutex<VecDeque<PipeStream>>,
 }
 
 impl PipePoolListener {
@@ -659,6 +786,7 @@ impl PipePoolListener {
                 rearm: Vec::new(),
                 parked: Vec::new(),
             }),
+            accept_q: AcceptQueue::new(),
             stop_ev,
             wake_ev,
             open_handles,
@@ -675,24 +803,27 @@ impl PipePoolListener {
             #[cfg(test)]
             test_stall_gate: Mutex::new(None),
             #[cfg(test)]
+            test_stall_before_park_gate: Mutex::new(None),
+            #[cfg(test)]
+            test_skip_accept_wake_on_stop: AtomicBool::new(false),
+            #[cfg(test)]
+            test_skip_park_on_panic: AtomicBool::new(false),
+            #[cfg(test)]
             test_rearm_count: AtomicUsize::new(0),
             #[cfg(test)]
             test_panic_on_stop: AtomicBool::new(false),
+            #[cfg(test)]
+            test_panic_while_running: AtomicBool::new(false),
         });
 
-        let (tx, rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let core_th = core.clone();
         let done_guard = PoolDoneGuard(Some(done_tx));
         let pool_thread = spawner(Box::new(move || {
-            run_pool_thread(done_guard, core_th, slots, tx);
+            run_pool_thread(done_guard, core_th, slots);
         }))?;
 
-        let listener = Self {
-            core: core.clone(),
-            accept_rx: Mutex::new(Some(rx)),
-            ready_queue: Mutex::new(VecDeque::new()),
-        };
+        let listener = Self { core: core.clone() };
         let lock = PoolLock {
             core,
             pool_thread: Some(pool_thread),
@@ -700,71 +831,22 @@ impl PipePoolListener {
             join_timeout: POOL_JOIN_TIMEOUT,
             endpoint_path: None,
             _lock_file: lock_file,
-            accept_rx_for_cleanup: None,
         };
         Ok((listener, lock))
     }
 
     pub(crate) fn accept(&self) -> io::Result<PipeStream> {
-        if let Some(s) = self.ready_queue.lock().unwrap().pop_front() {
-            return Ok(s);
-        }
-        let rx_guard = self.accept_rx.lock().unwrap();
-        let Some(rx) = rx_guard.as_ref() else {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "listener stopped",
-            ));
-        };
-        match rx.recv() {
-            Ok(res) => res,
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "listener stopped",
-            )),
-        }
+        self.core.accept_q.pop_blocking()
     }
 
     #[cfg(test)]
     pub(crate) fn accept_timeout(&self, timeout: Duration) -> io::Result<PipeStream> {
-        if let Some(s) = self.ready_queue.lock().unwrap().pop_front() {
-            return Ok(s);
-        }
-        let rx_guard = self.accept_rx.lock().unwrap();
-        let Some(rx) = rx_guard.as_ref() else {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "listener stopped",
-            ));
-        };
-        match rx.recv_timeout(timeout) {
-            Ok(res) => res,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                Err(io::Error::new(io::ErrorKind::TimedOut, "accept timed out"))
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "listener stopped",
-            )),
-        }
+        self.core.accept_q.pop_timeout(timeout)
     }
 
-    /// Stops the pool (used by `RunningHost::stop_inner`). Stops the pool thread FIRST so any
-    /// blocked `accept()` unblocks and releases the `accept_rx` mutex before draining.
+    /// Stops the pool (used by `RunningHost::stop_inner`). Wakes any blocked `accept()`
+    /// immediately via `AcceptQueue::stop_and_drain` even if the pool thread is wedged (MF-6).
     pub(crate) fn stop(&self, lock: &mut PoolLock) {
-        lock.stop_pool();
-        if let Some(rx) = self.accept_rx.lock().unwrap().take() {
-            lock.attach_cleanup_rx(rx);
-        }
-        self.ready_queue.lock().unwrap().clear();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_stop_deadlock_order(&self, lock: &mut PoolLock) {
-        if let Some(rx) = self.accept_rx.lock().unwrap().take() {
-            lock.attach_cleanup_rx(rx);
-        }
-        self.ready_queue.lock().unwrap().clear();
         lock.stop_pool();
     }
 
@@ -773,22 +855,95 @@ impl PipePoolListener {
     }
 }
 
-fn run_pool_thread(
-    _done_guard: PoolDoneGuard,
+/// Ensures that even if `run_pool_thread` unwinds via panic while `RunState::Running`, all
+/// remaining waiting/closing/rearm handles are cancelled and **parked** (not closed while
+/// `host.endpoint` may still exist on disk) and any blocked `accept()` is woken (MF-7).
+struct PoolSlotsGuard {
     core: Arc<PoolCore>,
-    mut slots: Vec<WaitingSlot>,
-    tx: mpsc::Sender<io::Result<PipeStream>>,
-) {
-    let mut unsent_drops: Vec<PipeStream> = Vec::new();
-    let mut park_buf: Vec<TrackedPipeHandle> = Vec::new();
+    slots: Vec<WaitingSlot>,
+    unsent_drops: Vec<PipeStream>,
+    park_buf: Vec<TrackedPipeHandle>,
+}
+
+impl PoolSlotsGuard {
+    fn park_remaining(&mut self) {
+        self.unsent_drops.clear();
+        let (closing_handles, rearm_handles) = {
+            let mut st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.run == RunState::Running {
+                st.run = RunState::Stopping;
+            }
+            let c: Vec<TrackedPipeHandle> = st.closing.drain(..).map(|e| e.handle).collect();
+            let r: Vec<TrackedPipeHandle> = st.rearm.drain(..).map(|(_, h)| h).collect();
+            (c, r)
+        };
+        unsafe {
+            let _ = SetEvent(self.core.stop_ev.raw());
+            let _ = SetEvent(self.core.wake_ev.raw());
+        }
+        let drained = self.core.accept_q.stop_and_drain();
+        drop(drained);
+
+        for h in closing_handles.into_iter().chain(rearm_handles) {
+            unsafe {
+                let _ = CancelIoEx(h.raw(), None);
+                let _ = DisconnectNamedPipe(h.raw());
+            }
+            self.park_buf.push(h);
+        }
+        for s in &mut self.slots {
+            if let Some(h) = s.cancel_and_park() {
+                self.park_buf.push(h);
+            }
+        }
+        if !self.park_buf.is_empty() {
+            let mut st = self.core.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.run == RunState::Released {
+                let to_drop = std::mem::take(&mut self.park_buf);
+                drop(st);
+                drop(to_drop);
+            } else {
+                st.parked.append(&mut self.park_buf);
+            }
+        }
+    }
+}
+
+impl Drop for PoolSlotsGuard {
+    fn drop(&mut self) {
+        self.unsent_drops.clear();
+        #[cfg(test)]
+        if self.core.test_skip_park_on_panic.load(Ordering::SeqCst) {
+            // Negative control (MF-7c): still wake accept, but let `WaitingSlot::drop` close
+            // handles directly instead of parking them while `endpoint` exists.
+            let drained = self.core.accept_q.stop_and_drain();
+            drop(drained);
+            return;
+        }
+        self.park_remaining();
+    }
+}
+
+fn run_pool_thread(_done_guard: PoolDoneGuard, core: Arc<PoolCore>, slots: Vec<WaitingSlot>) {
+    let mut guard = PoolSlotsGuard {
+        core,
+        slots,
+        unsent_drops: Vec::new(),
+        park_buf: Vec::new(),
+    };
 
     loop {
         // Drop any streams returned from failed sends outside `core.state` mutex!
-        unsent_drops.clear();
+        guard.unsent_drops.clear();
+
+        #[cfg(test)]
+        if guard.core.test_panic_while_running.load(Ordering::SeqCst) {
+            panic!("injected pool thread panic while Running");
+        }
 
         // Check stop + collect re-arm requests & process non-blocking closing drains.
         let (stopping, has_closing, rearm_list) = {
-            let mut st = core.state.lock().unwrap();
+            let mut st = guard.core.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.run != RunState::Running {
                 let mut closing_handles: Vec<TrackedPipeHandle> =
                     st.closing.drain(..).map(|c| c.handle).collect();
@@ -800,7 +955,7 @@ fn run_pool_thread(
                         let _ = CancelIoEx(h.raw(), None);
                         let _ = DisconnectNamedPipe(h.raw());
                     }
-                    park_buf.push(h);
+                    guard.park_buf.push(h);
                 }
                 (true, false, Vec::new())
             } else {
@@ -822,20 +977,22 @@ fn run_pool_thread(
 
         if stopping {
             #[cfg(test)]
-            if core.test_panic_on_stop.load(Ordering::SeqCst) {
+            if guard.core.test_panic_on_stop.load(Ordering::SeqCst) {
                 panic!("injected pool thread panic while slots are armed");
             }
-            for s in &mut slots {
-                if let Some(h) = s.cancel_and_park() {
-                    park_buf.push(h);
-                }
-            }
-            {
-                let mut st = core.state.lock().unwrap();
-                st.parked.append(&mut park_buf);
-            }
             #[cfg(test)]
-            if let Some(gate) = core.test_stall_gate.lock().unwrap().take() {
+            if let Some(gate) = guard
+                .core
+                .test_stall_before_park_gate
+                .lock()
+                .unwrap()
+                .take()
+            {
+                let _ = gate.recv();
+            }
+            guard.park_remaining();
+            #[cfg(test)]
+            if let Some(gate) = guard.core.test_stall_gate.lock().unwrap().take() {
                 let _ = gate.recv();
             }
             return;
@@ -847,30 +1004,32 @@ fn run_pool_thread(
                 let _ = CancelIoEx(h.raw(), None);
                 let _ = DisconnectNamedPipe(h.raw());
             }
-            let s = &mut slots[slot_idx];
+            let s = &mut guard.slots[slot_idx];
             s.handle = Some(h);
             s.armed = false;
             if let Err(e) = s.arm() {
-                eprintln!("monio: failed to re-arm pipe slot {slot_idx}: {e}");
+                log_stderr(format_args!(
+                    "monio: failed to re-arm pipe slot {slot_idx}: {e}"
+                ));
                 if let Some(bad_h) = s.handle.take() {
-                    park_buf.push(bad_h);
+                    guard.park_buf.push(bad_h);
                 }
             } else {
                 #[cfg(test)]
-                core.test_rearm_count.fetch_add(1, Ordering::SeqCst);
+                guard.core.test_rearm_count.fetch_add(1, Ordering::SeqCst);
             }
         }
-        if !park_buf.is_empty() {
-            let mut st = core.state.lock().unwrap();
-            st.parked.append(&mut park_buf);
+        if !guard.park_buf.is_empty() {
+            let mut st = guard.core.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.parked.append(&mut guard.park_buf);
         }
 
         // Build WFMO handle array: stop_ev at index 0 (priority), wake_ev at index 1, then waiting slots.
-        let mut wait_handles: Vec<HANDLE> = Vec::with_capacity(slots.len() + 2);
-        wait_handles.push(core.stop_ev.raw());
-        wait_handles.push(core.wake_ev.raw());
-        let mut wait_slot_indices: Vec<usize> = Vec::with_capacity(slots.len());
-        for s in &slots {
+        let mut wait_handles: Vec<HANDLE> = Vec::with_capacity(guard.slots.len() + 2);
+        wait_handles.push(guard.core.stop_ev.raw());
+        wait_handles.push(guard.core.wake_ev.raw());
+        let mut wait_slot_indices: Vec<usize> = Vec::with_capacity(guard.slots.len());
+        for s in &guard.slots {
             if s.armed && s.handle.is_some() {
                 wait_handles.push(s.connect_ev.raw());
                 wait_slot_indices.push(s.slot);
@@ -897,10 +1056,11 @@ fn run_pool_thread(
         }
         // Sweep all signalled connect events (O-07) unless stop_ev fires.
         for &slot_idx in &wait_slot_indices[slot_pos..] {
-            if unsafe { WaitForSingleObject(core.stop_ev.raw(), 0) } == WAIT_OBJECT_0 {
+            if unsafe { WaitForSingleObject(guard.core.stop_ev.raw(), 0) } == WAIT_OBJECT_0 {
                 break;
             }
-            if unsafe { WaitForSingleObject(slots[slot_idx].connect_ev.raw(), 0) } != WAIT_OBJECT_0
+            if unsafe { WaitForSingleObject(guard.slots[slot_idx].connect_ev.raw(), 0) }
+                != WAIT_OBJECT_0
             {
                 continue;
             }
@@ -911,7 +1071,7 @@ fn run_pool_thread(
                     break;
                 }
             };
-            let s = &mut slots[slot_idx];
+            let s = &mut guard.slots[slot_idx];
             let mut tr = 0u32;
             let gor = unsafe {
                 GetOverlappedResult(s.handle.as_ref().unwrap().raw(), &s.ov.0, &mut tr, true)
@@ -925,25 +1085,28 @@ fn run_pool_thread(
                 }
                 s.handle = Some(h);
                 if let Err(e) = s.arm() {
-                    eprintln!("monio: failed to re-arm pipe slot {slot_idx}: {e}");
+                    log_stderr(format_args!(
+                        "monio: failed to re-arm pipe slot {slot_idx}: {e}"
+                    ));
                     if let Some(bad_h) = s.handle.take() {
-                        park_buf.push(bad_h);
+                        guard.park_buf.push(bad_h);
                     }
                 } else {
                     #[cfg(test)]
-                    core.test_rearm_count.fetch_add(1, Ordering::SeqCst);
+                    guard.core.test_rearm_count.fetch_add(1, Ordering::SeqCst);
                 }
                 continue;
             }
-            let stream = PipeStream::new_pooled_with_event(h, slot_idx, core.clone(), closed_ev);
-            if let Err(mpsc::SendError(Ok(returned))) = tx.send(Ok(stream)) {
+            let stream =
+                PipeStream::new_pooled_with_event(h, slot_idx, guard.core.clone(), closed_ev);
+            if let Some(Ok(returned)) = guard.core.accept_q.push(Ok(stream)) {
                 // Do NOT drop while holding mutex (14 §3 note 2): queue for drop at loop top.
-                unsent_drops.push(returned);
+                guard.unsent_drops.push(returned);
             }
         }
-        if !park_buf.is_empty() {
-            let mut st = core.state.lock().unwrap();
-            st.parked.append(&mut park_buf);
+        if !guard.park_buf.is_empty() {
+            let mut st = guard.core.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.parked.append(&mut guard.park_buf);
         }
     }
 }

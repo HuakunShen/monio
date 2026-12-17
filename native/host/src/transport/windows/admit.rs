@@ -6,6 +6,8 @@ use super::security::{
 use std::io;
 use std::time::Instant;
 use windows::Win32::Foundation::{ERROR_PIPE_LOCAL, GetLastError, HANDLE};
+#[cfg(test)]
+use windows::Win32::Security::TOKEN_INFORMATION_CLASS;
 use windows::Win32::Security::{
     RevertToSelf, SecurityIdentification, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
     TokenImpersonationLevel, TokenIntegrityLevel, TokenIsAppContainer, TokenRestrictedSids,
@@ -119,10 +121,20 @@ pub(crate) fn evaluate_client_token_inner(
 
     // 6. O-01: inspect `TokenRestrictedSids` directly (do not use `IsTokenRestricted` or
     // `TokenHasRestrictions`). Refuse both non-empty restricting SIDs and query failures.
-    if fail_restricted_query {
-        return Err(AdmitRefusal::TokenQuery);
-    }
-    let buf = get_token_info(tok, TokenRestrictedSids).map_err(|_| AdmitRefusal::TokenQuery)?;
+    #[cfg(test)]
+    let info_class = if fail_restricted_query {
+        // Force Windows `GetTokenInformation` itself to fail with invalid info class so the
+        // `map_err(|_| AdmitRefusal::TokenQuery)` path is exercised end-to-end.
+        TOKEN_INFORMATION_CLASS(999)
+    } else {
+        TokenRestrictedSids
+    };
+    #[cfg(not(test))]
+    let info_class = {
+        let _ = fail_restricted_query;
+        TokenRestrictedSids
+    };
+    let buf = get_token_info(tok, info_class).map_err(|_| AdmitRefusal::TokenQuery)?;
     if buf.len() < 4 {
         return Err(AdmitRefusal::TokenQuery);
     }
