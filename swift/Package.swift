@@ -24,6 +24,11 @@ let package = Package(
     // Media (optional; a screenshot-only consumer never links these): core types + hub, and the OBS browser-source bridge.
     .library(name: "MonioMediaCore", targets: ["MonioMediaCore"]),
     .library(name: "MonioOBSBridge", targets: ["MonioOBSBridge"]),
+    .library(name: "MonioMic", targets: ["MonioMic"]),
+    .library(name: "MonioCamera", targets: ["MonioCamera"]),
+    .library(name: "MonioScreenTrack", targets: ["MonioScreenTrack"]),
+    .library(name: "MonioSystemAudio", targets: ["MonioSystemAudio"]),
+    .executable(name: "monio-sample-app", targets: ["MonioSampleApp"]),
     .executable(name: "monio-obs-demo", targets: ["MonioOBSDemo"]),
     // Agent cursor overlay (a visible, click-through cursor for what an agent is doing) and its command tool.
     .library(name: "MonioAgentCursor", targets: ["MonioAgentCursor"]),
@@ -46,6 +51,11 @@ let package = Package(
     .target(name: "MonioMediaCore"),
     .target(name: "MonioOBSBridge", dependencies: ["MonioMediaCore"]),
     .executableTarget(name: "MonioOBSDemo", dependencies: ["MonioMediaCore", "MonioOBSBridge"]),
+    .target(name: "MonioMic", dependencies: ["MonioMediaCore"]),
+    .target(name: "MonioCamera", dependencies: ["MonioMediaCore"]),
+    .target(name: "MonioScreenTrack", dependencies: ["MonioMediaCore", "MonioCapture", "MonioConsent"]),
+    .target(name: "MonioSystemAudio", dependencies: ["MonioMediaCore", "MonioConsent"]),
+    .executableTarget(name: "MonioSampleApp", dependencies: ["MonioMediaCore", "MonioOBSBridge", "MonioMic", "MonioCamera", "MonioScreenTrack", "MonioSystemAudio", "MonioPermissionGuide", "MonioConsent", "MonioCapture"]),
     .target(name: "MonioAgentCursor"),
     .executableTarget(name: "MonioCursorTool", dependencies: ["MonioAgentCursor"]),
     .target(name: "MonioCapture", dependencies: ["MonioConsent"]),

@@ -28,3 +28,12 @@ against a recording, listener-lifetime assertion (lsof) not yet automated.
 PASS: recording 30.28 s, h264 1920x1080 + AAC; mixer showed Browser strip levels; ffmpeg volumedetect mean -16.8 dB / max -2.8 dB (audio present);
 blackdetect hits 0. Not measured yet: flash-to-beep A/V offset, frame drops, listener-lifetime (lsof) after unpublish.
 No real camera/mic/system audio tested (BLOCKED on TCC grants + not yet built).
+
+## Real sources, Sample App, SLIM (2026-12-17)
+Added targets: `MonioMic` (AVAudioEngine, device UID select, no silent fallback), `MonioCamera` (AVCaptureVideoDataOutput, new code),
+`MonioScreenTrack` (adapter over MonioWindowStream; MonioCapture gains no media dependency), `MonioSystemAudio` (SCK audio, excludes own process),
+`MonioSampleApp` (SwiftUI: pick video/audio, live preview, meter, permission status with Ask, Publish to OBS + Copy URL).
+Build: `native/scripts/build-sample-app.sh` (usage strings for camera/mic/screen; ad-hoc signed unless SIGN_ID).
+SLIM: `native/scripts/slim-check.sh` PASS (debug build): capture-helper, demo-app, approver contain 0 media/listener markers; the Sample contains 2804 (control).
+Status: compiled and launched (Sample window shows pickers and permission state). NOT yet verified with real devices: camera, mic, system audio, window capture
+are BLOCKED on TCC grants for one.monio.sample (user must grant); obs-websocket auto-add not built (D8: user enables server and types password into the app).
