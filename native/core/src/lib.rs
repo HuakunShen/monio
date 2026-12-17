@@ -11,6 +11,8 @@
 #[cfg(feature = "audio")]
 pub mod audio;
 pub mod capture;
+#[cfg(feature = "display")]
+pub mod display;
 pub mod error;
 #[cfg(feature = "input-control")]
 pub mod input;
