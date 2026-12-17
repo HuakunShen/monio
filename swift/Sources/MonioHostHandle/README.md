@@ -19,4 +19,11 @@ let generation = try host.restart()               // old clients fail their next
 try host.stop()                                   // idempotent; deinit of the last handle also kills the child
 ```
 
-Not done here: MCP invalidation wiring inside Studio, the TypeScript binding.
+Protocol 0.2 (host restart and versions):
+- Every client pins the host's `hostId` at connect and sends it with `session.open` together with `protocolVersion` `0.2`.
+  `client.hostId`, `client.hostVersion`, and `host.connect(label:expectedHostId:)` pin a specific host process.
+- `restart()` invalidates every client connected through the handle BEFORE it kills the old child, so a call on an old
+  client throws `MonioHostError` with `code == "stopped"`, `reason == "hostRestarted"` (`isHostRestarted`), never a generic I/O error.
+- A host that needs a newer client (`minClientVersion`) is refused at connect with `reason == "versionMismatch"` (`isVersionMismatch`).
+
+Not done here: MCP invalidation wiring inside Studio.

@@ -60,7 +60,19 @@ class HostCore {
   stopped = false;
   /** Serializes start, restart and stop so they never interleave. */
   queue: Promise<unknown> = Promise.resolve();
+  /** Clients connected through this handle (weak: a client the caller drops is forgotten). */
+  clients: WeakRef<MonioClient>[] = [];
   constructor(opts: HostOptions) { this.opts = opts; }
+}
+
+/**
+ * Invalidates every client connected before a restart. It runs BEFORE the old child is killed (fail closed), so their
+ * next call fails `stopped` + `hostRestarted`, even when it races the kill, and never reaches the new host.
+ */
+function invalidateClients(core: HostCore): void {
+  const live = core.clients.map((r) => r.deref()).filter((c): c is MonioClient => c !== undefined);
+  core.clients = [];
+  for (const c of live) c.invalidateForRestart();
 }
 
 /** Process-wide registry: resolved runtime dir -> the live handle that owns its child. Weak: never keeps a host alive. */
@@ -193,16 +205,23 @@ export class HostHandle implements AsyncDisposable {
     return !this.#core.stopped && c !== null && isLive(c);
   }
 
-  /** Connects a new authenticated client with the token held in memory (the challenge proves it to the host). */
-  async client(name = "ts"): Promise<MonioClient> {
+  /**
+   * Connects a new authenticated client with the token held in memory (the challenge proves it to the host).
+   * `expectedHostId` pins the host process: a restarted host is refused as `stopped` + `hostRestarted`.
+   */
+  async client(name = "ts", opts: { expectedHostId?: string } = {}): Promise<MonioClient> {
     if (!this.isRunning) throw new HostError("notRunning", "host is not running");
-    return MonioClient.connect({ runtimeDir: this.#core.opts.runtimeDir, name, token: this.#core.token });
+    const c = await MonioClient.connect({ runtimeDir: this.#core.opts.runtimeDir, name, token: this.#core.token,
+      expectedHostId: opts.expectedHostId });
+    this.#core.clients.push(new WeakRef(c));
+    return c;
   }
 
   /** Kills the old child, starts a new one and bumps the generation. Clients connected before this fail their next call. */
   restart(): Promise<number> {
     return this.#serial(async () => {
       const core = this.#core;
+      invalidateClients(core); // before the kill: old clients get `hostRestarted`, never a generic I/O error
       const old = core.child;
       if (old) await killAndWait(core, old);
       const { child, token } = await launchChild(core.opts);

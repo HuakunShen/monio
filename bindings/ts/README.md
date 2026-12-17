@@ -48,6 +48,15 @@ Behaviour (the same in the Rust and Swift handles):
   `alreadyRecording`, `limitAboveCeiling`, `indicatorMissing`, `storageUnavailable`, `consentNeeded`,
   `alreadyActive`. Branch on `code`, not on `reason` text. A host may add new reasons, so the type admits any string.
 
+Protocol 0.2 (host restart and versions):
+- `MonioClient.hostId` is the host process the client pinned at connect (random per host start). `openSession` sends it
+  with `protocolVersion: "0.2"`. `MonioClient.hostVersion` is the host's own version. `connect({ expectedHostId })` and
+  `host.client(name, { expectedHostId })` refuse a different host with `MonioError` `code: "stopped"`, `reason: "hostRestarted"`.
+- `restart()` invalidates every client connected through the handle BEFORE it kills the old child. Their next call
+  rejects with that same typed `hostRestarted` error, not a generic connection error.
+- A host that needs a newer client (`minClientVersion`) is refused before any session with `code: "unsupported"`,
+  `reason: "versionMismatch"`. An unknown capability a newer client asked for is `reason: "unknownCapability"`.
+
 Lifecycle: a child you started keeps the Node event loop alive until it is stopped. Call `stop()` or use
 `await using host = ...` (`Symbol.asyncDispose`). If the wrapper is dropped without a stop, a finalizer kills the
 child once it is garbage collected, but do not rely on the timing of that.
