@@ -293,6 +293,9 @@ fn main() -> std::process::ExitCode {
                         self.publish_client_list()?;
                         self.conn().flush()?;
                     }
+                    // A destroyed window gives its XID up; a new window with the same XID must be
+                    // managed again, not mapped as released (review 33 E2).
+                    self.released.retain(|w| *w != e.window);
                 }
                 Event::PropertyNotify(e) => {
                     let managed = self.index_of_client(e.window);

@@ -21,6 +21,12 @@ use x11rb::wrapper::ConnectionExt as _;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const SMALL: (u16, u16) = (320, 240);
+/// Window C's position on the harness screen (1280x1024). Its frame is 4 px up and left of this.
+const C_AT: (i16, i16) = (900, 300);
+/// The `--big` window A is 1400 wide on a 1280-wide screen, and B (at x=900) sits on top of its rim.
+/// The rim row that is read stops before B, at x=880, so only pixels the server really drew are read
+/// (review 33 E1a). Off-screen and covered parts of A are not measured.
+const BIG_RIM_READ_WIDTH: u16 = 880;
 
 fn private_env() -> Vec<(&'static str, String)> {
     let need = |name: &str| -> String {
@@ -224,7 +230,7 @@ fn big_frame_has_a_noisy_rim_and_a_solid_red_centre() {
     let ids = ids_from_ready(&p.wait_for("READY "));
     let (conn, _root) = client();
     let a = ids[0];
-    let rim = pixels(&conn, a, 0, 0, 1400, 1);
+    let rim = pixels(&conn, a, 0, 0, BIG_RIM_READ_WIDTH, 1);
     let distinct: std::collections::HashSet<[u8; 3]> = rim.into_iter().collect();
     assert!(
         distinct.len() > 100,
@@ -319,8 +325,13 @@ fn plain_wm_keeps_positions_resizes_moves_and_remaps() {
         let frame = frame_of(conn, client);
         // Frame at the client's original root position minus the 4-pixel border.
         let start = root_position(conn, root, frame);
-        assert_eq!(start, (1446, 296), "frame keeps the client's position");
-        assert_eq!(root_position(conn, root, client), (1450, 300));
+        let (frame_x, frame_y) = (C_AT.0 - 4, C_AT.1 - 4);
+        assert_eq!(
+            start,
+            (frame_x, frame_y),
+            "frame keeps the client's position"
+        );
+        assert_eq!(root_position(conn, root, client), (C_AT.0, C_AT.1));
 
         // Resize (size only): the frame must stay where it was (review 31 D4).
         conn.configure_window(client, &ConfigureWindowAux::new().width(400).height(300))
@@ -337,11 +348,11 @@ fn plain_wm_keeps_positions_resizes_moves_and_remaps() {
         );
 
         // Move: the frame moves, the client stays at (4, 4) inside it.
-        conn.configure_window(client, &ConfigureWindowAux::new().x(1000).y(500))
+        conn.configure_window(client, &ConfigureWindowAux::new().x(600).y(500))
             .unwrap();
         conn.flush().unwrap();
         eventually(
-            || root_position(conn, root, frame) == (1000, 500),
+            || root_position(conn, root, frame) == (600, 500),
             "frame moved",
         );
         let inner = conn
@@ -470,4 +481,51 @@ fn setting_the_unmanage_hook_releases_the_client_to_the_root() {
         );
         assert_eq!(map_state(conn, client), MapState::VIEWABLE);
     });
+}
+
+#[test]
+#[ignore = "needs the private Xvfb from scripts/lsd-dynamic.sh"]
+fn released_xid_that_is_destroyed_is_managed_again() {
+    // review 33 E2: release C, destroy it, start a new C with the same XID. The new window must be
+    // framed again. A WM that keeps the old XID on its released list maps it bare and fails here.
+    let mut wm = Proc::spawn(&bin("wm"), &["--plain"]);
+    wm.wait_for("WM READY ");
+    let (conn, root) = client();
+    let mut first_proc = Proc::spawn(&bin("other"), &[]);
+    let first = ids_from_ready(&first_proc.wait_for("READY "))[0];
+    eventually(
+        || conn.query_tree(first).unwrap().reply().unwrap().parent != root,
+        "first C framed",
+    );
+
+    conn.change_property8(
+        x11rb::protocol::xproto::PropMode::REPLACE,
+        first,
+        AtomEnum::WM_NAME,
+        AtomEnum::STRING,
+        b"monio-unmanage",
+    )
+    .unwrap();
+    conn.flush().unwrap();
+    eventually(
+        || conn.query_tree(first).unwrap().reply().unwrap().parent == root,
+        "first C released",
+    );
+
+    drop(first_proc);
+    eventually(
+        || conn.get_window_attributes(first).unwrap().reply().is_err(),
+        "first C destroyed",
+    );
+
+    let mut second_proc = Proc::spawn(&bin("other"), &[]);
+    let second = ids_from_ready(&second_proc.wait_for("READY "))[0];
+    assert_eq!(
+        second, first,
+        "BLOCKED: no XID reuse of C, so the sequence cannot be tested"
+    );
+    eventually(
+        || conn.query_tree(second).unwrap().reply().unwrap().parent != root,
+        "same-XID C framed again after destroy",
+    );
 }

@@ -44,6 +44,16 @@ fn main() -> std::process::ExitCode {
         }
     };
 
+    // Keeper: a second connection held until exit. Without -noreset, Xvfb resets when its last client
+    // leaves, and client 1 may be that client (review 33 E1b). The keeper keeps the server up.
+    let _keeper = match connect(&session.display) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("monio-fixture-xid-reuse: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
     // Client 1: create W, then disconnect when this block ends.
     let first = {
         let c1 = match connect(&session.display) {

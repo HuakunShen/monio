@@ -30,7 +30,9 @@ if [ "${1:-}" = "__inside" ]; then
   if [ -d /run/user ] && [ -n "$(ls -A /run/user 2>/dev/null)" ]; then echo "BLOCKED: /run/user not empty"; exit 2; fi
   if [ -e /dev/input ] || [ -e /dev/uinput ]; then echo "BLOCKED: input nodes visible"; exit 2; fi
   echo "PRECHECK ok: no owner X socket, no runtime or bus socket, no input nodes"
-  Xvfb :600 -nolisten tcp -screen 0 1920x1200x24 -noreset -extension GLX > "$PRIV/xvfb.log" 2>&1 &
+  # Same options as the LS-B harness (native/scripts/linux-private-session.sh start_xvfb), so the
+  # fixtures are tested on the harness's screen. No -noreset (review 33 E1). -extension GLX disables GLX.
+  Xvfb :600 -auth "$PRIV/xauth" -nolisten tcp -extension GLX -screen 0 1280x1024x24 > "$PRIV/xvfb.log" 2>&1 &
   XPID=$!
   trap 'kill $XPID 2>/dev/null || true' EXIT
   for _ in $(seq 1 100); do
@@ -41,7 +43,7 @@ if [ "${1:-}" = "__inside" ]; then
   if xdpyinfo -display :0 >/dev/null 2>&1; then echo "BLOCKED: owner display :0 answers inside the sandbox"; exit 2; fi
   echo "PRECHECK ok: private Xvfb :600 answers; :0 does not"
   # shellcheck disable=SC2086
-  "$TESTBIN" ${LSD_TEST_ARGS:---ignored --test-threads=1 --nocapture}
+  timeout "${LSD_TIMEOUT:-600}" "$TESTBIN" ${LSD_TEST_ARGS:---ignored --test-threads=1 --nocapture}
   exit $?
 fi
 
@@ -63,6 +65,7 @@ echo "testbin: $TESTBIN"
 echo "private session: $PRIV"
 unset DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS XAUTHORITY || true
 
+rc=0
 bwrap --unshare-all --die-with-parent \
   --ro-bind / / \
   --tmpfs /tmp --tmpfs /run --tmpfs /home \
@@ -77,8 +80,7 @@ bwrap --unshare-all --die-with-parent \
   --setenv XDG_RUNTIME_DIR "$PRIV/rt" \
   --setenv TMPDIR /tmp \
   --setenv LSD_TEST_ARGS "${LSD_TEST_ARGS:-}" \
-  /usr/bin/env bash "$SELF" __inside "$TESTBIN" "$PRIV"
-rc=$?
+  /usr/bin/env bash "$SELF" __inside "$TESTBIN" "$PRIV" || rc=$?
 echo "exit: $rc"
 rm -rf "$PRIV"
 exit $rc

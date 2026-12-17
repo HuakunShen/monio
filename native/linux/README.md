@@ -53,8 +53,8 @@ Binaries behind feature `x11-fixtures` (off by default). Each has a non-Linux `m
 | Binary | What it does |
 |---|---|
 | `monio-fixture-x11` | one process, two windows: "Monio Fixture A" (red centre) and "Monio Fixture B" (blue centre). Rim grey, centre 200x200. `--big` makes A the 1400x1056 noise fixture with a solid centre |
-| `monio-fixture-x11-other` | executable C: one solid green window "Monio Fixture C", its own process |
-| `monio-fixture-xid-reuse` | MF-03 X3: client 1 creates W and disconnects; client 2 creates windows until one has W's XID (512 tries). `reused=` is true only for a real match; otherwise it prints `BLOCKED` and exits 3 |
+| `monio-fixture-x11-other` | executable C: one solid green window "Monio Fixture C", its own process, at (900,300) |
+| `monio-fixture-xid-reuse` | MF-03 X3: client 1 creates W and disconnects; client 2 creates windows until one has W's XID (512 tries). A keeper connection stays open so Xvfb without `-noreset` does not reset. `reused=` is true only for a real match; otherwise it prints `BLOCKED` and exits 3 |
 | `monio-fixture-wm --plain` / `--ewmh` | minimal reparenting WM. Keeps positions, resizes and moves frames, remaps frames, reports WM_STATE; `--ewmh` adds `_NET_SUPPORTING_WM_CHECK`, `_NET_WM_NAME` and `_NET_CLIENT_LIST`. A plain WM removes EWMH hints left by an earlier one. `WM_NAME = "monio-unmanage"` on a client releases it to the root |
 
 Startup rules (all binaries):
@@ -70,6 +70,13 @@ Startup rules (all binaries):
   (`GetInputFocus`) have completed. The process keeps repainting on `Expose`, and exits when the
   connection ends.
 - Unknown arguments exit 2. `--help` exits 0 before any connection.
+- Screen: the LS-B harness starts Xvfb at 1280x1024 without `-noreset` (review 33 E1). A and B sit
+  on screen (A at (0,0), B at (900,0)), C at (900,300). `--big` A (1400x1056) overlaps B and runs off
+  the screen; the test reads only the rim pixels that are on screen and not under B (x 0..880).
+  The off-screen and covered parts are not measured.
+- The window manager drops a released XID from its released list when that window is destroyed, so a
+  new window with the same XID is framed again (review 33 E2, test
+  `released_xid_that_is_destroyed_is_managed_again`).
 
 Pixel rules (`src/fixtures.rs`, pure): `--big` is xorshift noise with a solid centre block, which
 does not compress below the 256 KiB limit (R-04). `frame_geometry` adds the border on every side and
@@ -82,7 +89,7 @@ refuses overflow.
 | Compile: Linux `--all-features`, Windows GNU `--all-targets --all-features`, clippy `-D warnings` | done on this machine |
 | Pure rules and session check unit tests (23) | pass on this machine |
 | Refusal and argument process tests (5): decoy socket, `:600` without session, out-of-range displays, unknown arguments, `--help` | pass on this machine, and again inside the outer sandbox |
-| Dynamic X11 tests (`tests/lsd_dynamic.rs`, 7) inside the outer bubblewrap, against a private Xvfb `:600` | **pass** (`scripts/lsd-dynamic.sh`). This is an XVFB-PROTOCOL result, not a real desktop or VM result |
+| Dynamic X11 tests (`tests/lsd_dynamic.rs`, 8) inside the outer bubblewrap, against a private Xvfb `:600` 1280x1024 with the harness options (no `-noreset`) | **pass** (`scripts/lsd-dynamic.sh`, 8 of 8). This is an XVFB-PROTOCOL result, not a real desktop or VM result |
 | Negative controls and old-commit differential | see below |
 | Real desktop, real X or XWayland server in a VM, real portal, the LS-B harness run | **not run, BLOCKED** |
 
@@ -103,7 +110,9 @@ Negative controls (each applied to a copy of the crate; the dynamic test binary 
 | M5 client 1 kept connected (no reuse possible) | `xid_reuse_...` fails with `BLOCKED` |
 | M6 `READY` printed before painting (race) | fails in 1 of 3 runs (timing-dependent, not used alone) |
 | M6b `READY` before a 500 ms delayed paint | fails in 2 of 2 runs |
-| M7 session check bypassed | `every_fixture_refuses_outside_the_harness...` fails (exit 1, not 77) |
+| M7 session check bypassed | Re-run inside the outer sandbox only (review 33 E3 follow-up): `a_fixture_refuses_a_display_outside_the_reserved_range` fails; `a_fixture_refuses_a_plain_colon_display_without_a_session_and_never_connects` hangs until the 600 s timeout, because the test has no time limit. The earlier "exit 1" record cannot be tied to a venue (see review 33). Any run that connects to `:0` must be inside the outer sandbox |
+| M8 released XID not removed on destroy (review 33 E2) | `released_xid_that_is_destroyed_is_managed_again` fails |
+| M9 B placed at x=1450, off the 1280 screen (review 33 E1) | `ab_`, `big_`, `executable_c_` fail with "no line starting with READY" after 20 s |
 
 Old-commit differential: the same dynamic test file against `284d680` fails all 7 tests (one window
 instead of A and B, C not a separate process, `--plain` unknown, no `_NET_CLIENT_LIST`, XID not reused,

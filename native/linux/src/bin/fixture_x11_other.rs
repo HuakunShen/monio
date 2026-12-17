@@ -43,7 +43,8 @@ fn main() -> std::process::ExitCode {
     };
     let pixels = solid_frame(SMALL_WIDTH, SMALL_HEIGHT, LOOK_C);
     let run = || -> Result<u32, Box<dyn std::error::Error>> {
-        let c = create_window(&x, "Monio Fixture C", 1450, 300, SMALL_WIDTH, SMALL_HEIGHT)?;
+        let c = // On screen for the 1280x1024 harness display (review 33 E1).
+        create_window(&x, "Monio Fixture C", 900, 300, SMALL_WIDTH, SMALL_HEIGHT)?;
         let targets = [Target {
             win: c,
             width: SMALL_WIDTH,

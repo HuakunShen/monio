@@ -23,7 +23,8 @@ fn main() -> std::process::ExitCode {
 
     const USAGE: &str = "usage: monio-fixture-x11 [--big]";
     const NOISE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
-    const B_X: i16 = 1450;
+    // Harness screen is 1280x1024 (review 33 E1): B must sit on it, or it never gets an Expose.
+    const B_X: i16 = 900;
 
     let mut big = false;
     for arg in std::env::args().skip(1) {
