@@ -8,12 +8,16 @@
 //! tools (`monio_click`, `monio_type_text`, `monio_press_key`, `monio_scroll`, `monio_drag`, `monio_set_value`)
 //! ACT on a window; they are compiled but served only when named in `--tools`, and never use the foreground.
 //! There is no camera, microphone, raw HID injection or OBS tool here. The `record` and `trajectory` tools (features of the
-//! same names) are compiled in only when those features are on, are off until named, and answer `notCompiledIn` until
-//! the host serves those groups. The session only asks for the capabilities of the selected tools; whatever the host refuses
-//! stays refused (a host without a group answers `unsupported` + reason `notCompiledIn`). The HTTP transport binds 127.0.0.1, requires a random
+//! same names) are compiled in only when those features are on, are off until named, and forward only to the host's
+//! `record.start|stop|state` and `trajectory.start|stop|state` RPCs. They never call `record.release`, `record.discard`,
+//! `trajectory.export` or `trajectory.discard`, and take no path: the embedder owns the files. A host refusal comes back as a
+//! tool error with the host's `code` and `reason`, never its message text. The session only asks for the capabilities of
+//! the selected tools; whatever the host refuses stays refused. The HTTP transport binds 127.0.0.1, requires a random
 //! bearer token (printed once on stderr), rejects any request that carries an `Origin` header (the SDK's origin
 //! validation with an empty allow-list) or a non-loopback `Host`, and caps the body at 1 MiB.
 use crate::Client;
+#[cfg(any(feature = "record", feature = "trajectory"))]
+use crate::ClientError;
 use monio_native_core::protocol::{TargetRef, b64};
 use monio_native_core::registry::GROUPS;
 use rmcp::{
@@ -70,6 +74,29 @@ impl Inner {
         let r = f(g.as_mut().unwrap());
         if r.is_err() {
             *g = None; // reconnect (and re-check grants) next time
+        }
+        r
+    }
+
+    /// Record and trajectory calls. Only a broken connection is dropped: a refused call (an RPC error) keeps the
+    /// session, because closing the session ends the owner's recording or trajectory (host lifecycle rule).
+    #[cfg(any(feature = "record", feature = "trajectory"))]
+    fn with_session<T>(
+        &self,
+        f: impl FnOnce(&mut Client) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
+        let mut g = self
+            .client
+            .lock()
+            .map_err(|_| ClientError::Protocol("client state poisoned".into()))?;
+        if g.is_none() {
+            let mut c = Client::connect(&self.dir, "monio-mcp")?;
+            c.open_session_with(&self.caps)?;
+            *g = Some(c);
+        }
+        let r = f(g.as_mut().unwrap());
+        if matches!(r, Err(ClientError::Io(_) | ClientError::Protocol(_))) {
+            *g = None; // the connection is gone: reconnect next time
         }
         r
     }
@@ -419,60 +446,238 @@ impl Server {
     }
 }
 
-/// Refusal for a tool of group `record` or `trajectory` (R0). The tool is listed only when compiled and named, and
-/// the host does not serve these groups yet (slice R2), so the handler answers a typed `notCompiledIn` and never
-/// calls the host.
+/// A host refusal of a record or trajectory tool: `{tool, code, reason}` from the typed RPC error (wire strings, e.g.
+/// `notAuthorized` + `notGranted`). A transport failure has no host code and is reported as `internal` + `transport`.
 #[cfg(any(feature = "record", feature = "trajectory"))]
-fn not_compiled_in(tool: &str) -> CallToolResult {
-    err_result(
-        serde_json::json!({"tool": tool, "code": "Unsupported", "reason": "notCompiledIn"})
-            .to_string(),
-    )
+fn typed_err(tool: &str, e: ClientError) -> CallToolResult {
+    let (code, reason) = match e {
+        ClientError::Rpc(r) => (serde_json::json!(r.code), r.reason),
+        _ => (serde_json::json!("internal"), Some("transport".to_string())),
+    };
+    err_result(serde_json::json!({"tool": tool, "code": code, "reason": reason}).to_string())
+}
+
+/// One record or trajectory call on the session: the host's JSON as text, or a typed refusal (see `typed_err`).
+#[cfg(any(feature = "record", feature = "trajectory"))]
+async fn session_tool(
+    inner: Arc<Inner>,
+    tool: &'static str,
+    f: impl FnOnce(&mut Client) -> Result<serde_json::Value, ClientError> + Send + 'static,
+) -> Result<CallToolResult, ErrorData> {
+    let r = tokio::task::spawn_blocking(move || inner.with_session(f))
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+    Ok(match r {
+        Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
+        Err(e) => typed_err(tool, e),
+    })
+}
+
+/// Arguments of `monio_record_start`. Closed set: an unknown field (a path, a directory) is refused by name.
+#[cfg(feature = "record")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecordStartArgs {
+    /// target id of an approved window (monio_list_targets); required when video is true
+    #[serde(default)]
+    target: Option<String>,
+    /// record the window's video (default true)
+    #[serde(default)]
+    video: Option<bool>,
+    /// system audio: needs the audio.system grant, which this tool does not request (refused as notGranted)
+    #[serde(default)]
+    system_audio: Option<bool>,
+    /// microphone: needs the audio.mic grant, which this tool does not request (refused as notGranted)
+    #[serde(default)]
+    mic: Option<bool>,
+    /// media-time ceiling in seconds; the session may ask lower than the host owner's limit, never higher
+    #[serde(default)]
+    max_duration_s: Option<u64>,
+    /// byte ceiling; lower than the host owner's limit only
+    #[serde(default)]
+    max_bytes: Option<u64>,
+    /// free-space floor in bytes; higher than the host owner's floor only
+    #[serde(default)]
+    min_free_bytes: Option<u64>,
+}
+
+#[cfg(feature = "record")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecordIdArgs {
+    /// recording id returned by monio_record_start
+    recording_id: String,
+}
+
+#[cfg(feature = "record")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecordStateArgs {
+    /// recording id; without it the newest recording of this session
+    #[serde(default)]
+    recording_id: Option<String>,
 }
 
 #[cfg(feature = "record")]
 #[tool_router(router = record_router)]
 impl Server {
     #[tool(
-        description = "Start a screen recording (group record). Not served by this build yet: answers notCompiledIn."
+        description = "Start a screen recording of one approved window into the host owner's recordings directory (group record). Returns the recording id and state; files are handed over by the embedder, never by this tool. Refusals are tool errors with code and reason (e.g. notAuthorized/notGranted, busy/alreadyRecording, unsupported/backendUnavailable)."
     )]
-    async fn monio_record_start(&self) -> Result<CallToolResult, ErrorData> {
-        Ok(not_compiled_in("monio_record_start"))
+    async fn monio_record_start(
+        &self,
+        Parameters(a): Parameters<RecordStartArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut p = serde_json::Map::new();
+        if let Some(t) = a.target.clone() {
+            p.insert("target".into(), t.into());
+        }
+        if let Some(v) = a.video {
+            p.insert("video".into(), v.into());
+        }
+        if let Some(v) = a.system_audio {
+            p.insert("systemAudio".into(), v.into());
+        }
+        if let Some(v) = a.mic {
+            p.insert("mic".into(), v.into());
+        }
+        if let Some(v) = a.max_duration_s {
+            p.insert("maxDurationS".into(), v.into());
+        }
+        if let Some(v) = a.max_bytes {
+            p.insert("maxBytes".into(), v.into());
+        }
+        if let Some(v) = a.min_free_bytes {
+            p.insert("minFreeBytes".into(), v.into());
+        }
+        let target = a.target;
+        session_tool(self.inner.clone(), "monio_record_start", move |c| {
+            // The target must be approved for this session before the host will record it.
+            if let Some(t) = target {
+                c.pick(&TargetRef(t))?;
+            }
+            c.call("record.start", serde_json::Value::Object(p))
+        })
+        .await
     }
     #[tool(
-        description = "Stop a screen recording (group record). Not served by this build yet: answers notCompiledIn."
+        description = "Stop a screen recording (group record). Idempotent for a finished recording. Returns the state and reason; the files stay in the host's recordings directory for the embedder."
     )]
-    async fn monio_record_stop(&self) -> Result<CallToolResult, ErrorData> {
-        Ok(not_compiled_in("monio_record_stop"))
+    async fn monio_record_stop(
+        &self,
+        Parameters(a): Parameters<RecordIdArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        session_tool(self.inner.clone(), "monio_record_stop", move |c| {
+            c.call(
+                "record.stop",
+                serde_json::json!({"recordingId": a.recording_id}),
+            )
+        })
+        .await
     }
     #[tool(
-        description = "State of the screen recording (group record). Not served by this build yet: answers notCompiledIn."
+        description = "State of a screen recording of this session (group record): state, reason, event sequence and limits."
     )]
-    async fn monio_record_state(&self) -> Result<CallToolResult, ErrorData> {
-        Ok(not_compiled_in("monio_record_state"))
+    async fn monio_record_state(
+        &self,
+        Parameters(a): Parameters<RecordStateArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let p = match a.recording_id {
+            Some(id) => serde_json::json!({"recordingId": id}),
+            None => serde_json::json!({}),
+        };
+        session_tool(self.inner.clone(), "monio_record_state", move |c| {
+            c.call("record.state", p)
+        })
+        .await
     }
+}
+
+/// Arguments of `monio_trajectory_start`. Closed set: no path, no directory.
+#[cfg(feature = "trajectory")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TrajectoryStartArgs {
+    /// the host's trajectory options object (what is recorded per turn); the host validates it and refuses what it does not allow
+    #[serde(default)]
+    options: Option<serde_json::Value>,
+    /// turn ceiling; lower than the host owner's limit only
+    #[serde(default)]
+    max_turns: Option<u64>,
+    /// byte ceiling; lower than the host owner's limit only
+    #[serde(default)]
+    max_bytes: Option<u64>,
+}
+
+#[cfg(feature = "trajectory")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TrajIdArgs {
+    /// trajectory id returned by monio_trajectory_start
+    traj_id: String,
+}
+
+#[cfg(feature = "trajectory")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TrajStateArgs {
+    /// trajectory id; without it the newest trajectory of this session
+    #[serde(default)]
+    traj_id: Option<String>,
 }
 
 #[cfg(feature = "trajectory")]
 #[tool_router(router = trajectory_router)]
 impl Server {
     #[tool(
-        description = "Start a trajectory (group trajectory, an audit folder of this host's actions). Not served by this build yet: answers notCompiledIn."
+        description = "Start a trajectory: an audit folder of the turns (calls) this session makes to the host (group trajectory). Off unless started; written only into the host owner's trajectory directory. Refusals are tool errors with code and reason."
     )]
-    async fn monio_trajectory_start(&self) -> Result<CallToolResult, ErrorData> {
-        Ok(not_compiled_in("monio_trajectory_start"))
+    async fn monio_trajectory_start(
+        &self,
+        Parameters(a): Parameters<TrajectoryStartArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut p = serde_json::Map::new();
+        if let Some(o) = a.options {
+            p.insert("options".into(), o);
+        }
+        if let Some(v) = a.max_turns {
+            p.insert("maxTurns".into(), v.into());
+        }
+        if let Some(v) = a.max_bytes {
+            p.insert("maxBytes".into(), v.into());
+        }
+        session_tool(self.inner.clone(), "monio_trajectory_start", move |c| {
+            c.call("trajectory.start", serde_json::Value::Object(p))
+        })
+        .await
     }
     #[tool(
-        description = "Stop the trajectory (group trajectory). Not served by this build yet: answers notCompiledIn."
+        description = "Stop the trajectory of this session (group trajectory). The folder stays in the host owner's trajectory directory; the embedder exports or discards it."
     )]
-    async fn monio_trajectory_stop(&self) -> Result<CallToolResult, ErrorData> {
-        Ok(not_compiled_in("monio_trajectory_stop"))
+    async fn monio_trajectory_stop(
+        &self,
+        Parameters(a): Parameters<TrajIdArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        session_tool(self.inner.clone(), "monio_trajectory_stop", move |c| {
+            c.call("trajectory.stop", serde_json::json!({"trajId": a.traj_id}))
+        })
+        .await
     }
     #[tool(
-        description = "State of the trajectory (group trajectory). Not served by this build yet: answers notCompiledIn."
+        description = "State of a trajectory of this session (group trajectory): state, turn count and limits."
     )]
-    async fn monio_trajectory_state(&self) -> Result<CallToolResult, ErrorData> {
-        Ok(not_compiled_in("monio_trajectory_state"))
+    async fn monio_trajectory_state(
+        &self,
+        Parameters(a): Parameters<TrajStateArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let p = match a.traj_id {
+            Some(id) => serde_json::json!({"trajId": id}),
+            None => serde_json::json!({}),
+        };
+        session_tool(self.inner.clone(), "monio_trajectory_state", move |c| {
+            c.call("trajectory.state", p)
+        })
+        .await
     }
 }
 

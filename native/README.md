@@ -18,6 +18,13 @@ protocol, the agent cursor and what to keep when you embed or change this code. 
 CLI, open a session, pick an approved window, subscribe, read frames. One session per control connection; the host
 never trusts client identity claims.
 
+## Recording and trajectory (groups `record` and `trajectory`)
+Two optional groups, off by default and compiled only with the cargo features `record` and `trajectory`. A recording of
+one approved window and an agent audit folder start only from an explicit RPC on a session that holds the capability;
+the host never starts either by itself. Everything here is SIMULATED (synthetic recorder with placeholder bytes,
+synthetic providers); the REAL recorder helper is not merged. Embedder duties, retention and `.partial` recovery are in
+`EMBEDDING.md` ("Recording and trajectory").
+
 ## Status (honest)
 
 | Area (task) | Result |
