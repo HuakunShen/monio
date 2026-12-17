@@ -11,7 +11,7 @@ const BIN = process.env.MONIO_HOST_BIN ?? "/Volumes/Portable2TB/build/monio-nati
 
 async function startHost(approve = "all"): Promise<{ dir: string; child: ChildProcess }> {
   const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "mt-"));
-  const child = spawn(BIN, ["--runtime-dir", dir, "--synthetic", "--approve", approve], { stdio: ["ignore", "ignore", "pipe"] });
+  const child = spawn(BIN, ["--runtime-dir", dir, "--synthetic", "--approve", approve, "--grant", "screen.read,ui.act"], { stdio: ["ignore", "ignore", "pipe"] });
   await new Promise<void>((res, rej) => {
     child.stderr!.on("data", (d) => String(d).includes("ready") && res());
     child.once("exit", (c) => rej(new Error(`host exited ${c}`)));
