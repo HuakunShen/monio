@@ -61,8 +61,11 @@ public final class BridgeServer: @unchecked Sendable {
 
   public func stop() {
     q.sync { for p in pubs.values { for c in p.conns.values { c.close() } }; pubs.removeAll() }
-    listener?.cancel(); listener = nil
+    listener?.cancel(); listener = nil; port = 0
   }
+
+  /// True while a listening socket exists. The Sample keeps it open only between Publish and Stop.
+  public var isListening: Bool { listener != nil }
 
   /// Start publishing the chosen tracks. The returned URL is what goes into the OBS Browser Source.
   public func publish(_ spec: PublicationSpec) -> Publication {

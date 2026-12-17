@@ -37,3 +37,10 @@ Build: `native/scripts/build-sample-app.sh` (usage strings for camera/mic/screen
 SLIM: `native/scripts/slim-check.sh` PASS (debug build): capture-helper, demo-app, approver contain 0 media/listener markers; the Sample contains 2804 (control).
 Status: compiled and launched (Sample window shows pickers and permission state). NOT yet verified with real devices: camera, mic, system audio, window capture
 are BLOCKED on TCC grants for one.monio.sample (user must grant); obs-websocket auto-add not built (D8: user enables server and types password into the app).
+
+## Measurements on the DEMO0 recording (SIMULATED sources, real OBS 33.0.2)
+- A/V offset: flash (video, bottom strip) vs 1 kHz click (audio), 31 flashes / 35 clicks: audio onset is a median 117 ms after the flash
+  (cluster 108–122 ms; two outliers are mis-pairings). The synthetic generators start independently, so part of this is generator phase,
+  not transport; expose a single offset knob and re-measure with a loopback device before trusting the number. Frame rate 60 fps container; no black frames.
+- Listener lifetime: process exit closes the socket (lsof: 1 during, 0 after). The Sample now stops the server when the last publication ends
+  (`BridgeServer.isListening`); in-app automation of this check is still TODO.
