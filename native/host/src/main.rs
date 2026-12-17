@@ -11,6 +11,7 @@ fn main() {
     let mut require_challenge = false;
     let mut peer_requirement: Option<String> = None;
     let mut approval_cmd: Option<String> = None;
+    let mut allow_weak_peer = false;
     let mut helper: Option<String> = None;
     let mut helper_full = false; // full-resolution frames: readable only over the data channel
     let mut token: Option<String> = None;
@@ -71,6 +72,7 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+            "--allow-weak-peer-requirement" => allow_weak_peer = true,
             "--helper" => helper = a.next(),
             "--helper-full" => helper_full = true,
             "--grant" => {
@@ -115,6 +117,12 @@ fn main() {
         eprintln!("unsupported: pass --synthetic (SIMULATED) or --helper <monio-capture-helper>");
         std::process::exit(3);
     };
+    if let Some(r) = &peer_requirement
+        && let Err(e) = monio_native_host::peer::validate_requirement(r, allow_weak_peer)
+    {
+        eprintln!("--peer-requirement rejected: {e}");
+        std::process::exit(2);
+    }
     match start(
         HostConfig {
             runtime_dir: dir.into(),

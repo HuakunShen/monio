@@ -118,6 +118,27 @@ mod mac {
         Some((Cf(guest), words))
     }
 
+    /// Is `requirement` valid requirement-language text? (Syntax only; says nothing about who can satisfy it.)
+    pub fn requirement_parses(requirement: &str) -> bool {
+        let Ok(text) = CString::new(requirement) else {
+            return false;
+        };
+        unsafe {
+            let req_str = Cf(CFStringCreateWithCString(
+                std::ptr::null(),
+                text.as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            ));
+            if req_str.0.is_null() {
+                return false;
+            }
+            let mut req: CFTypeRef = std::ptr::null();
+            let ok = SecRequirementCreateWithString(req_str.0, 0, &mut req) == 0 && !req.is_null();
+            drop(Cf(req));
+            ok
+        }
+    }
+
     /// (pid, executable path) of the peer, resolved from its audit token. After an `exec` the token no
     /// longer matches a live code object, so this returns None rather than the new program's path.
     pub fn peer_identity(s: &UnixStream) -> Option<(i32, String)> {
@@ -171,6 +192,32 @@ mod mac {
 
 /// Is a peer-identity requirement supported on this platform?
 pub const SUPPORTED: bool = cfg!(target_os = "macos");
+
+/// Startup check for a `--peer-requirement`: it must parse, and (unless `allow_weak`) it must be anchored.
+/// An unanchored requirement such as `identifier "x"` is satisfied by any same-user process that ad-hoc signs
+/// itself with that identifier, so it protects nothing; `allow_weak` exists for development and tests only.
+pub fn validate_requirement(requirement: &str, allow_weak: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if !mac::requirement_parses(requirement) {
+            return Err("the requirement does not parse".into());
+        }
+        if !allow_weak && !requirement.contains("anchor") {
+            return Err(
+                "the requirement has no `anchor` clause, so any process can sign itself to satisfy it; \
+                 use e.g. `anchor apple generic and identifier \"...\" and certificate leaf[subject.OU] = \"TEAMID\"` \
+                 or pass --allow-weak-peer-requirement for development"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (requirement, allow_weak);
+        Err("peer requirements are macOS only".into())
+    }
+}
 
 /// `None` requirement: no extra gate. Some(r): the peer must satisfy `r`; unsupported platforms deny.
 pub fn peer_allowed(s: &UnixStream, requirement: Option<&str>) -> bool {
