@@ -4,4 +4,5 @@ references/
 TODO.md
 .build
 .DS_Store
-docstarget/
+docs
+target/
