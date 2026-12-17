@@ -126,7 +126,8 @@ fn describe_lists_every_group_and_refuses_what_is_not_compiled_in() {
 
 /// R0: `record` and `trajectory` are registered but not implemented. `host.describe` says `notCompiledIn`, and a
 /// session that names their capabilities is refused with `notCompiledIn` even though the operator granted them.
-#[cfg(not(feature = "record"))] // with the feature, record_*.rs covers the group
+// With either feature, record_*.rs / trajectory_*.rs cover the group.
+#[cfg(not(any(feature = "record", feature = "trajectory")))]
 #[test]
 fn record_and_trajectory_are_refused_even_when_granted() {
     let (mut host, rt) = start_with(

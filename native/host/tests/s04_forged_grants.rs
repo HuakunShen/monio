@@ -17,6 +17,7 @@ const NEVER_COMPILED: &[&str] = &[
     "input.grab",
     #[cfg(not(feature = "record"))]
     "screen.record",
+    #[cfg(not(feature = "trajectory"))]
     "artifact.export",
 ];
 
