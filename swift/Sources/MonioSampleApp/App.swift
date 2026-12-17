@@ -1,0 +1,158 @@
+// Monio Sample App: pick a video and an audio source, see them live, hand them to OBS as a Browser Source URL.
+// Phase 1: no virtual driver. Sources are only started while something consumes them (preview or OBS).
+import AppKit
+import AVFoundation
+import MonioCamera
+import MonioCapture
+import MonioConsent
+import MonioMediaCore
+import MonioMic
+import MonioOBSBridge
+import MonioScreenTrack
+import MonioSystemAudio
+import SwiftUI
+
+@MainActor
+final class Model: ObservableObject {
+  let hub = MediaHub()
+  let server: BridgeServer
+  @Published var videoTracks: [TrackInfo] = []
+  @Published var audioTracks: [TrackInfo] = []
+  @Published var video: String? { didSet { rewire() } }
+  @Published var audio: String? { didSet { rewire() } }
+  @Published var preview: NSImage?
+  @Published var level: Float = 0
+  @Published var publication: Publication?
+  @Published var viewers = 0
+  @Published var status = ""
+  @Published var screenGranted = false
+  @Published var camAuth = ""
+  @Published var micAuth = ""
+  private var vSub: Subscription?, aSub: Subscription?
+  private var timer: Timer?
+  private let lastPeak = LevelBox()
+
+  init() {
+    server = BridgeServer(hub: hub)
+    hub.register(TestPatternVideo()); hub.register(TestToneAudio())
+    hub.register(SystemAudioSource())
+    refreshPermissions(); Task { await refreshSources() }
+    timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+      Task { @MainActor in
+        guard let self else { return }
+        self.level = self.lastPeak.takeDecayed()
+        self.viewers = self.server.viewerCount
+      }
+    }
+  }
+
+  func refreshPermissions() {
+    screenGranted = MonioConsent.check("screen.read").state == .granted
+    camAuth = Self.name(CameraSource.authorization); micAuth = Self.name(MicSource.authorization)
+  }
+  static func name(_ s: AVAuthorizationStatus) -> String {
+    switch s { case .authorized: "granted"; case .denied: "denied"; case .restricted: "restricted"; default: "not asked" }
+  }
+
+  func refreshSources() async {
+    for d in CameraSource.devices() { hub.register(CameraSource(deviceID: d.id, label: d.name)) }
+    for d in MicSource.devices() { hub.register(MicSource(deviceUID: d.id, label: d.name)) }
+    if screenGranted, let ws = try? await MonioCapture.listWindows() {
+      for w in ws where !w.title.isEmpty && w.frame.width > 200 { hub.register(WindowSource(window: w)) }
+    }
+    let all = hub.tracks()
+    videoTracks = all.filter { $0.kind == .video }; audioTracks = all.filter { $0.kind == .audio }
+  }
+
+  func askCamera() { Task { _ = await CameraSource.requestAccess(); refreshPermissions() } }
+  func askMic() { Task { _ = await MicSource.requestAccess(); refreshPermissions() } }
+
+  /// (Re)subscribe to the selected tracks. Dropping a subscription stops a capture nobody uses any more.
+  func rewire() {
+    vSub = nil; aSub = nil; preview = nil; status = ""
+    let box = lastPeak
+    do {
+      if let v = video {
+        vSub = try hub.subscribe(v, video: { [weak self] f in
+          guard let img = NSImage(data: f.data) else { return }
+          Task { @MainActor in self?.preview = img }
+        })
+      }
+      if let a = audio { aSub = try hub.subscribe(a, audio: { c in box.update(c.levels().peak) }) }
+    } catch { status = "\(error)"; refreshPermissions() }
+    if let p = publication { server.unpublish(p); publication = nil }
+  }
+
+  func togglePublish() {
+    if let p = publication { server.unpublish(p); publication = nil; return }
+    guard video != nil || audio != nil else { status = "Pick a source first"; return }
+    do {
+      if server.port == 0 { try server.start() }
+      publication = server.publish(PublicationSpec(video: video, audio: audio))
+    } catch { status = "\(error)" }
+  }
+  func copyURL() {
+    guard let u = publication?.url else { return }
+    NSPasteboard.general.clearContents(); NSPasteboard.general.setString(u, forType: .string)
+  }
+}
+
+final class LevelBox: @unchecked Sendable {
+  private let l = NSLock(); private var v: Float = 0
+  func update(_ p: Float) { l.lock(); v = max(v, p); l.unlock() }
+  func takeDecayed() -> Float { l.lock(); defer { l.unlock() }; let r = v; v *= 0.5; return r }
+}
+
+struct ContentView: View {
+  @StateObject var m = Model()
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(alignment: .top, spacing: 16) {
+        VStack(alignment: .leading, spacing: 8) {
+          Text("Video source").font(.headline)
+          Picker("", selection: $m.video) {
+            Text("None").tag(String?.none)
+            ForEach(m.videoTracks, id: \.id) { Text($0.label).tag(String?.some($0.id)) }
+          }.labelsHidden()
+          Text("Audio source").font(.headline)
+          Picker("", selection: $m.audio) {
+            Text("None").tag(String?.none)
+            ForEach(m.audioTracks, id: \.id) { Text($0.label).tag(String?.some($0.id)) }
+          }.labelsHidden()
+          ProgressView(value: Double(min(1, m.level))).frame(width: 220)
+          Button("Refresh sources") { Task { await m.refreshSources() } }
+          Divider()
+          Text("Permissions").font(.headline)
+          HStack { Text("Screen / system audio: \(m.screenGranted ? "granted" : "not granted")") }
+          HStack { Text("Camera: \(m.camAuth)"); if m.camAuth == "not asked" { Button("Ask") { m.askCamera() } } }
+          HStack { Text("Microphone: \(m.micAuth)"); if m.micAuth == "not asked" { Button("Ask") { m.askMic() } } }
+        }.frame(width: 260, alignment: .leading)
+        ZStack {
+          Color.black
+          if let img = m.preview { Image(nsImage: img).resizable().aspectRatio(contentMode: .fit) }
+          else { Text("No video").foregroundStyle(.secondary) }
+        }.frame(width: 480, height: 270).cornerRadius(6)
+      }
+      Divider()
+      HStack {
+        Button(m.publication == nil ? "Publish to OBS" : "Stop publishing") { m.togglePublish() }
+          .keyboardShortcut(.defaultAction)
+        if let p = m.publication {
+          Text(p.url).font(.system(.caption, design: .monospaced)).textSelection(.enabled).lineLimit(1)
+          Button("Copy URL") { m.copyURL() }
+          Text("viewers: \(m.viewers)")
+        }
+      }
+      Text(m.publication == nil
+           ? "OBS: add a Browser Source and paste the URL shown after publishing. No plugin or driver needed."
+           : "In OBS: Sources + → Browser → paste this URL, tick “Control audio via OBS”, 1280×720.")
+        .font(.caption).foregroundStyle(.secondary)
+      if !m.status.isEmpty { Text(m.status).foregroundStyle(.red).font(.caption) }
+    }.padding(16).frame(minWidth: 780)
+  }
+}
+
+@main
+struct SampleApp: App {
+  var body: some Scene { WindowGroup("Monio Sample") { ContentView() } }
+}
