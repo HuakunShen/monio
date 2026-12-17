@@ -70,6 +70,8 @@ let package = Package(
     .library(name: "MonioRecordManifest", targets: ["MonioRecordManifest"]),
     .library(name: "MonioRecorder", targets: ["MonioRecorder"]),
     .executable(name: "monio-recorder-kill-probe", targets: ["MonioRecorderKillProbe"]),
+    // Group `record` provider process for monio-host (R4): synthetic sources only until R5.
+    .executable(name: "monio-record-helper", targets: ["MonioRecordHelper"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -124,6 +126,8 @@ let package = Package(
     .target(name: "MonioRecordManifest"),
     .target(name: "MonioRecorder", dependencies: ["MonioRecordManifest"], exclude: ["README.md", "FRAGMENT-RESULTS.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .executableTarget(name: "MonioRecorderKillProbe", dependencies: ["MonioRecorder"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .executableTarget(name: "MonioRecordHelper", dependencies: ["MonioRecorder", "MonioRecordManifest"], exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(name: "MonioRecordHelperTests", dependencies: ["MonioRecordHelper", "MonioRecorder", "MonioRecordManifest"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioRecordManifestTests", dependencies: ["MonioRecordManifest"], resources: [.copy("Fixtures")]),
     .testTarget(name: "MonioRecorderTests", dependencies: ["MonioRecorder", "MonioRecordManifest", "MonioRecorderKillProbe"], swiftSettings: [.swiftLanguageMode(.v5)]),
   ]

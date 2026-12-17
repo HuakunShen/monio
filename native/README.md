@@ -242,6 +242,7 @@ core's `SyntheticRecorder` (placeholder bytes, valid manifest); the REAL helper 
   `cargo build -p monio-native-client --features record --bin monio` (the MCP test needs the record tools in the
   CLI). The MCP record tools still answer `notCompiledIn` until slice R6 wires them.
 
+<<<<<<< HEAD
 ## Agent trajectory group `trajectory` (slice R7, 2026-12-18) — pure Rust, SIMULATED tests
 
 Cargo feature `trajectory` (core + host, off by default; `cargo build -p monio-native-host --features trajectory`).
@@ -280,3 +281,27 @@ session calls `trajectory.start`; while no trajectory is active the hooks are on
 - Tests: `cargo build -p monio-native-client --features trajectory --bin monio` then
   `cargo test -p monio-native-host --features trajectory` (the MCP test needs the trajectory tools in the CLI). The
   MCP trajectory tools are listed only when named but still answer `notCompiledIn` until slice R8 wires them.
+=======
+## Real record helper (slice R4, 2026-12-18) — REAL process, SYNTHETIC sources
+
+`monio-host --record-helper ABS_PATH --recordings-dir ABS_DIR ...` (feature `record`; refused with exit 2 when the group is not
+compiled in, exclusive with `--record-provider`) wires `HelperRecorder` (`host/src/record_helper.rs`) instead of the SIMULATED
+provider. It spawns the Swift `monio-record-helper` (`swift/Sources/MonioRecordHelper`) lazily at `record.start`, one process per
+recording; `host.describe` reports provider `helper-synthetic`, `simulated: true` because the helper's frames and tone are generated,
+not captured (ScreenCaptureKit is slice R5).
+
+- Bounded waits (the host calls the provider under its table lock): start and every command reply 5 s, finalize 15 s
+  (`HelperTimeouts`, defaults). On timeout the helper is killed, the recording ends `failed` (`finalizeFailed` / start refused with
+  `sourceFailed`), the `.partial` stays, never a `.rec`. A helper that dies mid-recording makes the recording `failed`/`crash`.
+- Host death (even `kill -9`): the helper sees stdin close, finalizes its files and exits by itself (test
+  `kill9_of_the_host_makes_the_helper_finalize_and_exit_by_itself`; negative control: with the stdin-close finalize removed that test
+  fails). Recording ids are random (128 bit) and come from the provider.
+- Tests: `cd swift && swift build --product monio-record-helper && swift test --filter MonioRecordHelperTests`; then
+  `MONIO_RECORD_HELPER=/abs/monio-record-helper cargo test -p monio-native-host --features record --test record_helper_e2e`
+  (also found at `swift/.build/debug` or `$MONIO_BUILD_DIR/monio-swift/debug`; a missing helper fails the test). Media is checked
+  with `ffprobe` when installed, else an `ftyp` check.
+- Trimming: `scripts/group-markers-check.sh` now also asserts that only `monio-record-helper` carries `MonioRecorder`,
+  `MonioRecordHelper` and `AVAssetWriter`, and that the cut host lacks `HelperRecorder`.
+- Known R3 writer flake (fragmented mp4 sometimes fails once a recording passes 1 s): see
+  `swift/Sources/MonioRecordHelper/README.md`.
+>>>>>>> feat/rec-r4

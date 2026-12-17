@@ -7,6 +7,8 @@
 //!   dies (unix, polled every 500 ms); --no-parent-watch disables that for debugging.
 //!   group `record` (cargo feature `record`): [--record-provider synthetic] [--recordings-dir ABS_DIR]
 //!   [--record-max-seconds N] [--record-max-bytes N] [--record-min-free-bytes N] [--record-indicator stderr|none].
+//!   [--record-helper ABS_PATH]: REAL recorder process (swift `monio-record-helper`, spawned only at `record.start`);
+//!   its sources are SYNTHETIC in this build. Exclusive with `--record-provider`.
 //!   These configure the group; none of them starts a recording (only the `record.start` RPC does). The `stderr`
 //!   indicator is for tests and debug builds only; a release build refuses it. The group is available only with a
 //!   provider, a private recordings directory and an indicator.
@@ -123,6 +125,7 @@ fn main() {
                 input_helper = a.next();
             }
             "--record-provider"
+            | "--record-helper"
             | "--recordings-dir"
             | "--record-max-seconds"
             | "--record-max-bytes"
@@ -319,6 +322,7 @@ fn main() {
 #[cfg_attr(not(feature = "record"), allow(dead_code))]
 struct RecordFlags {
     provider: Option<String>,
+    helper: Option<String>,
     dir: Option<String>,
     max_seconds: Option<u64>,
     max_bytes: Option<u64>,
@@ -347,6 +351,11 @@ impl RecordFlags {
             "--record-provider" if v == "synthetic" => self.provider = Some(v),
             "--record-provider" => {
                 eprintln!("--record-provider: only `synthetic` (SIMULATED) exists in this build");
+                std::process::exit(2);
+            }
+            "--record-helper" if v.starts_with('/') => self.helper = Some(v),
+            "--record-helper" => {
+                eprintln!("--record-helper needs the ABSOLUTE path of monio-record-helper");
                 std::process::exit(2);
             }
             "--recordings-dir" if v.starts_with('/') => self.dir = Some(v),
@@ -392,18 +401,43 @@ impl RecordFlags {
         }
         let clock = Arc::new(SystemClock);
         let synthetic = self.provider.is_some();
+        if synthetic && self.helper.is_some() {
+            eprintln!("--record-helper and --record-provider are exclusive");
+            std::process::exit(2);
+        }
+        if let Some(h) = &self.helper
+            && !std::path::Path::new(h).is_file()
+        {
+            eprintln!("cannot find record helper {h}");
+            std::process::exit(3);
+        }
+        let helper = self.helper.clone();
         monio_native_host::RecordConfig {
             dir: self.dir.map(std::path::PathBuf::from),
             limits,
             indicator: self.indicator.map(|_| {
                 Arc::new(|e| eprintln!("monio-host record-indicator {e:?}")) as IndicatorHook
             }),
-            provider: synthetic.then(|| {
-                Arc::new(Mutex::new(SyntheticRecorder::new(clock.clone())))
-                    as monio_native_host::SharedRecorder
-            }),
-            provider_name: if synthetic { "synthetic" } else { "none" },
-            simulated: synthetic,
+            provider: if let Some(h) = helper {
+                // REAL helper process, spawned lazily at record.start; its sources are SYNTHETIC until slice R5.
+                Some(
+                    Arc::new(Mutex::new(monio_native_host::HelperRecorder::new(h)))
+                        as monio_native_host::SharedRecorder,
+                )
+            } else {
+                synthetic.then(|| {
+                    Arc::new(Mutex::new(SyntheticRecorder::new(clock.clone())))
+                        as monio_native_host::SharedRecorder
+                })
+            },
+            provider_name: if self.helper.is_some() {
+                "helper-synthetic"
+            } else if synthetic {
+                "synthetic"
+            } else {
+                "none"
+            },
+            simulated: synthetic || self.helper.is_some(),
             clock,
         }
     }
