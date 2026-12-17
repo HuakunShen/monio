@@ -110,7 +110,7 @@ public final class MonioWindowStream: NSObject, SCStreamOutput, SCStreamDelegate
     }
     if cancelled {
       try? await s.stopCapture()
-      locked { handler = nil; idleHandler = nil; stopHandler = nil }
+      locked { self.handler = nil; self.idleHandler = nil; self.stopHandler = nil }
       throw MonioCaptureError.startFailed("stopped while starting")
     }
   }

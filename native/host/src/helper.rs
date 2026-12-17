@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// Per window: (start generation, host-side output sequence, pixel size, last valid picture).
+type LastPicture = (u64, u64, [u32; 2], Option<Vec<u8>>);
+
 const MAX_PAYLOAD: usize = 192 * 1024;
 
 struct Inner {
@@ -95,7 +98,7 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
     let mut r = BufReader::new(out);
     let mut line = String::new();
     // Per window: the last picture and a host-side monotonic sequence (frames and idle confirmations).
-    let mut last: HashMap<String, (u64, u64, [u32; 2], Vec<u8>)> = HashMap::new(); // id -> (gen, out_seq, size, payload)
+    let mut last: HashMap<String, LastPicture> = HashMap::new();
     loop {
         line.clear();
         if r.read_line(&mut line).unwrap_or(0) == 0 {
@@ -154,8 +157,8 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                 let (size, body) = if is_idle {
                     // ScreenCaptureKit says nothing changed: re-confirm the last picture as current.
                     match last.get(&id).filter(|l| l.0 == fgen) {
-                        Some(l) => (l.2, l.3.clone()),
-                        None => continue, // idle before any picture: nothing to confirm
+                        Some((_, _, size, Some(pic))) => (*size, pic.clone()),
+                        _ => continue, // no (valid) picture to confirm: never re-sink an invalidated one
                     }
                 } else {
                     (
@@ -167,7 +170,7 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                     )
                 };
                 let out_seq = last.get(&id).filter(|l| l.0 == fgen).map_or(1, |l| l.1 + 1);
-                last.insert(id.clone(), (fgen, out_seq, size, body.clone()));
+                last.insert(id.clone(), (fgen, out_seq, size, Some(body.clone())));
                 sink(RawFrame {
                     seq: out_seq,
                     captured_at: Instant::now(),
@@ -181,7 +184,11 @@ fn read_loop(i: Arc<Inner>, out: std::process::ChildStdout) {
                 // failed to encode): never let a later `idle` re-confirm the older cached picture.
                 // A `stopped` also ends the window's cache (it is pruned, not kept for the helper's lifetime).
                 if let Some(id) = h.get("id").and_then(Value::as_str) {
-                    last.remove(id);
+                    if h.get("t").and_then(Value::as_str) == Some("stopped") {
+                        last.remove(id);
+                    } else if let Some(l) = last.get_mut(id) {
+                        l.3 = None; // keep the sequence counter: seq must never go backwards
+                    }
                 }
                 // Only a `stopped` for the CURRENT generation ends delivery; an `error` (e.g. one
                 // oversize frame) leaves the stream and its sink alone. The guard still stops it.
