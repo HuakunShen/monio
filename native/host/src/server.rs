@@ -816,6 +816,10 @@ fn reply(c: &mut Stream, id: &Value, r: Result<Value, RpcError>) -> bool {
 /// generation counter is bumped by the `session.stop` handler). Idempotent; never blocks.
 fn stop_now(sh: &Arc<Shared>, s: &Arc<Session>) {
     s.writable.store(false, Ordering::SeqCst);
+    sh.tickets
+        .lock()
+        .unwrap()
+        .retain(|_, (sid, _, _)| sid != &s.id);
     s.released
         .fetch_add(sh.hub.release_session(&s.id), Ordering::SeqCst);
     for (_, d) in s.data_streams.lock().unwrap().drain(..) {

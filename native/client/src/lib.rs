@@ -6,6 +6,7 @@ pub mod handle;
 pub mod inputhook;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod runtime;
 mod transport;
 use monio_native_core::error::RpcError;
 use monio_native_core::protocol::*;
