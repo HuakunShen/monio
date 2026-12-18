@@ -58,6 +58,21 @@ pub struct DesktopBackends {
     /// injects; only the `inputhook.start` / `inputinject.send` RPCs do.
     #[cfg(any(feature = "input-hook", feature = "input-inject"))]
     pub input_hook: Option<crate::input_hook::InputHookConfig>,
+    /// Group `menu` (G6): application menu bar list/invoke provider.
+    #[cfg(feature = "menu")]
+    pub menu: Option<Arc<dyn monio_native_core::menu::MenuProvider>>,
+    /// Group `cursor` (G8): agent cursor overlay provider.
+    #[cfg(feature = "cursor")]
+    pub cursor: Option<Arc<dyn monio_native_core::cursor::CursorProvider>>,
+    /// Group `encode` (G16): video/audio streaming encoder provider.
+    #[cfg(feature = "encode")]
+    pub encode: Option<Arc<dyn monio_native_core::encode::EncoderProvider>>,
+    /// Group `scroll-capture` (G17): scrolling screenshot capture provider.
+    #[cfg(feature = "scroll-capture")]
+    pub scroll_capture: Option<Arc<dyn monio_native_core::scroll_capture::ScrollCaptureProvider>>,
+    /// Group `obs`: enable loopback HTTP + WebSocket OBS browser-source bridge (never listens until `obs.start` / `obs.publish`).
+    #[cfg(feature = "obs")]
+    pub obs_enabled: bool,
 }
 
 /// State of a capability group in this running host, derived from the group registry (`capabilities.toml`):
@@ -124,6 +139,46 @@ fn group_state(sh: &Shared, id: &str) -> &'static str {
         "input-hook" => sh.hook.hook_group_state(),
         #[cfg(feature = "input-inject")]
         "input-inject" => sh.hook.inject_group_state(),
+        #[cfg(feature = "menu")]
+        "menu" => {
+            if sh.desktop.menu.is_some() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "cursor")]
+        "cursor" => {
+            if sh.cursor.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "encode")]
+        "encode" => {
+            if sh.encode.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "scroll-capture")]
+        "scroll-capture" => {
+            if sh.scroll_capture.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "obs")]
+        "obs" => {
+            if sh.obs.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
         _ => "notCompiledIn",
     }
 }
@@ -143,6 +198,13 @@ fn missing_reason(sh: &Shared, capability: &str) -> Option<&'static str> {
             "available"
                 if g.id == "input-control"
                     && sh.desktop.input.as_ref().and_then(|i| i.trusted()) == Some(false) =>
+            {
+                Some("consentNeeded")
+            }
+            #[cfg(feature = "menu")]
+            "available"
+                if g.id == "menu"
+                    && sh.desktop.menu.as_ref().and_then(|m| m.trusted()) == Some(false) =>
             {
                 Some("consentNeeded")
             }
@@ -210,6 +272,30 @@ fn describe(sh: &Shared) -> Value {
             #[cfg(feature = "input-inject")]
             if g.id == "input-inject" {
                 sh.hook.describe(g.id, &mut v);
+            }
+            #[cfg(feature = "menu")]
+            if g.id == "menu"
+                && let Some(m) = &sh.desktop.menu
+            {
+                v["provider"] = json!(m.name());
+                v["simulated"] = json!(m.is_simulated());
+                v["accessibility"] = json!(m.trusted());
+            }
+            #[cfg(feature = "cursor")]
+            if g.id == "cursor" {
+                sh.cursor.describe(&mut v);
+            }
+            #[cfg(feature = "encode")]
+            if g.id == "encode" {
+                sh.encode.describe(&mut v);
+            }
+            #[cfg(feature = "scroll-capture")]
+            if g.id == "scroll-capture" {
+                sh.scroll_capture.describe(&mut v);
+            }
+            #[cfg(feature = "obs")]
+            if g.id == "obs" {
+                sh.obs.describe(&mut v);
             }
             v
         })
@@ -328,6 +414,12 @@ impl RunningHost {
         // A global hook (and any grab) never outlives its host.
         #[cfg(any(feature = "input-hook", feature = "input-inject"))]
         self.shared.hook.host_exit();
+        #[cfg(feature = "cursor")]
+        self.shared.cursor.shutdown();
+        #[cfg(feature = "encode")]
+        self.shared.encode.shutdown();
+        #[cfg(feature = "obs")]
+        self.shared.obs.shutdown();
         self.stop.store(true, Ordering::SeqCst);
         transport::wake_listener(&self._lock, &self.socket); // unblock accept
         if let Some(t) = self.thread.take() {
@@ -397,7 +489,12 @@ struct Shared {
             feature = "window",
             feature = "ui-tree",
             feature = "input-control",
-            feature = "display"
+            feature = "display",
+            feature = "menu",
+            feature = "cursor",
+            feature = "encode",
+            feature = "scroll-capture",
+            feature = "obs"
         )),
         allow(dead_code)
     )]
@@ -416,6 +513,14 @@ struct Shared {
     minted_recordings: Mutex<HashSet<String>>,
     #[cfg(any(feature = "input-hook", feature = "input-inject"))]
     hook: crate::input_hook::InputHookHost,
+    #[cfg(feature = "cursor")]
+    cursor: crate::cursor::CursorHost,
+    #[cfg(feature = "encode")]
+    encode: crate::encode::EncodeHost,
+    #[cfg(feature = "scroll-capture")]
+    scroll_capture: crate::scroll_capture::ScrollCaptureHost,
+    #[cfg(feature = "obs")]
+    obs: crate::obs::ObsHost,
 }
 
 #[cfg(not(windows))]
@@ -480,6 +585,15 @@ pub fn start_with(
     let hook = crate::input_hook::InputHookHost::new(desktop.input_hook.clone());
     #[cfg(feature = "display")]
     let display = crate::display::DisplayHost::new(desktop.display.clone());
+    #[cfg(feature = "cursor")]
+    let cursor = crate::cursor::CursorHost::new(desktop.cursor.clone());
+    #[cfg(feature = "encode")]
+    let encode = crate::encode::EncodeHost::with_host_id(&hub.host_epoch, desktop.encode.clone());
+    #[cfg(feature = "scroll-capture")]
+    let scroll_capture =
+        crate::scroll_capture::ScrollCaptureHost::new(desktop.scroll_capture.clone());
+    #[cfg(feature = "obs")]
+    let obs = crate::obs::ObsHost::new(desktop.obs_enabled);
     let shared = Arc::new(Shared {
         streams: Mutex::new(HashMap::new()),
         next_conn: AtomicU64::new(1),
@@ -523,6 +637,14 @@ pub fn start_with(
         minted_recordings: Mutex::new(HashSet::new()),
         #[cfg(any(feature = "input-hook", feature = "input-inject"))]
         hook,
+        #[cfg(feature = "cursor")]
+        cursor,
+        #[cfg(feature = "encode")]
+        encode,
+        #[cfg(feature = "scroll-capture")]
+        scroll_capture,
+        #[cfg(feature = "obs")]
+        obs,
     });
     let shared_for_host = shared.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -683,6 +805,14 @@ fn stop_now(sh: &Arc<Shared>, s: &Arc<Session>) {
     // Session stop, lease expiry and disconnect all end this session's hook and release a grab.
     #[cfg(any(feature = "input-hook", feature = "input-inject"))]
     sh.hook.session_ended(&s.id);
+    #[cfg(feature = "cursor")]
+    sh.cursor.on_session_end(&s.id);
+    #[cfg(feature = "encode")]
+    sh.encode.on_session_end(&s.id);
+    #[cfg(feature = "scroll-capture")]
+    sh.scroll_capture.on_session_end(&s.id);
+    #[cfg(feature = "obs")]
+    sh.obs.on_session_end(&s.id);
 }
 
 /// A session ended: drop it and everything bound to it (snapshots and their element tokens).
@@ -739,6 +869,13 @@ fn route_request(
         return run_batch(
             sh, peer_info, params, authed, session, challenge, client_ver,
         );
+    }
+    if method == "batch.script" {
+        need_session(session)?;
+        return monio_native_core::script::run_script(&params, BATCH_MAX_RESULT_BYTES, |m, sp| {
+            lease_tick(sh, session, m);
+            route_request(sh, peer_info, m, sp, authed, session, challenge, client_ver)
+        });
     }
     #[cfg(feature = "trajectory")]
     let r = traj_dispatch(
@@ -817,7 +954,7 @@ fn run_batch(
     let mut stopped_at: Option<usize> = None;
     let mut bytes = 0usize;
     for (i, (m, sp)) in parsed.into_iter().enumerate() {
-        let r = if m == "batch.run" {
+        let r = if m == "batch.run" || m == "batch.script" {
             Err(RpcError::new(
                 ErrorCode::BadRequest,
                 "batch.run",
@@ -2110,6 +2247,46 @@ fn dispatch(
             let s = need_session(session)?;
             sh.hook.inject_state(&hook_caller(&s))
         }
+        #[cfg(feature = "menu")]
+        "menu.list" | "menu.invoke" => menu_call(sh, session, method, &p),
+        #[cfg(feature = "cursor")]
+        "cursor.show" | "cursor.move" | "cursor.click" | "cursor.hide" | "cursor.state" => {
+            let s = need_session(session)?;
+            require(&s, "cursor.control", method)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
+            }
+            let res = sh.cursor.dispatch(&s.id, method, &p)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                sh.cursor.on_session_end(&s.id);
+                return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
+            }
+            Ok(res)
+        }
+        #[cfg(feature = "encode")]
+        "encode.capabilities"
+        | "encode.start"
+        | "encode.pull"
+        | "encode.keyframe"
+        | "encode.stop"
+        | "encode.state" => encode_call(sh, session, method, &p),
+        #[cfg(feature = "scroll-capture")]
+        "scroll.capture" => scroll_capture_call(sh, session, &p),
+        #[cfg(feature = "obs")]
+        "obs.start" | "obs.publish" | "obs.unpublish" | "obs.stop" | "obs.status"
+        | "obs.pushFrame" | "obs.pushAudio" => {
+            let s = need_session(session)?;
+            require(&s, "obs.publish", method)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
+            }
+            let res = sh.obs.dispatch(&s.id, method, &p)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                sh.obs.on_session_end(&s.id);
+                return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
+            }
+            Ok(res)
+        }
         _ => Err(match monio_native_core::registry::group_of_method(method) {
             // A known method of a group this build lacks: say which kind of "missing" it is.
             Some(g) => RpcError::new(
@@ -2149,6 +2326,7 @@ const HOST_SCOPED_KEYS: &[&str] = &[
     "subscription",
     "ticket",
     "elementToken",
+    "encoderId",
 ];
 
 /// Refusal for a request that pins another `hostId` or carries a host-scoped id minted by another host process.
@@ -2248,6 +2426,234 @@ fn display_call(
         return Err(stopped());
     }
     r
+}
+
+#[cfg(feature = "menu")]
+fn menu_call(
+    sh: &Arc<Shared>,
+    session: &Option<Arc<Session>>,
+    method: &str,
+    p: &Value,
+) -> Result<Value, RpcError> {
+    let s = need_session(session)?;
+    let cap = if method == "menu.list" {
+        "menu.read"
+    } else {
+        "menu.invoke"
+    };
+    require(&s, cap, method)?;
+    let stopped = || RpcError::new(ErrorCode::Stopped, method, "session stopped");
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let target_str = p
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            RpcError::new(ErrorCode::BadRequest, method, "missing string `target`")
+                .reason("badParams")
+        })?;
+    let r = TargetRef(target_str.into());
+    if !s.approved.lock().unwrap().contains(&r) {
+        return Err(RpcError::new(
+            ErrorCode::NotAuthorized,
+            method,
+            "target not approved for this session",
+        )
+        .reason("targetNotApproved")
+        .next("targets.pick"));
+    }
+    let d = sh.hub.resolve(&s.id, &r)?;
+    let mp = sh.desktop.menu.as_ref().ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::Unsupported,
+            method,
+            "no menu provider in this host",
+        )
+        .reason("backendUnavailable")
+    })?;
+
+    #[allow(unused_mut)]
+    let mut pid: Option<i32> = None;
+    #[cfg(feature = "window")]
+    if let Some(wp) = &sh.desktop.windows
+        && let Ok(ws) = wp.windows()
+        && let Some(w) = ws.into_iter().find(|w| w.id == d.id)
+        && w.pid > 0
+    {
+        pid = Some(w.pid);
+    }
+    if pid.is_none()
+        && let Some(v) = p.get("pid")
+        && !v.is_null()
+    {
+        let n = v
+            .as_i64()
+            .filter(|&n| (1..=i32::MAX as i64).contains(&n))
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::BadRequest,
+                    method,
+                    "`pid` must be a positive integer",
+                )
+                .reason("badParams")
+            })?;
+        pid = Some(n as i32);
+    }
+    let pid = match pid {
+        Some(n) => n,
+        None if mp.is_simulated() => 1,
+        None => {
+            return Err(RpcError::new(
+                ErrorCode::Unsupported,
+                method,
+                "cannot determine target process pid for menu operation",
+            )
+            .reason("backendUnavailable"));
+        }
+    };
+
+    match method {
+        "menu.list" => {
+            let max_depth = match p.get("maxDepth") {
+                None | Some(Value::Null) => monio_native_core::menu::DEFAULT_MENU_DEPTH,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|&n| n >= 1)
+                    .map(|n| n.min(monio_native_core::menu::MAX_MENU_DEPTH as u64) as usize)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            ErrorCode::BadRequest,
+                            "menu.list",
+                            "`maxDepth` must be a positive integer",
+                        )
+                        .reason("badParams")
+                    })?,
+            };
+            let res = mp.list_menus(pid, max_depth)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(stopped());
+            }
+            Ok(json!({
+                "target": r.0,
+                "windowId": d.id,
+                "pid": pid,
+                "items": res.items,
+                "provider": mp.name(),
+                "simulated": res.simulated,
+            }))
+        }
+        "menu.invoke" => {
+            let path = monio_native_core::menu::parse_invoke_path(p.get("path"))?;
+            let res = mp.invoke_menu(pid, &path)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(stopped());
+            }
+            Ok(json!({
+                "target": r.0,
+                "windowId": d.id,
+                "pid": pid,
+                "invoked": res.invoked,
+                "path": res.path,
+                "title": res.title,
+                "delivery": res.delivery,
+                "provider": mp.name(),
+                "simulated": res.simulated,
+            }))
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(feature = "encode")]
+fn encode_call(
+    sh: &Arc<Shared>,
+    session: &Option<Arc<Session>>,
+    method: &str,
+    p: &Value,
+) -> Result<Value, RpcError> {
+    let s = need_session(session)?;
+    require(&s, "stream.encode", method)?;
+    let stopped = || RpcError::new(ErrorCode::Stopped, method, "session stopped");
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    match method {
+        "encode.capabilities" => sh.encode.capabilities(),
+        "encode.start" => {
+            if let Some(t) = p.get("target").filter(|v| !v.is_null()) {
+                let target_str = t.as_str().ok_or_else(|| {
+                    RpcError::new(ErrorCode::BadRequest, method, "`target` must be a string")
+                        .reason("badParams")
+                })?;
+                let r = TargetRef(target_str.into());
+                if !s.approved.lock().unwrap().contains(&r) {
+                    return Err(RpcError::new(
+                        ErrorCode::NotAuthorized,
+                        method,
+                        "target not approved for this session",
+                    )
+                    .reason("targetNotApproved")
+                    .next("targets.pick"));
+                }
+                sh.hub.resolve(&s.id, &r)?;
+            }
+            let out = sh.encode.start_encoder(&s.id, &sh.hub.host_epoch, p)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                sh.encode.on_session_end(&s.id);
+                return Err(stopped());
+            }
+            Ok(out)
+        }
+        "encode.pull" => sh.encode.pull(&s.id, p),
+        "encode.keyframe" => sh.encode.request_keyframe(&s.id, p),
+        "encode.stop" => sh.encode.stop(&s.id, p),
+        "encode.state" => sh.encode.state(&s.id, p),
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(feature = "scroll-capture")]
+fn scroll_capture_call(
+    sh: &Arc<Shared>,
+    session: &Option<Arc<Session>>,
+    p: &Value,
+) -> Result<Value, RpcError> {
+    let s = need_session(session)?;
+    require(&s, "screen.scroll", "scroll.capture")?;
+    let stopped = || RpcError::new(ErrorCode::Stopped, "scroll.capture", "session stopped");
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let target_str = p
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::BadRequest,
+                "scroll.capture",
+                "missing string `target`",
+            )
+            .reason("badParams")
+        })?;
+    let r = TargetRef(target_str.into());
+    if !s.approved.lock().unwrap().contains(&r) {
+        return Err(RpcError::new(
+            ErrorCode::NotAuthorized,
+            "scroll.capture",
+            "target not approved for this session",
+        )
+        .reason("targetNotApproved")
+        .next("targets.pick"));
+    }
+    sh.hub.resolve(&s.id, &r)?;
+    let out = sh.scroll_capture.capture(&s.id, &r.0, p)?;
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    Ok(out)
 }
 
 #[cfg(feature = "record")]
@@ -2989,6 +3395,14 @@ mod tests {
             minted_recordings: Mutex::new(HashSet::new()),
             #[cfg(any(feature = "input-hook", feature = "input-inject"))]
             hook: crate::input_hook::InputHookHost::new(None),
+            #[cfg(feature = "cursor")]
+            cursor: crate::cursor::CursorHost::new(None),
+            #[cfg(feature = "encode")]
+            encode: crate::encode::EncodeHost::new(None),
+            #[cfg(feature = "scroll-capture")]
+            scroll_capture: crate::scroll_capture::ScrollCaptureHost::new(None),
+            #[cfg(feature = "obs")]
+            obs: crate::obs::ObsHost::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<Stream>>();

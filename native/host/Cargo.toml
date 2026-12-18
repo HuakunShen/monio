@@ -34,6 +34,12 @@ trajectory = ["monio-native-core/trajectory"]
 # profile; the monio library (CGEventTap/CGEventPost) is linked ONLY with one of them. No MCP tools exist for either.
 input-hook = ["monio-native-core/input-hook", "dep:monio"]
 input-inject = ["monio-native-core/input-inject", "dep:monio"]
+# G6/G8/G16/G17/OBS opt-in groups (all off by default so cua/minimal embeds pay zero size cost).
+menu = ["monio-native-core/menu"]
+cursor = ["monio-native-core/cursor"]
+encode = ["monio-native-core/encode"]
+scroll-capture = ["monio-native-core/scroll-capture"]
+obs = ["monio-native-core/obs", "dep:monio-native-obs"]
 # Test-only opt-in Windows named-pipe transport wiring for W-S1b verification.
 # Default builds and shipped `monio-host` keep Windows transport fail-closed (`Unsupported`).
 win-test-transport = ["monio-native-client/win-test-transport"]
@@ -45,6 +51,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 getrandom.workspace = true
 monio = { path = "../..", optional = true, default-features = false }
+monio-native-obs = { path = "../obs", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -82,9 +82,60 @@ export interface BatchStep { method: string; params?: Record<string, unknown> }
 export interface BatchOptions { stopOnError?: boolean; maxSteps?: number; signal?: AbortSignal }
 export type BatchStepResult = { ok: true; result: unknown } | { ok: false; error: MonioError };
 export interface BatchResult { steps: BatchStepResult[]; stoppedAt: number | null; stopOnError: boolean }
+export interface ScriptCallOp { op: "call"; method: string; params?: Record<string, unknown>; saveAs?: string }
+export interface ScriptIfOp {
+  op: "if";
+  var: string;
+  equals?: unknown;
+  exists?: boolean;
+  truthy?: boolean;
+  then: readonly ScriptOp[];
+  else?: readonly ScriptOp[];
+}
+export interface ScriptRepeatOp { op: "repeat"; times: number; steps: readonly ScriptOp[] }
+export type ScriptOp = ScriptCallOp | ScriptIfOp | ScriptRepeatOp;
+export type ScriptOptions = BatchOptions;
+export type ScriptStepResult =
+  ({ ok: true; method: string; result: unknown } | { ok: false; method: string; error: MonioError }) & { saveAs?: string };
+export interface ScriptResult {
+  steps: ScriptStepResult[];
+  vars: Record<string, unknown>;
+  executedCalls: number;
+  stoppedAt: number | null;
+  stopOnError: boolean;
+}
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function toErrorCode(s: string): ErrorCode | null {
+  for (const c of ERROR_CODES) {
+    if (c === s) return c;
+  }
+  return null;
+}
+
+function parseRpcErrorObject(err: unknown, bad: () => Error): MonioError {
+  if (!isRecord(err) || typeof err.code !== "string" || typeof err.stage !== "string" ||
+      typeof err.message !== "string" || typeof err.retryable !== "boolean") {
+    throw bad();
+  }
+  const code = toErrorCode(err.code);
+  if (!code) throw bad();
+  if (err.nextAction !== undefined && err.nextAction !== null && typeof err.nextAction !== "string") {
+    throw bad();
+  }
+  const nextAction = typeof err.nextAction === "string" ? err.nextAction : null;
+  const correlationId = err.correlationId === undefined ? "" : err.correlationId;
+  if (typeof correlationId !== "string") throw bad();
+  const effect = err.effect === undefined ? "none" : err.effect;
+  if (typeof effect !== "string") throw bad();
+  if (err.reason !== undefined && err.reason !== null && typeof err.reason !== "string") {
+    throw bad();
+  }
+  const reason = typeof err.reason === "string" ? err.reason : null;
+  return new MonioError(code, err.stage, err.message, err.retryable, nextAction, correlationId, effect, reason);
 }
 
 function parseBatchResult(raw: unknown): BatchResult {
@@ -109,6 +160,43 @@ function parseBatchResult(raw: unknown): BatchResult {
     }
   }
   return { steps, stoppedAt, stopOnError: raw.stopOnError };
+}
+
+/** Validates and decodes a `batch.script` reply into a typed `ScriptResult`. */
+export function parseScriptResult(raw: unknown): ScriptResult {
+  const bad = () => new Error("malformed batch.script reply");
+  if (!isRecord(raw) || !Array.isArray(raw.steps) || !isRecord(raw.vars) ||
+      typeof raw.executedCalls !== "number" || !Number.isSafeInteger(raw.executedCalls) || raw.executedCalls < 0 ||
+      typeof raw.stopOnError !== "boolean") {
+    throw bad();
+  }
+  const stoppedAt = raw.stoppedAt;
+  if (stoppedAt !== null && (typeof stoppedAt !== "number" || !Number.isSafeInteger(stoppedAt) || stoppedAt < 0)) {
+    throw bad();
+  }
+  const steps: ScriptStepResult[] = [];
+  for (const entry of raw.steps) {
+    if (!isRecord(entry) || typeof entry.ok !== "boolean" || typeof entry.method !== "string") throw bad();
+    const saveAs = entry.saveAs;
+    if (saveAs !== undefined && typeof saveAs !== "string") throw bad();
+    if (entry.ok) {
+      steps.push(saveAs === undefined
+        ? { ok: true, method: entry.method, result: entry.result }
+        : { ok: true, method: entry.method, result: entry.result, saveAs });
+    } else {
+      const error = parseRpcErrorObject(entry.error, bad);
+      steps.push(saveAs === undefined
+        ? { ok: false, method: entry.method, error }
+        : { ok: false, method: entry.method, error, saveAs });
+    }
+  }
+  return {
+    steps,
+    vars: raw.vars,
+    executedCalls: raw.executedCalls,
+    stoppedAt,
+    stopOnError: raw.stopOnError,
+  };
 }
 export interface FrameMeta {
   hostEpoch: string; target: string; streamEpoch: number; seq: number; captureMonotonicNs: string;
@@ -285,6 +373,15 @@ export class MonioClient implements AsyncDisposable {
     if (opts.maxSteps !== undefined) params.maxSteps = opts.maxSteps;
     const raw = await this.call<unknown>("batch.run", params, opts.signal);
     return parseBatchResult(raw);
+  }
+
+  /** Runs a bounded control-flow script (`batch.script`, G11) with `$var` interpolation, `if` branches, and `repeat` loops. */
+  async runScript(steps: readonly ScriptOp[], opts: ScriptOptions = {}): Promise<ScriptResult> {
+    const params: { steps: readonly ScriptOp[]; stopOnError?: boolean; maxSteps?: number } = { steps };
+    if (opts.stopOnError !== undefined) params.stopOnError = opts.stopOnError;
+    if (opts.maxSteps !== undefined) params.maxSteps = opts.maxSteps;
+    const raw = await this.call<unknown>("batch.script", params, opts.signal);
+    return parseScriptResult(raw);
   }
 
   dispose() { this.#closed = true; this.#sock.destroy(); }

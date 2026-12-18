@@ -78,6 +78,20 @@ struct BatchArgs {
     max_steps: Option<u64>,
 }
 
+/// Arguments of `monio_run_script`. Closed set.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ScriptArgs {
+    /// control-flow script steps (`call`, `if`, `repeat`); validated statically before running
+    steps: Vec<serde_json::Value>,
+    /// stop at the first failed call step (default true)
+    #[serde(default)]
+    stop_on_error: Option<bool>,
+    /// refuse more executed calls than this (host ceiling 32)
+    #[serde(default)]
+    max_steps: Option<u64>,
+}
+
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ReadFrameArgs {
     /// target id from monio_list_targets
@@ -229,6 +243,18 @@ impl Server {
         {
             router += Self::trajectory_router();
         }
+        #[cfg(feature = "menu")]
+        {
+            router += Self::menu_router();
+        }
+        #[cfg(feature = "scroll-capture")]
+        {
+            router += Self::scroll_capture_router();
+        }
+        #[cfg(feature = "cursor")]
+        {
+            router += Self::cursor_router();
+        }
         router
     }
 
@@ -285,6 +311,26 @@ impl Server {
         }
         session_tool(self.inner.clone(), "monio_batch", move |c| {
             c.call("batch.run", p)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Run a bounded control-flow script on the host (group batch, method batch.script): call steps with saveAs and $var interpolation, if branches, and bounded repeat loops."
+    )]
+    async fn monio_run_script(
+        &self,
+        Parameters(a): Parameters<ScriptArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut p = serde_json::json!({"steps": a.steps});
+        if let Some(v) = a.stop_on_error {
+            p["stopOnError"] = v.into();
+        }
+        if let Some(v) = a.max_steps {
+            p["maxSteps"] = v.into();
+        }
+        session_tool(self.inner.clone(), "monio_run_script", move |c| {
+            c.call("batch.script", p)
         })
         .await
     }
@@ -885,6 +931,247 @@ impl Server {
     }
 }
 
+#[cfg(feature = "menu")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListMenusArgs {
+    /// target id of an approved window (from monio_list_targets)
+    target: String,
+    /// maximum menu tree depth (default 8, ceiling 8)
+    #[serde(default)]
+    max_depth: Option<u64>,
+    /// optional target process id fallback when window metadata is absent
+    #[serde(default)]
+    pid: Option<i64>,
+}
+
+#[cfg(feature = "menu")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InvokeMenuArgs {
+    /// target id of an approved window (from monio_list_targets)
+    target: String,
+    /// non-empty menu bar item path, e.g. ["Edit", "Copy"]
+    path: Vec<String>,
+    /// optional target process id fallback when window metadata is absent
+    #[serde(default)]
+    pid: Option<i64>,
+}
+
+#[cfg(feature = "menu")]
+#[tool_router(router = menu_router)]
+impl Server {
+    #[tool(
+        description = "List application menu bar items of an approved window (group menu, capability menu.read)."
+    )]
+    async fn monio_list_menus(
+        &self,
+        Parameters(a): Parameters<ListMenusArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        session_tool(self.inner.clone(), "monio_list_menus", move |c| {
+            let t = TargetRef(a.target);
+            c.pick(&t)?;
+            let mut p = serde_json::json!({"target": t.0});
+            if let Some(d) = a.max_depth {
+                p["maxDepth"] = d.into();
+            }
+            if let Some(pid) = a.pid {
+                p["pid"] = pid.into();
+            }
+            c.call("menu.list", p)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Invoke an enabled menu bar item by path on an approved window (group menu, capability menu.invoke)."
+    )]
+    async fn monio_invoke_menu(
+        &self,
+        Parameters(a): Parameters<InvokeMenuArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        session_tool(self.inner.clone(), "monio_invoke_menu", move |c| {
+            let t = TargetRef(a.target);
+            c.pick(&t)?;
+            let mut p = serde_json::json!({"target": t.0, "path": a.path});
+            if let Some(pid) = a.pid {
+                p["pid"] = pid.into();
+            }
+            c.call("menu.invoke", p)
+        })
+        .await
+    }
+}
+
+#[cfg(feature = "scroll-capture")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ScrollCaptureArgs {
+    /// target id of an approved window (from monio_list_targets)
+    target: String,
+    /// scroll direction: down (default) or up
+    #[serde(default)]
+    direction: Option<String>,
+    /// scroll increment in points/pixels per step (default 120)
+    #[serde(default)]
+    step_px: Option<u64>,
+    /// maximum scroll steps (default 20, host ceiling 50)
+    #[serde(default)]
+    max_steps: Option<u64>,
+    /// maximum stitched output height in pixels (host ceiling 32768)
+    #[serde(default)]
+    max_height_px: Option<u64>,
+    /// maximum inline PNG byte ceiling (default and max 196608)
+    #[serde(default)]
+    max_bytes: Option<u64>,
+    /// stop after N consecutive duplicate frames (default 2)
+    #[serde(default)]
+    stop_on_duplicate: Option<u64>,
+}
+
+#[cfg(feature = "scroll-capture")]
+#[tool_router(router = scroll_capture_router)]
+impl Server {
+    #[tool(
+        description = "Capture a scrolling window by stepping and vertically stitching frames into an inline PNG (group scroll-capture, capability screen.scroll)."
+    )]
+    async fn monio_scroll_capture(
+        &self,
+        Parameters(a): Parameters<ScrollCaptureArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let inner = self.inner.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            inner.with_session(|c| {
+                let t = TargetRef(a.target);
+                c.pick(&t)?;
+                let mut p = serde_json::json!({"target": t.0});
+                if let Some(d) = a.direction {
+                    p["direction"] = d.into();
+                }
+                if let Some(s) = a.step_px {
+                    p["stepPx"] = s.into();
+                }
+                if let Some(m) = a.max_steps {
+                    p["maxSteps"] = m.into();
+                }
+                if let Some(mh) = a.max_height_px {
+                    p["maxHeightPx"] = mh.into();
+                }
+                if let Some(mb) = a.max_bytes {
+                    p["maxBytes"] = mb.into();
+                }
+                if let Some(sd) = a.stop_on_duplicate {
+                    p["stopOnDuplicate"] = sd.into();
+                }
+                c.call("scroll.capture", p)
+            })
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(match r {
+            Ok(mut v) => {
+                let data = v
+                    .as_object_mut()
+                    .and_then(|o| o.remove("dataB64"))
+                    .unwrap_or_default();
+                CallToolResult::success(vec![
+                    ContentBlock::image(data.as_str().unwrap_or_default().to_string(), "image/png"),
+                    ContentBlock::text(v.to_string()),
+                ])
+            }
+            Err(e) => typed_err("monio_scroll_capture", e),
+        })
+    }
+}
+
+#[cfg(feature = "cursor")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CursorMoveArgs {
+    /// horizontal coordinate
+    x: f64,
+    /// vertical coordinate
+    y: f64,
+    /// optional glide animation duration in milliseconds
+    #[serde(default)]
+    duration_ms: Option<u64>,
+    /// optional cursor motion style (arc|spring|straight)
+    #[serde(default)]
+    style: Option<String>,
+}
+
+#[cfg(feature = "cursor")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CursorClickArgs {
+    /// optional horizontal coordinate (must be paired with y)
+    #[serde(default)]
+    x: Option<f64>,
+    /// optional vertical coordinate (must be paired with x)
+    #[serde(default)]
+    y: Option<f64>,
+    /// optional cursor style (arc|spring|straight)
+    #[serde(default)]
+    style: Option<String>,
+}
+
+#[cfg(feature = "cursor")]
+#[tool_router(router = cursor_router)]
+impl Server {
+    #[tool(
+        description = "Move the click-through agent cursor overlay (auto-shows and binds session ownership; group cursor, capability cursor.control)."
+    )]
+    async fn monio_cursor_move(
+        &self,
+        Parameters(a): Parameters<CursorMoveArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut p = serde_json::json!({"x": a.x, "y": a.y});
+        if let Some(d) = a.duration_ms {
+            p["durationMs"] = d.into();
+        }
+        if let Some(s) = a.style {
+            p["style"] = s.into();
+        }
+        session_tool(self.inner.clone(), "monio_cursor_move", move |c| {
+            c.call("cursor.move", p)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Animate a click on the agent cursor overlay at the current or given coordinate (group cursor, capability cursor.control)."
+    )]
+    async fn monio_cursor_click(
+        &self,
+        Parameters(a): Parameters<CursorClickArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut p = serde_json::Map::new();
+        if let Some(x) = a.x {
+            p.insert("x".into(), x.into());
+        }
+        if let Some(y) = a.y {
+            p.insert("y".into(), y.into());
+        }
+        if let Some(s) = a.style {
+            p.insert("style".into(), s.into());
+        }
+        session_tool(self.inner.clone(), "monio_cursor_click", move |c| {
+            c.call("cursor.click", serde_json::Value::Object(p))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Hide the click-through agent cursor overlay and release session ownership (group cursor, capability cursor.control)."
+    )]
+    async fn monio_cursor_hide(&self) -> Result<CallToolResult, ErrorData> {
+        session_tool(self.inner.clone(), "monio_cursor_hide", |c| {
+            c.call("cursor.hide", serde_json::json!({}))
+        })
+        .await
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
@@ -916,6 +1203,7 @@ const BASE_TOOLS: &[ToolEntry] = &[
     ("monio_read_frame", "screen", &["screen.read"], true),
     // G11: owns no capability (each step is checked as the same call made alone); off unless named in `--tools`.
     ("monio_batch", "batch", &[], false),
+    ("monio_run_script", "batch", &[], false),
 ];
 #[cfg(feature = "window")]
 const WINDOW_TOOLS: &[ToolEntry] = &[("monio_list_windows", "window", &["window.list"], true)];
@@ -1002,6 +1290,30 @@ const TRAJECTORY_TOOLS: &[ToolEntry] = &[
 ];
 #[cfg(not(feature = "trajectory"))]
 const TRAJECTORY_TOOLS: &[ToolEntry] = &[];
+#[cfg(feature = "menu")]
+const MENU_TOOLS: &[ToolEntry] = &[
+    ("monio_list_menus", "menu", &["menu.read"], false),
+    ("monio_invoke_menu", "menu", &["menu.invoke"], false),
+];
+#[cfg(not(feature = "menu"))]
+const MENU_TOOLS: &[ToolEntry] = &[];
+#[cfg(feature = "scroll-capture")]
+const SCROLL_CAPTURE_TOOLS: &[ToolEntry] = &[(
+    "monio_scroll_capture",
+    "scroll-capture",
+    &["screen.scroll"],
+    false,
+)];
+#[cfg(not(feature = "scroll-capture"))]
+const SCROLL_CAPTURE_TOOLS: &[ToolEntry] = &[];
+#[cfg(feature = "cursor")]
+const CURSOR_TOOLS: &[ToolEntry] = &[
+    ("monio_cursor_move", "cursor", &["cursor.control"], false),
+    ("monio_cursor_click", "cursor", &["cursor.control"], false),
+    ("monio_cursor_hide", "cursor", &["cursor.control"], false),
+];
+#[cfg(not(feature = "cursor"))]
+const CURSOR_TOOLS: &[ToolEntry] = &[];
 
 /// Groups that never own an MCP tool, in any build (G14).
 pub const NEVER_MCP_GROUPS: &[&str] = &["input-hook", "input-inject"];
@@ -1033,6 +1345,12 @@ pub const COMPILED_GROUPS: &[&str] = &[
     "record",
     #[cfg(feature = "trajectory")]
     "trajectory",
+    #[cfg(feature = "menu")]
+    "menu",
+    #[cfg(feature = "scroll-capture")]
+    "scroll-capture",
+    #[cfg(feature = "cursor")]
+    "cursor",
 ];
 
 pub fn tools() -> impl Iterator<Item = &'static ToolEntry> {
@@ -1044,6 +1362,9 @@ pub fn tools() -> impl Iterator<Item = &'static ToolEntry> {
         .chain(DISPLAY_TOOLS)
         .chain(RECORD_TOOLS)
         .chain(TRAJECTORY_TOOLS)
+        .chain(MENU_TOOLS)
+        .chain(SCROLL_CAPTURE_TOOLS)
+        .chain(CURSOR_TOOLS)
 }
 
 /// Session request for a tool selection: listing and choosing targets, plus each selected tool's capabilities.
@@ -1230,9 +1551,13 @@ mod tests {
             // Recording and trajectory tools are all off by default (R0: nothing is served yet).
             let records = t.1 == "record" || t.1 == "trajectory";
             if records
-                || t.2
-                    .iter()
-                    .any(|c| c.starts_with("input.") || *c == "ui.act" || *c == "window.manage")
+                || t.2.iter().any(|c| {
+                    c.starts_with("input.")
+                        || *c == "ui.act"
+                        || *c == "window.manage"
+                        || *c == "menu.invoke"
+                        || *c == "screen.scroll"
+                })
             {
                 assert!(
                     !t.3,

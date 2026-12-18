@@ -157,7 +157,20 @@ impl LineHelper {
                 "foregroundRequired" => RpcError::new(ErrorCode::NotAuthorized, self.stage, msg)
                     .reason("foregroundRequired")
                     .next("allowForeground"),
-                "badRequest" => RpcError::new(ErrorCode::BadRequest, self.stage, msg),
+                "conflict" => {
+                    let mut err = RpcError::new(ErrorCode::Conflict, self.stage, msg);
+                    if let Some("wrongState") | None = v.get("reason").and_then(Value::as_str) {
+                        err = err.reason("wrongState");
+                    }
+                    err
+                }
+                "badRequest" => {
+                    let mut err = RpcError::new(ErrorCode::BadRequest, self.stage, msg);
+                    if v.get("reason").and_then(Value::as_str) == Some("badParams") {
+                        err = err.reason("badParams");
+                    }
+                    err
+                }
                 _ => RpcError::new(ErrorCode::Unsupported, self.stage, msg),
             });
         }

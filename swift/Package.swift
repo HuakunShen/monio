@@ -50,6 +50,10 @@ let package = Package(
     .executable(name: "monio-input-helper", targets: ["MonioInputHelper"]),
     // Group `display` (G7): one-shot display and region screenshot (ScreenCaptureKit, preflight only, never prompts).
     .executable(name: "monio-display-helper", targets: ["MonioDisplayHelper"]),
+    // Group `menu` (G6): application menu bar enumeration and invocation (AX, preflight only, never prompts).
+    .executable(name: "monio-menu-helper", targets: ["MonioMenuHelper"]),
+    // Group `encode` (G16): VideoToolbox H.264 hardware encoder over NDJSON stdio.
+    .executable(name: "monio-encode-helper", targets: ["MonioEncodeHelper"]),
     // Permission guide (open the Privacy pane, drag this app into the list) and a demo app using it.
     .library(name: "MonioPermissionGuide", targets: ["MonioPermissionGuide"]),
     .executable(name: "monio-demo-app", targets: ["MonioDemoApp"]),
@@ -110,6 +114,10 @@ let package = Package(
     .executableTarget(name: "MonioInputHelper", dependencies: ["MonioAXRead"]),
     .executableTarget(name: "MonioDisplayHelper", exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioDisplayHelperTests", dependencies: ["MonioDisplayHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .executableTarget(name: "MonioMenuHelper", swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(name: "MonioMenuHelperTests", dependencies: ["MonioMenuHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .executableTarget(name: "MonioEncodeHelper", swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(name: "MonioEncodeHelperTests", dependencies: ["MonioEncodeHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioInputTests", dependencies: ["MonioInput"]),
     .testTarget(name: "MonioHostClientTests", dependencies: ["MonioHostClient", "MonioHostSource", "MonioMediaCore"]),
     .testTarget(name: "MonioHostHandleTests", dependencies: ["MonioHostHandle", "MonioHostClient"]),

@@ -23,6 +23,12 @@ trajectory = []
 # G14 client methods (embedder-only RPC; there are NO MCP tools for these groups, in any build).
 input-hook = []
 input-inject = []
+# G6/G8/G16/G17/OBS opt-in client/MCP groups (all off by default).
+menu = []
+cursor = []
+encode = []
+scroll-capture = []
+obs = []
 # Test-only opt-in Windows named-pipe client transport for W-S1b verification.
 # Default builds keep Windows client transport fail-closed (`Unsupported`).
 win-test-transport = []

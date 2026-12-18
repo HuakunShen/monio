@@ -71,6 +71,9 @@ fn main() {
     let mut ui_tree_helper: Option<String> = None;
     let mut input_helper: Option<String> = None;
     let mut display_helper: Option<String> = None;
+    let mut menu_helper: Option<String> = None;
+    let mut encode_helper: Option<String> = None;
+    let mut enable_obs = false;
     #[allow(unused_mut, unused_variables)]
     let mut rec = RecordFlags::default();
     #[allow(unused_mut, unused_variables)]
@@ -185,6 +188,27 @@ fn main() {
                     std::process::exit(2);
                 }
                 display_helper = a.next();
+            }
+            "--menu-helper" => {
+                if !cfg!(feature = "menu") {
+                    eprintln!("--menu-helper: group menu is not compiled into this host");
+                    std::process::exit(2);
+                }
+                menu_helper = a.next();
+            }
+            "--encode-helper" => {
+                if !cfg!(feature = "encode") {
+                    eprintln!("--encode-helper: group encode is not compiled into this host");
+                    std::process::exit(2);
+                }
+                encode_helper = a.next();
+            }
+            "--enable-obs" => {
+                if !cfg!(feature = "obs") {
+                    eprintln!("--enable-obs: group obs is not compiled into this host");
+                    std::process::exit(2);
+                }
+                enable_obs = true;
             }
             "--record-provider"
             | "--record-helper"
@@ -399,11 +423,75 @@ fn main() {
             hook_indicator,
         ));
     }
+    #[cfg(feature = "menu")]
+    {
+        use monio_native_core::menu::{MenuProvider, SyntheticMenu};
+        desktop.menu = if let Some(p) = &menu_helper {
+            if !std::path::Path::new(p).is_file() {
+                eprintln!("cannot find menu helper {p}");
+                std::process::exit(3);
+            }
+            Some(
+                std::sync::Arc::new(monio_native_host::menu::HelperMenu::new(p))
+                    as std::sync::Arc<dyn MenuProvider>,
+            )
+        } else if synthetic {
+            Some(std::sync::Arc::new(SyntheticMenu::lab()) as std::sync::Arc<dyn MenuProvider>)
+        } else {
+            None
+        };
+    }
+    #[cfg(feature = "cursor")]
+    {
+        use monio_native_core::cursor::{CursorProvider, SyntheticCursor};
+        desktop.cursor = if synthetic {
+            Some(std::sync::Arc::new(SyntheticCursor::new()) as std::sync::Arc<dyn CursorProvider>)
+        } else {
+            None
+        };
+    }
+    #[cfg(feature = "encode")]
+    {
+        use monio_native_core::encode::{EncoderProvider, SyntheticEncoder};
+        desktop.encode = if let Some(p) = &encode_helper {
+            if !std::path::Path::new(p).is_file() {
+                eprintln!("cannot find encode helper {p}");
+                std::process::exit(3);
+            }
+            Some(
+                std::sync::Arc::new(monio_native_host::encode::HelperEncoder::new(p))
+                    as std::sync::Arc<dyn EncoderProvider>,
+            )
+        } else if synthetic {
+            Some(std::sync::Arc::new(SyntheticEncoder::new()) as std::sync::Arc<dyn EncoderProvider>)
+        } else {
+            None
+        };
+    }
+    #[cfg(feature = "scroll-capture")]
+    {
+        use monio_native_core::scroll_capture::{ScrollCaptureProvider, SyntheticScrollCapture};
+        desktop.scroll_capture = if synthetic {
+            Some(
+                std::sync::Arc::new(SyntheticScrollCapture::with_dimensions(100, 320, 160))
+                    as std::sync::Arc<dyn ScrollCaptureProvider>,
+            )
+        } else {
+            None
+        };
+    }
+    #[cfg(feature = "obs")]
+    {
+        desktop.obs_enabled = synthetic || enable_obs;
+    }
     let _ = (
         &window_helper,
         &ui_tree_helper,
         &input_helper,
         &display_helper,
+        &menu_helper,
+        &encode_helper,
+        enable_obs,
     );
     match monio_native_host::start_with(
         HostConfig {

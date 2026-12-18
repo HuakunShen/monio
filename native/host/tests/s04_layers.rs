@@ -30,10 +30,13 @@ const ROWS: &[(&str, Option<&str>)] = &[
     ("input-hook", None),
     ("input-inject", None),
     ("display", Some("display.list")),
-    // G11: no capability, so no grant layer to probe; `batch.rs` covers it (every step re-enters the single-call path).
+    // G11: no capability, so no grant layer to probe; `batch.rs` & `script.rs` cover it (every step re-enters the single-call path).
     ("batch", None),
-    ("obs", None),
-    ("cursor", None),
+    ("menu", Some("menu.list")),
+    ("encode", Some("encode.capabilities")),
+    ("scroll-capture", Some("scroll.capture")),
+    ("obs", Some("obs.status")),
+    ("cursor", Some("cursor.state")),
     ("mcp", None),
 ];
 
@@ -49,9 +52,14 @@ fn compiled(id: &str) -> bool {
         "input-hook" => cfg!(feature = "input-hook"),
         "input-inject" => cfg!(feature = "input-inject"),
         "display" => cfg!(feature = "display"),
+        "menu" => cfg!(feature = "menu"),
+        "encode" => cfg!(feature = "encode"),
+        "scroll-capture" => cfg!(feature = "scroll-capture"),
+        "obs" => cfg!(feature = "obs"),
+        "cursor" => cfg!(feature = "cursor"),
         // Registry groups this build does not implement at all (no cargo feature yet).
         "audio-mic" | "audio-playback" | "camera" | "input-observe" | "trajectory" | "record"
-        | "obs" | "cursor" | "mcp" => false,
+        | "mcp" => false,
         other => panic!("group {other} has no compiled rule: add a row and a rule for it"),
     }
 }
@@ -83,8 +91,15 @@ fn host_all_granted() -> Host {
 /// Arguments of a probe call for one RPC method. `target` is an approved target (positive) or a bogus one (refusal).
 fn probe_params(method: &str, target: &str) -> Value {
     match method {
-        "capture.subscribe" | "ui.snapshot" => json!({ "target": target }),
-        "window.list" | "audio.subscribe" | "display.list" => json!({}),
+        "capture.subscribe" | "ui.snapshot" | "menu.list" | "scroll.capture" => {
+            json!({ "target": target })
+        }
+        "window.list"
+        | "audio.subscribe"
+        | "display.list"
+        | "encode.capabilities"
+        | "obs.status"
+        | "cursor.state" => json!({}),
         "input.act" => json!({"op": "click", "target": target, "x": 1, "y": 1}),
         "action.commit" => {
             json!({"opId": "s04-probe", "target": target, "color": "blue", "generation": 1})
@@ -102,6 +117,11 @@ fn success_key(method: &str) -> &'static str {
         "ui.snapshot" => "elements",
         "input.act" => "delivery",
         "action.commit" => "counter",
+        "menu.list" => "items",
+        "encode.capabilities" => "videoCodecs",
+        "scroll.capture" => "dataB64",
+        "obs.status" => "publications",
+        "cursor.state" => "visible",
         other => panic!("no success key for {other}"),
     }
 }
@@ -256,10 +276,15 @@ fn mcp_tool_list_is_the_compiled_default_set_plus_what_is_named() {
     }
     let cli = monio_cli();
     let h = host_all_granted();
-    // Tools that are compiled but off until named: the acting ones, and (G7) the display screenshot tools and (G11) `monio_batch`.
+    // Tools that are compiled but off until named: the acting ones, display screenshots, G11 batch/script, menu, scroll-capture, and cursor.
     let acting: Vec<&str> = GROUPS
         .iter()
-        .filter(|g| matches!(g.id, "input-control" | "display" | "batch"))
+        .filter(|g| {
+            matches!(
+                g.id,
+                "input-control" | "display" | "batch" | "menu" | "scroll-capture" | "cursor"
+            )
+        })
         .flat_map(|g| g.mcp_tools.iter().copied())
         .collect();
     // Default launch: every compiled tool except the acting (input-control) tools, which need a name in --tools.

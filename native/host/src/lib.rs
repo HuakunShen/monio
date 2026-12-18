@@ -3,8 +3,12 @@
 //! capture hub. No TCP, no network, no models.
 #![allow(clippy::result_large_err)]
 pub mod approval;
+#[cfg(feature = "cursor")]
+pub mod cursor;
 #[cfg(feature = "display")]
 pub mod display;
+#[cfg(feature = "encode")]
+pub mod encode;
 pub mod helper;
 #[cfg(any(feature = "input-hook", feature = "input-inject"))]
 pub mod input_hook;
@@ -12,9 +16,15 @@ pub mod input_hook;
     feature = "window",
     feature = "ui-tree",
     feature = "input-control",
-    feature = "display"
+    feature = "display",
+    feature = "menu",
+    feature = "encode"
 ))]
 pub mod line_helper;
+#[cfg(feature = "menu")]
+pub mod menu;
+#[cfg(feature = "obs")]
+pub mod obs;
 mod options;
 pub mod parent_watch;
 pub mod peer;
@@ -22,6 +32,8 @@ pub mod peer;
 pub mod record;
 #[cfg(feature = "record")]
 pub mod record_helper;
+#[cfg(feature = "scroll-capture")]
+pub mod scroll_capture;
 pub mod server;
 #[cfg(feature = "trajectory")]
 pub mod trajectory;

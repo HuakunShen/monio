@@ -15,6 +15,8 @@
 //!   monio --runtime-dir DIR batch FILE.json   (G11: one `batch.run`; FILE = {"request": [capabilities to ask for],
 //!                                              "steps": [{"method", "params"}], "stopOnError", "maxSteps"};
 //!                                              exit 1 when any step failed)
+//!   monio --runtime-dir DIR script FILE.json  (G11: one `batch.script`; bounded control-flow script with
+//!                                              call/if/repeat; exit 1 when any executed call step failed)
 //!   monio --runtime-dir DIR read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]
 //!   monio --runtime-dir DIR --token-env NAME <status|targets|...>   (host started with --token-fd: the hex token
 //!                                                                   is read from environment variable NAME)
@@ -28,7 +30,7 @@ use std::path::PathBuf;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: monio --runtime-dir DIR [--token-env NAME] <mcp [--http [PORT]] [--tools a,b]|status|permissions [capability]|targets|batch FILE.json|read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]>\n       monio [--runtime-dir DIR] permissions guide [--json] [--simulate SPEC] [--platform macos|windows|linux]\n       monio permissions open <screenRecording|accessibility|inputMonitoring|microphone|camera>"
+        "usage: monio --runtime-dir DIR [--token-env NAME] <mcp [--http [PORT]] [--tools a,b]|status|permissions [capability]|targets|batch FILE.json|script FILE.json|read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]>\n       monio [--runtime-dir DIR] permissions guide [--json] [--simulate SPEC] [--platform macos|windows|linux]\n       monio permissions open <screenRecording|accessibility|inputMonitoring|microphone|camera>"
     );
     std::process::exit(2)
 }
@@ -161,6 +163,39 @@ fn main() {
                 }
             }
             let r = c.call("batch.run", p).unwrap_or_else(|e| fail("batch", e));
+            let _ = opened;
+            println!("{}", serde_json::to_string_pretty(&r).unwrap());
+            if r["steps"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|s| s["ok"] != json!(true)))
+            {
+                std::process::exit(1);
+            }
+        }
+        "script" => {
+            let Some(file) = rest.get(1) else { usage() };
+            let spec: serde_json::Value = std::fs::read_to_string(file)
+                .map_err(|e| e.to_string())
+                .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+                .unwrap_or_else(|e| fail("script file", e));
+            let request: Vec<String> = match spec.get("request") {
+                None => vec!["metadata.list".into(), "target.select".into()],
+                Some(v) => serde_json::from_value(v.clone())
+                    .unwrap_or_else(|e| fail("script file: request", e)),
+            };
+            let request: Vec<&str> = request.iter().map(String::as_str).collect();
+            let opened = c
+                .open_session_with(&request)
+                .unwrap_or_else(|e| fail("session", e));
+            let mut p = json!({"steps": spec.get("steps").cloned().unwrap_or(json!(null))});
+            for k in ["stopOnError", "maxSteps"] {
+                if let Some(v) = spec.get(k) {
+                    p[k] = v.clone();
+                }
+            }
+            let r = c
+                .call("batch.script", p)
+                .unwrap_or_else(|e| fail("script", e));
             let _ = opened;
             println!("{}", serde_json::to_string_pretty(&r).unwrap());
             if r["steps"]

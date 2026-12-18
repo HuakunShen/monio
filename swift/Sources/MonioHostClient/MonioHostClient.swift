@@ -100,6 +100,63 @@ public struct HostBatchResult {
   public let stopOnError: Bool
 }
 
+/// Result of a single `call` step returned by `batch.script` (G11).
+public struct HostScriptStepResult {
+  public enum Outcome {
+    case ok(Any)
+    case error(MonioHostError)
+  }
+
+  public let method: String
+  public let saveAs: String?
+  public let outcome: Outcome
+
+  public init(method: String, saveAs: String? = nil, outcome: Outcome) {
+    self.method = method
+    self.saveAs = saveAs
+    self.outcome = outcome
+  }
+
+  public var isOk: Bool {
+    if case .ok = outcome { return true }
+    return false
+  }
+  public var value: Any? {
+    if case .ok(let v) = outcome { return v }
+    return nil
+  }
+  public var hostError: MonioHostError? {
+    if case .error(let e) = outcome { return e }
+    return nil
+  }
+}
+
+/// Reply of `batch.script`: ordered executed call results, saved variables, call count, and early-stop metadata.
+public struct HostScriptResult {
+  public let steps: [HostScriptStepResult]
+  public let vars: [String: Any]
+  public let executedCalls: Int
+  public let stoppedAt: Int?
+  public let stopOnError: Bool
+}
+
+private func jsonBool(_ raw: Any?) -> Bool? {
+  guard let raw else { return nil }
+  if let n = raw as? NSNumber {
+    return CFGetTypeID(n) == CFBooleanGetTypeID() ? n.boolValue : nil
+  }
+  return raw as? Bool
+}
+
+private func jsonNonNegativeInt(_ raw: Any?) -> Int? {
+  guard let n = raw as? NSNumber,
+        CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+  let d = n.doubleValue
+  guard d.isFinite, d >= 0, d < 9_223_372_036_854_775_808.0, floor(d) == d else { return nil }
+  let i = n.intValue
+  return i >= 0 && Double(i) == d ? i : nil
+}
+
 public struct HostFrameMeta: Sendable {
   public let seq: UInt64
   public let captureMonotonicNs: UInt64
@@ -422,6 +479,69 @@ public final class MonioHostClient: @unchecked Sendable {
       }
     }
     return HostBatchResult(steps: parsed, stoppedAt: stoppedAt, stopOnError: stopVal)
+  }
+
+  /// Runs a bounded control-flow script (`batch.script`, G11) with `$var` interpolation, `if` branches, and `repeat` loops.
+  public func runScript(_ steps: [[String: Any]], stopOnError: Bool = true, maxSteps: Int? = nil) throws -> HostScriptResult {
+    var params: [String: Any] = [
+      "steps": steps,
+      "stopOnError": stopOnError,
+    ]
+    if let maxSteps { params["maxSteps"] = maxSteps }
+    guard let reply = try call("batch.script", params) as? [String: Any],
+          let rawSteps = reply["steps"] as? [[String: Any]],
+          let vars = reply["vars"] as? [String: Any],
+          let executedCalls = jsonNonNegativeInt(reply["executedCalls"]),
+          let stopVal = jsonBool(reply["stopOnError"]) else {
+      throw MonioHostClientError.protocolViolation("bad batch.script reply")
+    }
+    let stoppedAt: Int?
+    if let rawStopped = reply["stoppedAt"], !(rawStopped is NSNull) {
+      guard let n = jsonNonNegativeInt(rawStopped) else {
+        throw MonioHostClientError.protocolViolation("bad batch.script stoppedAt")
+      }
+      stoppedAt = n
+    } else {
+      stoppedAt = nil
+    }
+    var parsed: [HostScriptStepResult] = []
+    parsed.reserveCapacity(rawSteps.count)
+    for entry in rawSteps {
+      guard let ok = jsonBool(entry["ok"]),
+            let method = entry["method"] as? String else {
+        throw MonioHostClientError.protocolViolation("bad batch.script step")
+      }
+      let saveAs: String?
+      if let rawSaveAs = entry["saveAs"], !(rawSaveAs is NSNull) {
+        guard let s = rawSaveAs as? String else {
+          throw MonioHostClientError.protocolViolation("bad batch.script step saveAs")
+        }
+        saveAs = s
+      } else {
+        saveAs = nil
+      }
+      if ok {
+        parsed.append(HostScriptStepResult(method: method, saveAs: saveAs, outcome: .ok(entry["result"] ?? NSNull())))
+      } else {
+        guard let e = entry["error"] as? [String: Any],
+              let code = e["code"] as? String,
+              let stage = e["stage"] as? String,
+              let message = e["message"] as? String,
+              let retryable = jsonBool(e["retryable"]) else {
+          throw MonioHostClientError.protocolViolation("bad batch.script step error")
+        }
+        let err = MonioHostError(
+          code: code, stage: stage, message: message, retryable: retryable, reason: e["reason"] as? String)
+        parsed.append(HostScriptStepResult(method: method, saveAs: saveAs, outcome: .error(err)))
+      }
+    }
+    return HostScriptResult(
+      steps: parsed,
+      vars: vars,
+      executedCalls: executedCalls,
+      stoppedAt: stoppedAt,
+      stopOnError: stopVal
+    )
   }
 
   public func openDataChannel(subscription: String) throws -> HostDataChannel {

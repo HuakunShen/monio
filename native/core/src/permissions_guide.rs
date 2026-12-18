@@ -170,6 +170,7 @@ pub enum ProcessRole {
     WindowHelper,
     UiTreeHelper,
     InputHelper,
+    MenuHelper,
     /// No monio provider calls the API yet (camera): the embedding app itself would.
     Embedder,
 }
@@ -184,6 +185,7 @@ impl ProcessRole {
             ProcessRole::WindowHelper => "monio-window-helper",
             ProcessRole::UiTreeHelper => "monio-ui-tree-helper",
             ProcessRole::InputHelper => "monio-input-helper",
+            ProcessRole::MenuHelper => "monio-menu-helper",
             ProcessRole::Embedder => "embedding-app",
         }
     }
@@ -270,7 +272,12 @@ pub fn mac_needs(group: &str) -> &'static [(OsPermission, ProcessRole)] {
         "display" => &[(ScreenRecording, DisplayHelper)],
         "input-hook" => &[(InputMonitoring, Host), (Accessibility, Host)],
         "input-inject" => &[(Accessibility, Host)],
-        // core, audio-playback, trajectory, obs, cursor, mcp: no OS permission.
+        "menu" => &[(Accessibility, MenuHelper)],
+        "scroll-capture" => &[
+            (ScreenRecording, CaptureHelper),
+            (Accessibility, InputHelper),
+        ],
+        // core, audio-playback, trajectory, obs, cursor, encode, mcp: no OS permission.
         _ => &[],
     }
 }

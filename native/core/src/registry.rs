@@ -121,13 +121,53 @@ pub const GROUPS: &[Group] = &[
     g("display", &["screen.display.read"], Some("display"), "read")
         .methods(&["display.list", "display.pick", "display.capture"])
         .tools(&["monio_list_displays", "monio_screenshot_display"]),
-    // batch (G11): `batch.run` runs several RPC calls in order. Always compiled, owns no capability: every step is
-    // checked exactly as the same call made alone (host/src/server.rs `run_batch`). MCP tool off unless named.
+    // batch (G11): `batch.run` and `batch.script` run RPC calls in order. Always compiled, owns no capability: every
+    // step is checked exactly as the same call made alone (host/src/server.rs `run_batch` / `run_script`). MCP tools
+    // off unless named.
     g("batch", &[], None, "none")
-        .methods(&["batch.run"])
-        .tools(&["monio_batch"]),
-    g("obs", &[], None, "export"),
-    g("cursor", &[], None, "none"),
+        .methods(&["batch.run", "batch.script"])
+        .tools(&["monio_batch", "monio_run_script"]),
+    g("menu", &["menu.read", "menu.invoke"], Some("menu"), "act")
+        .methods(&["menu.list", "menu.invoke"])
+        .tools(&["monio_list_menus", "monio_invoke_menu"]),
+    g("encode", &["stream.encode"], Some("encode"), "export").methods(&[
+        "encode.capabilities",
+        "encode.start",
+        "encode.pull",
+        "encode.keyframe",
+        "encode.stop",
+        "encode.state",
+    ]),
+    g(
+        "scroll-capture",
+        &["screen.scroll"],
+        Some("scroll-capture"),
+        "act",
+    )
+    .methods(&["scroll.capture"])
+    .tools(&["monio_scroll_capture"]),
+    g("obs", &["obs.publish"], Some("obs"), "export").methods(&[
+        "obs.start",
+        "obs.publish",
+        "obs.unpublish",
+        "obs.stop",
+        "obs.status",
+        "obs.pushFrame",
+        "obs.pushAudio",
+    ]),
+    g("cursor", &["cursor.control"], Some("cursor"), "none")
+        .methods(&[
+            "cursor.show",
+            "cursor.move",
+            "cursor.click",
+            "cursor.hide",
+            "cursor.state",
+        ])
+        .tools(&[
+            "monio_cursor_move",
+            "monio_cursor_click",
+            "monio_cursor_hide",
+        ]),
     g("mcp", &[], None, "none"),
 ];
 

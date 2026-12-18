@@ -27,6 +27,12 @@ pub const CAPABILITIES: &[&str] = &[
     "input.inject",
     "input.inject.keys",
     "screen.display.read",
+    "menu.read",
+    "menu.invoke",
+    "stream.encode",
+    "screen.scroll",
+    "obs.publish",
+    "cursor.control",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
