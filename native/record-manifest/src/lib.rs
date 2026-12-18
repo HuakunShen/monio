@@ -45,7 +45,7 @@ open_enum!(
     /// Recording lifecycle state as written in the manifest.
     ManifestState { Idle => "idle", Starting => "starting", Recording => "recording", Paused => "paused",
         Finalizing => "finalizing", Done => "done", Failed => "failed" });
-open_enum!(TrackKind { Video => "video", Audio => "audio", Pointer => "pointer" });
+open_enum!(TrackKind { Video => "video", Audio => "audio", Pointer => "pointer", Annotation => "annotation" });
 
 impl Default for TrackKind {
     /// A missing kind is unknown, never a guessed kind.
@@ -136,6 +136,8 @@ pub struct Track {
     pub include_clicks: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_keys: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotation_compositing: Option<String>,
     /// Free-form source description (`{"type":"window","app":"Safari"}`); never a window title.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<Value>,

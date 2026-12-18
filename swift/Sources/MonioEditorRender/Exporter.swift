@@ -24,6 +24,18 @@ public enum Exporter {
   /// Problem codes that do not block an export (reported by `validate`, handled by normalization).
   static let nonBlocking: Set<String> = ["unknownOp", "overlappingCuts", "badPath"]
 
+  /// Prevents double-burning annotations when the source manifest already burned annotations into video.mp4.
+  public static func effectiveProjectForRender(_ project: EditProject, manifest: RecordManifest) -> EditProject {
+    let alreadyBurnedIn = manifest.tracks.contains { $0.kind == .annotation && $0.annotationCompositing == "burn-in" }
+    guard alreadyBurnedIn else { return project }
+    var copy = project
+    copy.ops = project.ops.filter {
+      if case .annotation = $0 { return false }
+      return true
+    }
+    return copy
+  }
+
   /// Exports `recFolder` + `project` to `settings.destination`. `progress` receives 0...1 (approximately every 0.1 s).
   /// Cancelling the calling Task cancels the export and removes any partial file.
   @discardableResult
@@ -108,11 +120,12 @@ public enum Exporter {
     }
 
     // video composition only when the frames change
-    let r = project.render
-    let visual = project.crop != nil || !project.zoomKeyframes.isEmpty || !project.annotations.isEmpty || r.hasDecoration || r.width != nil
+    let effectiveProject = Self.effectiveProjectForRender(project, manifest: manifest)
+    let r = effectiveProject.render
+    let visual = effectiveProject.crop != nil || !effectiveProject.zoomKeyframes.isEmpty || !effectiveProject.annotations.isEmpty || r.hasDecoration || r.width != nil
     var vcomp: AVMutableVideoComposition?
     if visual {
-      let renderer = FrameRenderer(source: natural, project: project)
+      let renderer = FrameRenderer(source: natural, project: effectiveProject)
       let vc = AVMutableVideoComposition(asset: comp, applyingCIFiltersWithHandler: { req in
         let src = timeline.sourceTime(forOutputTime: req.compositionTime.seconds)
         req.finish(with: renderer.render(source: req.sourceImage, sourceTime: src), context: nil)

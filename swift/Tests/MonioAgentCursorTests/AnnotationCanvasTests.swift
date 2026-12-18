@@ -248,6 +248,33 @@ final class AnnotationCanvasTests: XCTestCase {
     XCTAssertEqual(global, CGRect(x: 1440 + 480, y: 540, width: 960, height: 270))
     XCTAssertEqual(OverlayCoordinates.normalizedRect(global, in: display), normalized)
   }
+
+  func testInteractiveBrushModeTogglesMouseCaptureAndRestoresClickThrough() {
+    let canvas = AnnotationCanvas(displayFrame: display)
+    defer { canvas.tearDown() }
+
+    XCTAssertFalse(canvas.isBrushModeEnabled)
+    XCTAssertTrue(canvas.ignoresMouseEvents)
+
+    canvas.setBrushMode(true, sessionId: "brush-test", layerId: "brush", ttlSeconds: nil)
+    XCTAssertTrue(canvas.isBrushModeEnabled)
+    XCTAssertFalse(canvas.ignoresMouseEvents)
+    XCTAssertTrue(canvas.hasPanel)
+
+    canvas.handleBrushDrag(normalizedPoint: CGPoint(x: 0.1, y: 0.1), phase: .began)
+    canvas.handleBrushDrag(normalizedPoint: CGPoint(x: 0.2, y: 0.2), phase: .changed)
+    canvas.handleBrushDrag(normalizedPoint: CGPoint(x: 0.3, y: 0.3), phase: .ended)
+
+    let items = canvas.items(sessionId: "brush-test", layerId: "brush")
+    XCTAssertEqual(items.count, 1)
+    XCTAssertEqual(items[0].kind, .freehand)
+    XCTAssertGreaterThanOrEqual(items[0].geometry.pointCount, 3)
+
+    canvas.setBrushMode(false)
+    XCTAssertFalse(canvas.isBrushModeEnabled)
+    XCTAssertTrue(canvas.ignoresMouseEvents, "exiting brush mode must restore click-through")
+    XCTAssertEqual(canvas.itemCount, 1, "drawn marks stay visible after exiting brush mode")
+  }
 }
 
 private extension AnnotationGeometry {

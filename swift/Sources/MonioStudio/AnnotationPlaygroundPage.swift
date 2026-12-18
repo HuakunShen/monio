@@ -41,6 +41,7 @@ final class AnnotationPlaygroundModel: ObservableObject {
   @Published private(set) var status = "Canvas off"
   @Published private(set) var lastError: String?
   @Published private(set) var isNarrating = false
+  @Published private(set) var isBrushMode = false
 
   private var canvas: AnnotationCanvas?
   private var counter: UInt64 = 0
@@ -52,12 +53,35 @@ final class AnnotationPlaygroundModel: ObservableObject {
       status = "Live canvas on"
     } else {
       stopNarration()
+      isBrushMode = false
+      canvas?.setBrushMode(false)
       canvas?.tearDown()
       canvas = nil
       status = "Canvas off"
     }
     isLive = on
     lastError = nil
+  }
+
+  func setBrushMode(_ enabled: Bool) {
+    if enabled && !isLive {
+      setLive(true)
+    }
+    isBrushMode = enabled
+    canvas?.setBrushMode(
+      enabled,
+      sessionId: Self.session,
+      layerId: "brush",
+      style: AnnotationStyle(colorHex: "#FF453A", strokePt: 4, opacity: 0.92),
+      ttlSeconds: ttlSeconds,
+      onStrokeUpdated: { [weak self] in
+        guard let self, let count = self.canvas?.itemCount else { return }
+        self.status = "Brush drawing (\(count) marks)"
+      }
+    )
+    status = enabled
+      ? "Interactive brush ON — drag on display to draw (turning off restores click-through)"
+      : (isLive ? "Brush OFF — click-through restored" : "Canvas off")
   }
 
   func drawRect() {
@@ -171,6 +195,10 @@ struct AnnotationPlaygroundPage: View {
           Toggle("Show the live annotation canvas", isOn: Binding(
             get: { model.isLive },
             set: { model.setLive($0) }))
+          Toggle("Interactive brush mode (drag to draw; off = click-through)", isOn: Binding(
+            get: { model.isBrushMode },
+            set: { model.setBrushMode($0) }))
+            .disabled(!model.isLive && !model.isBrushMode)
           HStack(spacing: MonioTheme.Spacing.sm) {
             Text("Fade after").font(.callout)
             Slider(value: $model.ttlSeconds, in: 2...20, step: 1)

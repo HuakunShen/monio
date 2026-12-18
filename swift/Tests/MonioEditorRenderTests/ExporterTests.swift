@@ -304,4 +304,23 @@ final class ExporterTests: XCTestCase {
       .appendingPathComponent("Sources/MonioEditorRender/Exporter.swift"), encoding: .utf8)
     XCTAssertFalse(src.contains("import MonioRecorder"), "the renderer must not depend on the recorder")
   }
+
+  func testBurnInCompositingSkipsDuplicateAnnotationRenderAndExcludeKeepsOnce() {
+    let ann = Annotation(shape: .rect, start: 0.2, end: 1.5, x: 0.1, y: 0.1, w: 0.3, h: 0.2, color: .red)
+    let p = proj([.annotation(ann)])
+
+    let burnedManifest = RecordManifest(
+      recordingId: "r1", completeness: .complete, state: .done, createdAt: "2026-12-19T00:00:00Z", durationSec: 2,
+      tracks: [ManifestTrack(id: "annotations", kind: .annotation, file: "annotations.jsonl", annotationCompositing: "burn-in")]
+    )
+    let afterBurnIn = Exporter.effectiveProjectForRender(p, manifest: burnedManifest)
+    XCTAssertEqual(afterBurnIn.annotations.count, 0, "already burned-in annotations must not render a second time")
+
+    let excludeManifest = RecordManifest(
+      recordingId: "r1", completeness: .complete, state: .done, createdAt: "2026-12-19T00:00:00Z", durationSec: 2,
+      tracks: [ManifestTrack(id: "annotations", kind: .annotation, file: "annotations.jsonl", annotationCompositing: "exclude")]
+    )
+    let afterExclude = Exporter.effectiveProjectForRender(p, manifest: excludeManifest)
+    XCTAssertEqual(afterExclude.annotations.count, 1, "clean excluded video keeps sidecar annotation ops to render once")
+  }
 }

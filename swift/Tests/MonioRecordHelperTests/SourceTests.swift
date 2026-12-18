@@ -445,4 +445,198 @@ final class RealCaptureTests: XCTestCase {
     XCTAssertTrue(info.readable); XCTAssertEqual(info.video, 1)
     XCTAssertEqual(info.duration, 3.0, accuracy: 0.5)
   }
+
+  private func locateFixtureWindowBinary() throws -> URL {
+    let dir = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+    let sibling = dir.appendingPathComponent("monio-fixture-window")
+    if FileManager.default.isExecutableFile(atPath: sibling.path) { return sibling }
+    let envPath = ProcessInfo.processInfo.environment["MONIO_FIXTURE_WINDOW"]
+    if let envPath, FileManager.default.isExecutableFile(atPath: envPath) {
+      return URL(fileURLWithPath: envPath)
+    }
+    throw XCTSkip("monio-fixture-window not built beside test bundle")
+  }
+
+  private func launchTwoFixtureWindows(animate: Bool = false) throws -> (Process, UInt32, UInt32) {
+    let bin = try locateFixtureWindowBinary()
+    let p = Process()
+    p.executableURL = bin
+    if animate { p.arguments = ["--animate"] }
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    try p.run()
+    let deadline = Date().addingTimeInterval(5)
+    var buf = Data()
+    while Date() < deadline {
+      let chunk = pipe.fileHandleForReading.availableData
+      if !chunk.isEmpty { buf.append(chunk) }
+      if let s = String(data: buf, encoding: .utf8), s.contains("\n") {
+        var a: UInt32?
+        var b: UInt32?
+        for tok in s.split(whereSeparator: { $0.isWhitespace }) {
+          if tok.hasPrefix("A="), let v = UInt32(tok.dropFirst(2)) { a = v }
+          if tok.hasPrefix("B="), let v = UInt32(tok.dropFirst(2)) { b = v }
+        }
+        if let a, let b {
+          Thread.sleep(forTimeInterval: 0.2)
+          return (p, a, b)
+        }
+      }
+      usleep(20_000)
+    }
+    p.terminate()
+    XCTFail("timed out reading A=/B= window IDs from monio-fixture-window")
+    throw NSError(domain: "RealCaptureTests", code: 1)
+  }
+
+  private func waitReply(_ ls: Lines, id: Int, timeout: TimeInterval = 10) -> [String: Any]? {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+      if let r = ls.reply(id) { return r }
+      usleep(10_000)
+    }
+    return ls.reply(id)
+  }
+
+  func testRealDualWindowConcurrentWorkerRecordingsWithDistinctPauses() throws {
+    try XCTSkipUnless(ProcessInfo.processInfo.environment["MONIO_REAL_SCK"] == "1", "MONIO_REAL_SCK=1 not set (owner-run only)")
+    try XCTSkipUnless(SystemPermissionProbe().screenRecordingGranted(), "Screen Recording is not granted to this process; this test never asks for it")
+    guard let helperExe = helperURL() else { throw XCTSkip("monio-record-helper not built next to the tests") }
+
+    let (fixtureProc, winA, winB) = try launchTwoFixtureWindows(animate: true)
+    defer { fixtureProc.terminate(); fixtureProc.waitUntilExit() }
+
+    let d = try makeRecDir(); defer { try? FileManager.default.removeItem(at: d) }
+    let ls = Lines()
+    let workerProc = Process()
+    workerProc.executableURL = helperExe
+    workerProc.arguments = ["--worker-v2", "--recordings-dir", d.path, "--source", "window"]
+    let inPipe = Pipe(), outPipe = Pipe()
+    workerProc.standardInput = inPipe
+    workerProc.standardOutput = outPipe
+    try workerProc.run()
+    defer {
+      try? inPipe.fileHandleForWriting.close()
+      workerProc.waitUntilExit()
+    }
+    let outHandle = outPipe.fileHandleForReading
+    Thread.detachNewThread {
+      var buf = Data()
+      while true {
+        let chunk = outHandle.availableData
+        if chunk.isEmpty { break }
+        buf.append(chunk)
+        while let nl = buf.firstIndex(of: 0x0A) {
+          let line = Data(buf[..<nl])
+          buf.removeSubrange(...nl)
+          if !line.isEmpty { ls.add(line) }
+        }
+      }
+    }
+
+    func send(_ obj: [String: Any]) throws {
+      var d = try JSONSerialization.data(withJSONObject: obj)
+      d.append(0x0A)
+      try inPipe.fileHandleForWriting.write(contentsOf: d)
+    }
+
+    try send(["id": 0, "cmd": "hello"])
+    XCTAssertEqual(waitReply(ls, id: 0)?["version"] as? Int, 2)
+
+    try send([
+      "id": 1, "cmd": "start",
+      "spec": ["recordingId": "winA", "dir": d.path, "source": "window", "video": true, "systemAudio": false, "mic": false,
+               "target": ["kind": "window", "id": Int(winA)], "fps": 30],
+    ])
+    try send([
+      "id": 2, "cmd": "start",
+      "spec": ["recordingId": "winB", "dir": d.path, "source": "window", "video": true, "systemAudio": false, "mic": false,
+               "target": ["kind": "window", "id": Int(winB)], "fps": 30],
+    ])
+    let r1 = waitReply(ls, id: 1)
+    let r2 = waitReply(ls, id: 2)
+    XCTAssertEqual(r1?["state"] as? String, "recording", "\(String(describing: r1))")
+    XCTAssertEqual(r2?["state"] as? String, "recording", "\(String(describing: r2))")
+
+    try send(["id": 9, "cmd": "pool.stats"])
+    XCTAssertEqual(waitReply(ls, id: 9)?["activeSources"] as? Int, 2, "both real SCK window streams must run concurrently")
+
+    Thread.sleep(forTimeInterval: 0.4)
+    // Pause winA ~1.0s while winB stays active; pause winB ~0.25s independently.
+    try send(["id": 3, "cmd": "pause", "recordingId": "winA"])
+    XCTAssertEqual(waitReply(ls, id: 3)?["state"] as? String, "paused")
+    Thread.sleep(forTimeInterval: 1.0)
+    try send(["id": 4, "cmd": "resume", "recordingId": "winA"])
+    XCTAssertEqual(waitReply(ls, id: 4)?["state"] as? String, "recording")
+
+    try send(["id": 5, "cmd": "pause", "recordingId": "winB"])
+    XCTAssertEqual(waitReply(ls, id: 5)?["state"] as? String, "paused")
+    Thread.sleep(forTimeInterval: 0.25)
+    try send(["id": 6, "cmd": "resume", "recordingId": "winB"])
+    XCTAssertEqual(waitReply(ls, id: 6)?["state"] as? String, "recording")
+
+    Thread.sleep(forTimeInterval: 0.3)
+
+    try send(["id": 7, "cmd": "stop", "recordingId": "winA"])
+    try send(["id": 8, "cmd": "stop", "recordingId": "winB"])
+    let sA = waitReply(ls, id: 7, timeout: 15)
+    let sB = waitReply(ls, id: 8, timeout: 15)
+    XCTAssertEqual(sA?["state"] as? String, "done", "\(String(describing: sA))")
+    XCTAssertEqual(sB?["state"] as? String, "done", "\(String(describing: sB))")
+
+    let infoA = mediaInfo(d.appendingPathComponent("winA.rec/video.mp4"))
+    let infoB = mediaInfo(d.appendingPathComponent("winB.rec/video.mp4"))
+    XCTAssertTrue(infoA.readable); XCTAssertEqual(infoA.video, 1)
+    XCTAssertTrue(infoB.readable); XCTAssertEqual(infoB.video, 1)
+    XCTAssertGreaterThan(infoA.duration, 0)
+    XCTAssertGreaterThan(infoB.duration, 0)
+
+    let mA = try ManifestCodec.decode(Data(contentsOf: d.appendingPathComponent("winA.rec/manifest.json")))
+    let mB = try ManifestCodec.decode(Data(contentsOf: d.appendingPathComponent("winB.rec/manifest.json")))
+    XCTAssertGreaterThan(mA.pausedSec, mB.pausedSec + 0.35)
+
+    try send(["id": 10, "cmd": "pool.stats"])
+    XCTAssertEqual(waitReply(ls, id: 10)?["activeSources"] as? Int, 0)
+
+    if FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/ffprobe") {
+      for sub in ["winA.rec/video.mp4", "winB.rec/video.mp4"] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffprobe")
+        p.arguments = ["-v", "error", "-show_entries", "stream=codec_name,width,height", "-of", "json", d.appendingPathComponent(sub).path]
+        let out = Pipe()
+        p.standardOutput = out
+        try p.run()
+        p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0, "ffprobe failed for \(sub)")
+        let txt = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        XCTAssertTrue(txt.contains("h264"), "expected h264 stream in \(sub): \(txt)")
+      }
+    }
+  }
+
+  func testRealDisplayExcludeWindowModeAndClockSanity() throws {
+    try XCTSkipUnless(ProcessInfo.processInfo.environment["MONIO_REAL_SCK"] == "1", "MONIO_REAL_SCK=1 not set (owner-run only)")
+    try XCTSkipUnless(SystemPermissionProbe().screenRecordingGranted(), "Screen Recording is not granted to this process; this test never asks for it")
+
+    let (fixtureProc, winA, _) = try launchTwoFixtureWindows()
+    defer { fixtureProc.terminate(); fixtureProc.waitUntilExit() }
+
+    let d = try makeRecDir(); defer { try? FileManager.default.removeItem(at: d) }
+    let ls = Lines()
+    let core = RecordHelperCore(source: .screen, launchDir: d.path, send: { ls.add($0) })
+    let spec: [String: Any] = [
+      "recordingId": "excl0001", "dir": d.path, "video": true, "systemAudio": false, "mic": false,
+      "target": ["kind": "display", "id": Int(CGMainDisplayID())], "fps": 30,
+      "excludedWindowIds": [Int(winA)], "annotationMode": "exclude",
+    ]
+    core.handle(line: try JSONSerialization.data(withJSONObject: ["id": 1, "cmd": "start", "spec": spec]))
+    XCTAssertEqual(ls.reply(1)?["state"] as? String, "recording", "\(String(describing: ls.reply(1)))")
+    Thread.sleep(forTimeInterval: 1.0)
+    core.handle(line: try JSONSerialization.data(withJSONObject: ["id": 2, "cmd": "stop"]))
+    XCTAssertEqual(ls.reply(2)?["state"] as? String, "done", "\(String(describing: ls.reply(2)))")
+    let info = mediaInfo(d.appendingPathComponent("excl0001.rec/video.mp4"))
+    XCTAssertTrue(info.readable); XCTAssertEqual(info.video, 1)
+    XCTAssertGreaterThan(info.duration, 0.5)
+  }
 }

@@ -38,13 +38,18 @@ final class SCKFrameSource: NSObject, FrameSource, SCStreamOutput, SCStreamDeleg
 
   private func startAsync() async throws {
     guard let kind = plan.targetKind, let id = plan.targetId else { throw HelperError(code: "badRequest", msg: "no capture target") }
+    // Ensure CoreGraphics WindowServer connection is initialized before ScreenCaptureKit calls (avoids CGS_REQUIRE_INIT in headless CLI tools).
+    _ = CGMainDisplayID()
     let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     let filter: SCContentFilter
     let size: (Double, Double)
     switch kind {
     case .display:
       guard let d = content.displays.first(where: { $0.displayID == id }) else { throw HelperError(code: "targetNotFound", msg: "no display with id \(id)") }
-      filter = SCContentFilter(display: d, excludingWindows: [])
+      let excluded = plan.excludedWindowIDs.isEmpty
+        ? []
+        : content.windows.filter { plan.excludedWindowIDs.contains($0.windowID) }
+      filter = SCContentFilter(display: d, excludingWindows: excluded)
       size = (Double(d.width), Double(d.height))
     case .window:
       guard let w = content.windows.first(where: { $0.windowID == id }) else { throw HelperError(code: "targetNotFound", msg: "no window with id \(id)") }

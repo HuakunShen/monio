@@ -28,13 +28,17 @@ public struct RecordOptions: Sendable {
   public var driftCorrectionConfig: DriftCorrector.Config = .init()
   /// Opt-in pointer track sidecar recording (`pointer.json`, R12 / design 05 D5). Off by default.
   public var pointerTrack: PointerTrackOptions? = nil
+  /// Opt-in annotation event sidecar recording (`annotations.jsonl`, A4). Off by default.
+  public var annotationTrack: AnnotationTrackOptions? = nil
   public init(video: Bool = true, fps: Int = 30, systemAudioSampleRate: Int? = nil, micSampleRate: Int? = nil, fragmentInterval: TimeInterval? = 1.0,
-              driftCorrection: Bool = false, driftCorrectionConfig: DriftCorrector.Config = .init(), pointerTrack: PointerTrackOptions? = nil) {
+              driftCorrection: Bool = false, driftCorrectionConfig: DriftCorrector.Config = .init(),
+              pointerTrack: PointerTrackOptions? = nil, annotationTrack: AnnotationTrackOptions? = nil) {
     self.video = video; self.fps = fps; self.systemAudioSampleRate = systemAudioSampleRate; self.micSampleRate = micSampleRate
     self.fragmentInterval = fragmentInterval
     self.driftCorrection = driftCorrection
     self.driftCorrectionConfig = driftCorrectionConfig
     self.pointerTrack = pointerTrack
+    self.annotationTrack = annotationTrack
   }
 }
 
@@ -65,6 +69,7 @@ public final class RecordSession: @unchecked Sendable {
   private var sysDriftCorrector: DriftCorrector?
   private var micDriftCorrector: DriftCorrector?
   private var pointerWriter: PointerTrackWriter?
+  private var annotationWriter: AnnotationTrackWriter?
   private var lastVideoMediaNs: UInt64 = 0
   private var result: SessionResult?
   private var createdAt = ""
@@ -81,6 +86,8 @@ public final class RecordSession: @unchecked Sendable {
   public var droppedAudio: Int { lock.lock(); defer { lock.unlock() }; return (movie?.droppedAudio ?? 0) + (sysAudioFile?.dropped ?? 0) + (mic?.dropped ?? 0) }
   public var pointerSampleCount: Int { lock.lock(); defer { lock.unlock() }; return pointerWriter?.sampleCount ?? 0 }
   public var droppedPointerSamples: Int { lock.lock(); defer { lock.unlock() }; return pointerWriter?.droppedSamples ?? 0 }
+  public var annotationEventCount: Int { lock.lock(); defer { lock.unlock() }; return annotationWriter?.eventCount ?? 0 }
+  public var droppedAnnotationEvents: Int { lock.lock(); defer { lock.unlock() }; return annotationWriter?.droppedEvents ?? 0 }
   /// Test seam: the movie writer, once the first frame created it.
   public var movieWriter: MovieWriter? { lock.lock(); defer { lock.unlock() }; return movie }
 
@@ -117,6 +124,9 @@ public final class RecordSession: @unchecked Sendable {
     }
     if let ptrOpts = options.pointerTrack {
       pointerWriter = PointerTrackWriter(url: partialURL.appendingPathComponent("pointer.json"), options: ptrOpts)
+    }
+    if let annOpts = options.annotationTrack {
+      annotationWriter = AnnotationTrackWriter(url: partialURL.appendingPathComponent("annotations.jsonl"), options: annOpts)
     }
     let cbs = transition(.starting)
     lock.unlock()
@@ -174,6 +184,46 @@ public final class RecordSession: @unchecked Sendable {
       lock.unlock(); return false
     }
     let ok = pw.appendSample(mediaNs: ms, x: x, y: y, event: event, button: button, displayId: displayId)
+    var cbs: [() -> Void] = []
+    if ok && !options.video {
+      if ms > lastVideoMediaNs { lastVideoMediaNs = ms }
+      cbs = firstSampleLocked()
+    }
+    lock.unlock(); cbs.forEach { $0() }
+    return ok
+  }
+
+  /// Appends an opt-in screen annotation sidecar event when `options.annotationTrack` was configured.
+  @discardableResult
+  public func appendAnnotation(
+    event: AnnotationTrackEventKind,
+    sessionId: String,
+    layerId: String? = nil,
+    annotationId: String? = nil,
+    revision: UInt64? = nil,
+    shape: String? = nil,
+    geometry: JSONValue? = nil,
+    style: JSONValue? = nil,
+    ttlMs: UInt64? = nil,
+    hostNs: UInt64? = nil
+  ) -> Bool {
+    lock.lock()
+    let resolvedHost = hostNs ?? now()
+    guard _state == .starting || _state == .recording, let aw = annotationWriter, let ms = clockOfferMediaNs(resolvedHost) else {
+      lock.unlock(); return false
+    }
+    let ok = aw.appendSample(
+      mediaNs: ms,
+      event: event,
+      sessionId: sessionId,
+      layerId: layerId,
+      annotationId: annotationId,
+      revision: revision,
+      shape: shape,
+      geometry: geometry,
+      style: style,
+      ttlMs: ttlMs
+    )
     var cbs: [() -> Void] = []
     if ok && !options.video {
       if ms > lastVideoMediaNs { lastVideoMediaNs = ms }
@@ -274,6 +324,11 @@ public final class RecordSession: @unchecked Sendable {
       anyFile = true
       tracks.append(ManifestTrack(id: "pointer", kind: .pointer, file: "pointer.json", sampleCount: pw.sampleCount,
                                   coordinateSpace: pw.coordinateSpace, includeClicks: pw.includeClicks, includeKeys: pw.includeKeys))
+    }
+    if let aw = annotationWriter, aw.finish() != nil {
+      anyFile = true
+      tracks.append(ManifestTrack(id: "annotations", kind: .annotation, file: "annotations.jsonl", sampleCount: aw.eventCount,
+                                  coordinateSpace: aw.coordinateSpace, annotationCompositing: aw.compositingMode.rawValue))
     }
     if !ok {
       // Keep `.partial` as a recoverable recording with the failure reason in the manifest. It is never renamed to `.rec`.

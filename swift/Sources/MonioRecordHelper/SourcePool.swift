@@ -13,6 +13,7 @@ struct SourceKey: Hashable, Sendable {
   let showsCursor: Bool
   let systemAudio: Bool
   let mic: Bool
+  let excludedWindowIDs: [UInt32]
   let exclusionEpoch: UInt64
 
   init(sourceKind: String, plan: SourcePlan, exclusionEpoch: UInt64 = 0) {
@@ -24,6 +25,7 @@ struct SourceKey: Hashable, Sendable {
     self.showsCursor = plan.showsCursor
     self.systemAudio = plan.systemAudio
     self.mic = plan.mic
+    self.excludedWindowIDs = plan.excludedWindowIDs.sorted()
     self.exclusionEpoch = exclusionEpoch
   }
 }

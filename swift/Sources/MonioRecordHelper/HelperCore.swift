@@ -238,8 +238,24 @@ final class RecordHelperCore: @unchecked Sendable {
     var scale = (spec["pixelScale"] as? NSNumber)?.doubleValue ?? 1.0
     guard scale.isFinite, scale > 0 else { throw bad("pixelScale must be a positive number") }
     scale = min(4, max(0.25, scale))
+    var excludedWindowIDs: [UInt32] = []
+    if let rawEx = spec["excludedWindowIds"] {
+      guard let arr = rawEx as? [Int] else { throw bad("excludedWindowIds must be an array of integers") }
+      for wid in arr {
+        guard wid >= 0, wid <= Int(UInt32.max) else { throw bad("excludedWindowIds entries must be unsigned 32-bit integers") }
+        excludedWindowIDs.append(UInt32(wid))
+      }
+    }
+    var annotationMode: String? = nil
+    if let rawMode = spec["annotationMode"] {
+      guard let s = rawMode as? String, ["exclude", "burn-in", "sidecar"].contains(s) else {
+        throw bad("annotationMode must be exclude, burn-in, or sidecar")
+      }
+      annotationMode = s
+    }
     var plan = SourcePlan(targetKind: nil, targetId: nil, video: video, systemAudio: system, mic: mic, fps: fps, pixelScale: scale,
-                          showsCursor: spec["showsCursor"] as? Bool ?? true)
+                          showsCursor: spec["showsCursor"] as? Bool ?? true,
+                          excludedWindowIDs: excludedWindowIDs, annotationMode: annotationMode)
     guard source != .synthetic, plan.needsScreenRecording else { return plan }   // microphone-only needs no target
     guard let t = spec["target"] as? [String: Any], let k = t["kind"] as? String, let kind = SourcePlan.TargetKind(rawValue: k) else {
       throw bad("spec needs target {kind: display|window, id}")

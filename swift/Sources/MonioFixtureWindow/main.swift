@@ -9,12 +9,14 @@ import AppKit
 // `--big`: 700x500 windows (fits a laptop screen) whose background is incompressible noise (a PNG of several MB) with a
 // solid 200x200 centre block, so full-resolution frames must use the data channel.
 let big = CommandLine.arguments.contains("--big")
+let animate = CommandLine.arguments.contains("--animate")
 
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 
 final class SolidView: NSView {
   let color: NSColor
+  var tick: Int = 0
   init(frame: NSRect, color: NSColor) { self.color = color; super.init(frame: frame) }
   required init?(coder: NSCoder) { fatalError() }
   /// Random pixels, generated once (drawing noise every frame would be slow).
@@ -31,6 +33,10 @@ final class SolidView: NSView {
       n.draw(in: bounds)
       color.setFill()
       NSRect(x: bounds.midX - 100, y: bounds.midY - 100, width: 200, height: 200).fill()
+    }
+    if animate {
+      ((tick % 2 == 0) ? NSColor.white : NSColor.black).setFill()
+      NSRect(x: 4, y: 4, width: 6, height: 6).fill()
     }
   }
 }
@@ -152,6 +158,18 @@ if controls {
   }
 }
 let b = make("Monio Fixture B", NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1), x: big ? 740 : 440)
+if animate {
+  observers.append(Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { _ in
+    MainActor.assumeIsolated {
+      for win in [a, b] {
+        if let v = win.contentView as? SolidView {
+          v.tick &+= 1
+          v.needsDisplay = true
+        }
+      }
+    }
+  })
+}
 print("A=\(a.windowNumber) B=\(b.windowNumber)")
 fflush(stdout)
 app.run()

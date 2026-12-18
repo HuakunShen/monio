@@ -31,9 +31,23 @@ public final class AnnotationCanvas {
     var layer: CAShapeLayer
   }
 
+  private struct BrushState {
+    var enabled = false
+    var sessionId = "studio-brush"
+    var layerId = "brush"
+    var style = AnnotationStyle()
+    var ttlSeconds: TimeInterval? = 5.0
+    var strokeSeq = 0
+    var activeStrokeId: String?
+    var activeRevision: UInt64 = 0
+    var activePoints: [AnnotationPoint] = []
+    var onStrokeUpdated: (@MainActor () -> Void)?
+  }
+
   private let surface: OverlaySurface
   private let now: @MainActor () -> Date
   private var entries: [AnnotationKey: Entry] = [:]
+  private var brush = BrushState()
 
   /// - Parameters:
   ///   - displayFrame: the area to draw on, in global top-left points. Defaults to the primary screen.
@@ -56,6 +70,12 @@ public final class AnnotationCanvas {
   public var hasPanel: Bool { surface.hasPanel }
 
   public var panelIsVisible: Bool { surface.isVisible }
+
+  /// True only while explicit interactive brush mode is capturing mouse drags on the overlay.
+  public var isBrushModeEnabled: Bool { brush.enabled }
+
+  /// Reflects whether mouse events pass through the overlay panel untouched.
+  public var ignoresMouseEvents: Bool { surface.ignoresMouseEvents }
 
   /// The live marks of one session, optionally narrowed to one layer, ordered by id.
   public func items(sessionId: String, layerId: String? = nil) -> [AnnotationItem] {
@@ -130,8 +150,97 @@ public final class AnnotationCanvas {
     return keys.count
   }
 
+  /// Toggle interactive mouse-drag freehand drawing. Exiting immediately restores click-through pass-through.
+  public func setBrushMode(
+    _ enabled: Bool,
+    sessionId: String = "studio-brush",
+    layerId: String = "brush",
+    style: AnnotationStyle = AnnotationStyle(),
+    ttlSeconds: TimeInterval? = 5.0,
+    onStrokeUpdated: (@MainActor () -> Void)? = nil
+  ) {
+    brush.enabled = enabled
+    brush.sessionId = sessionId
+    brush.layerId = layerId
+    brush.style = style
+    brush.ttlSeconds = ttlSeconds
+    brush.onStrokeUpdated = onStrokeUpdated
+    if enabled {
+      surface.onPointerDrag = { [weak self] point, phase in
+        MainActor.assumeIsolated {
+          self?.handleBrushDrag(normalizedPoint: point, phase: phase)
+        }
+      }
+      surface.interactiveMouseEnabled = true
+      surface.show()
+    } else {
+      brush.activeStrokeId = nil
+      brush.activePoints.removeAll()
+      surface.onPointerDrag = nil
+      surface.interactiveMouseEnabled = false
+      if entries.isEmpty {
+        surface.hide()
+      }
+    }
+  }
+
+  /// Processes a normalized `[0...1]` top-left drag point into a bounded freehand stroke.
+  public func handleBrushDrag(normalizedPoint p: CGPoint, phase: OverlayDragPhase) {
+    guard brush.enabled else { return }
+    let pt = AnnotationPoint(min(1, max(0, Double(p.x))), min(1, max(0, Double(p.y))))
+    switch phase {
+    case .began:
+      brush.strokeSeq += 1
+      brush.activeStrokeId = "brush-\(brush.strokeSeq)"
+      brush.activeRevision = 1
+      brush.activePoints = [pt, pt]
+      commitActiveBrushStroke()
+    case .changed:
+      guard brush.activeStrokeId != nil else { return }
+      if let prev = brush.activePoints.last {
+        let dx = pt.x - prev.x, dy = pt.y - prev.y
+        if (dx * dx + dy * dy) < 0.00001 { return }
+      }
+      if brush.activePoints.count >= AnnotationSceneLimits.maxFreehandPoints { return }
+      brush.activePoints.append(pt)
+      brush.activeRevision += 1
+      commitActiveBrushStroke()
+    case .ended, .cancelled:
+      if brush.activeStrokeId != nil, brush.activePoints.count < AnnotationSceneLimits.maxFreehandPoints {
+        if brush.activePoints.last != pt {
+          brush.activePoints.append(pt)
+          brush.activeRevision += 1
+          commitActiveBrushStroke()
+        }
+      }
+      brush.activeStrokeId = nil
+      brush.activePoints.removeAll()
+    }
+  }
+
+  private func commitActiveBrushStroke() {
+    guard let id = brush.activeStrokeId, brush.activePoints.count >= AnnotationSceneLimits.minFreehandPoints else { return }
+    let expiresAt = brush.ttlSeconds.map { now().addingTimeInterval($0) }
+    guard let item = try? AnnotationItem(
+      id: id,
+      sessionId: brush.sessionId,
+      layerId: brush.layerId,
+      revision: brush.activeRevision,
+      kind: .freehand,
+      geometry: .polyline(brush.activePoints),
+      style: brush.style,
+      expiresAt: expiresAt) else { return }
+    _ = try? upsert(item)
+    brush.onStrokeUpdated?()
+  }
+
   /// Remove every mark and release the overlay. Call this before dropping the last reference to the canvas.
   public func tearDown() {
+    brush.enabled = false
+    brush.activeStrokeId = nil
+    brush.activePoints.removeAll()
+    surface.onPointerDrag = nil
+    surface.interactiveMouseEnabled = false
     entries.keys.forEach(remove)
     surface.hide()
   }

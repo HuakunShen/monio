@@ -57,7 +57,7 @@ public enum RecordState: Equatable, Sendable, Codable {
 
 /// Track kind. `video`, `audio`, `pointer`, or an unknown value kept verbatim in `.other(raw)`. A missing kind is `.other("")`.
 public enum TrackKind: Equatable, Sendable, Codable {
-  case video, audio, pointer
+  case video, audio, pointer, annotation
   case other(String)
 
   public init(rawValue: String) {
@@ -65,6 +65,7 @@ public enum TrackKind: Equatable, Sendable, Codable {
     case "video": self = .video
     case "audio": self = .audio
     case "pointer": self = .pointer
+    case "annotation": self = .annotation
     default: self = .other(rawValue)
     }
   }
@@ -73,6 +74,7 @@ public enum TrackKind: Equatable, Sendable, Codable {
     case .video: return "video"
     case .audio: return "audio"
     case .pointer: return "pointer"
+    case .annotation: return "annotation"
     case .other(let raw): return raw
     }
   }
@@ -189,6 +191,7 @@ public struct ManifestTrack: Codable, Equatable, Sendable {
   public var coordinateSpace: String?
   public var includeClicks: Bool?
   public var includeKeys: Bool?
+  public var annotationCompositing: String?
   /// Free-form source description (`{"type":"window","app":"Safari"}`); never a window title.
   public var source: JSONValue?
 
@@ -197,7 +200,8 @@ public struct ManifestTrack: Codable, Equatable, Sendable {
               sampleRate: Int? = nil, channels: Int? = nil, chunksDropped: Int? = nil, firstHostNs: String? = nil,
               lastHostNs: String? = nil, lastHostFrame: Int64? = nil, driftPpm: Double? = nil, source: JSONValue? = nil,
               driftCorrectedFrames: Int? = nil, driftCorrectionApplied: Bool? = nil, sampleCount: Int? = nil,
-              coordinateSpace: String? = nil, includeClicks: Bool? = nil, includeKeys: Bool? = nil) {
+              coordinateSpace: String? = nil, includeClicks: Bool? = nil, includeKeys: Bool? = nil,
+              annotationCompositing: String? = nil) {
     self.id = id; self.kind = kind; self.file = file; self.trackIndex = trackIndex; self.codec = codec
     self.width = width; self.height = height; self.fpsNominal = fpsNominal; self.framesWritten = framesWritten
     self.framesDropped = framesDropped; self.sampleRate = sampleRate; self.channels = channels
@@ -206,11 +210,13 @@ public struct ManifestTrack: Codable, Equatable, Sendable {
     self.driftCorrectedFrames = driftCorrectedFrames; self.driftCorrectionApplied = driftCorrectionApplied
     self.sampleCount = sampleCount; self.coordinateSpace = coordinateSpace
     self.includeClicks = includeClicks; self.includeKeys = includeKeys
+    self.annotationCompositing = annotationCompositing
   }
   enum CodingKeys: String, CodingKey {
     case id, kind, file, trackIndex, codec, width, height, fpsNominal, framesWritten, framesDropped
     case sampleRate, channels, chunksDropped, firstHostNs, lastHostNs, lastHostFrame, driftPpm, source
     case driftCorrectedFrames, driftCorrectionApplied, sampleCount, coordinateSpace, includeClicks, includeKeys
+    case annotationCompositing
   }
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -237,6 +243,7 @@ public struct ManifestTrack: Codable, Equatable, Sendable {
     coordinateSpace = try c.decodeIfPresent(String.self, forKey: .coordinateSpace)
     includeClicks = try c.decodeIfPresent(Bool.self, forKey: .includeClicks)
     includeKeys = try c.decodeIfPresent(Bool.self, forKey: .includeKeys)
+    annotationCompositing = try c.decodeIfPresent(String.self, forKey: .annotationCompositing)
     source = try? c.decodeIfPresent(JSONValue.self, forKey: .source)
   }
 }

@@ -37,6 +37,8 @@ struct SourcePlan: Equatable {
   var fps: Int
   var pixelScale: Double
   var showsCursor: Bool
+  var excludedWindowIDs: [UInt32] = []
+  var annotationMode: String? = nil
   var needsScreenRecording: Bool { video || systemAudio }
 }
 
