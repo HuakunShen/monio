@@ -79,26 +79,49 @@ struct PermissionsPage: View {
   @State private var dragPanel = DragToAuthorizePanel()
 
   var body: some View {
-    PageScaffold {
-      PageHeader(page: .permissions) {
-        Button { permissions.refresh() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-          .buttonStyle(.soft)
-      }
-      MonioCard(padding: 0) {
-        VStack(spacing: 0) {
-          let rows = PermissionRowUI.rows(for: permissions.snapshot)
-          ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-            PermissionRowView(row: row, ask: { Task { await permissions.requestAccess(row.permission) } },
-                              openSettings: { NSWorkspace.shared.open(row.permission.settingsURL) })
-            if index < rows.count - 1 { Divider().padding(.leading, 64) }
-          }
+    VStack(spacing: 0) {
+      VStack(alignment: .leading, spacing: MonioTheme.Spacing.md) {
+        PageHeader(page: .permissions) {
+          Button { permissions.refresh() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+            .buttonStyle(.soft)
         }
+        dragCard
       }
-      Text("Status refreshes when Studio becomes active. “Ask” appears only for a permission macOS has not been asked about yet.")
-        .font(.caption).foregroundStyle(.secondary)
-      identityCard
-      dragCard
+      .frame(maxWidth: MonioTheme.contentMaxWidth, alignment: .leading)
+      .padding(.horizontal, MonioTheme.Spacing.lg)
+      .padding(.top, MonioTheme.Spacing.xs)
+      .padding(.bottom, MonioTheme.Spacing.md)
+      .frame(maxWidth: .infinity, alignment: .leading)
+
+      Divider().opacity(0.35)
+
+      ScrollView {
+        VStack(alignment: .leading, spacing: MonioTheme.Spacing.lg) {
+          MonioCard(padding: 0) {
+            VStack(spacing: 0) {
+              let rows = PermissionRowUI.rows(for: permissions.snapshot)
+              ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                PermissionRowView(row: row, ask: { Task { await permissions.requestAccess(row.permission) } },
+                                  openSettings: { NSWorkspace.shared.open(row.permission.settingsURL) })
+                if index < rows.count - 1 { Divider().padding(.leading, 64) }
+              }
+            }
+          }
+          Text("Status refreshes when Studio becomes active. “Ask” appears only for a permission macOS has not been asked about yet.")
+            .font(.caption).foregroundStyle(.secondary)
+          identityCard
+        }
+        .frame(maxWidth: MonioTheme.contentMaxWidth, alignment: .leading)
+        .padding(.horizontal, MonioTheme.Spacing.lg)
+        .padding(.vertical, MonioTheme.Spacing.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
     }
+  }
+
+  private func showDragHelper() {
+    let url = DragTarget.url(bundlePath: Bundle.main.bundlePath, executablePath: Bundle.main.executablePath)
+    dragPanel.show(title: "Drag this into the list in System Settings", appName: url.lastPathComponent, bundleURL: url)
   }
 
   private var identityCard: some View {
@@ -123,17 +146,26 @@ struct PermissionsPage: View {
   }
 
   private var dragCard: some View {
-    MonioSection("Add this app by hand", systemImage: "hand.draw") {
-      MonioCard {
-        HStack(spacing: MonioTheme.Spacing.md) {
-          Text("Some panes (Screen Recording, Accessibility, Input Monitoring, Full Disk Access) list apps you add yourself. Open the pane, then drag the icon from the helper into the list.")
-            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-          Button("Show drag helper") {
-            let url = DragTarget.url(bundlePath: Bundle.main.bundlePath, executablePath: Bundle.main.executablePath)
-            dragPanel.show(title: "Drag this into the list in System Settings", appName: url.lastPathComponent, bundleURL: url)
-          }
-          .buttonStyle(.soft)
+    MonioCard(padding: MonioTheme.Spacing.sm) {
+      HStack(spacing: MonioTheme.Spacing.md) {
+        Image(systemName: "hand.draw.fill")
+          .font(.system(size: 16, weight: .semibold))
+          .foregroundStyle(Color.accentColor)
+          .frame(width: 30, height: 30)
+          .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Add app by dragging into System Settings")
+            .font(.subheadline.weight(.semibold))
+          Text("Screen Recording, Accessibility, Input Monitoring, and Full Disk Access accept the app icon dragged from the floating helper.")
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
+        Spacer(minLength: 0)
+        Button {
+          showDragHelper()
+        } label: {
+          Label("Show drag helper", systemImage: "macwindow.and.cursorarrow")
+        }
+        .buttonStyle(.brand)
       }
     }
   }
