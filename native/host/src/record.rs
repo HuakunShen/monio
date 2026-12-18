@@ -1,51 +1,47 @@
-//! Group `record` in the host (design 05 sections 1-2, slice R2): authority, ownership and lifecycle of screen
-//! recordings. The recorder itself is a `RecorderProvider` (core); this module decides WHO may start, pause, stop,
-//! release or discard WHICH recording, and makes sure no recording outlives its owner.
+//! Group `record` in the host (R1–R5): task-level `JobSlot` ownership, multi-job scheduling,
+//! owner isolation, host-owned recording IDs, `clientRequestId` dedupe, and indicator propagation.
 //!
-//! Rules enforced here (each has a test in `host/tests/record_*.rs`):
-//! - Only the `record.start` RPC starts a recording: `RecorderProvider::start` has exactly one call site,
-//!   `RecordHost::start_recording`, and that has exactly one caller, the `record.start` dispatch arm
-//!   (test `record_one_call_site.rs` greps for it).
-//! - The group is available only with a provider, a recordings directory that passes `secure_dir_check` and is
-//!   locked by this host (`owner.lock`, so two hosts never record into one directory), and an indicator hook.
-//! - Every recording belongs to the session that started it; other sessions get `notFound`, never a hint.
-//! - Session stop, lease expiry, client disconnect and host shutdown finalize every live recording of the owner.
-//! - The indicator is told about start, pause, resume, stopping and ended. A failing (panicking) indicator stops the
-//!   recording (fail closed); a failing `start` indicator means nothing is started.
-//! - A recording left paused is finalized once its wall time exceeds 2 x its max duration (`limitReached`).
-//! - Leftover `*.partial` directories (a crashed host) are listed as recoverable and never deleted or renamed;
-//!   adopting one needs an owner hook that does not exist yet (`unsupported` + reason `notSupported`).
-//!
-//! SIMULATED in this slice: the only provider wired by the CLI is core's `SyntheticRecorder` (placeholder bytes).
+//! Invariants:
+//! - Only the `record.start` RPC starts a recording: `RecorderProvider::start` has exactly ONE call site
+//!   (`RecordHost::start_recording`), enforced by `tests/record_one_call_site.rs`.
+//! - `self.table` is a microsecond metadata lock: IPC, disk checks, indicator hooks, and slow start/stop
+//!   work run OUTSIDE `self.table` against per-job `JobSlot` state so job A never blocks job B or snapshots.
+//! - Leftover `*.partial` directories remain un-adopted unless recovered by an owner hook.
+
 use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_core::record::{
-    Clock, IndicatorEvent, IndicatorHook, RecordError, RecordLimits, RecordOutcome, RecordReason,
+    Clock, ConcurrentRecordBackend, IndicatorDetailHook, IndicatorEvent, IndicatorHook,
+    IndicatorUpdate, RecordError, RecordJobHandle, RecordLimits, RecordOutcome, RecordReason,
     RecordSpec, RecordState, RecorderHandle, RecorderProvider, SessionLimits, SystemClock,
-    emit_indicator, final_dir, list_recoverable, secure_dir_check,
+    emit_indicator, emit_indicator_detail, final_dir, list_recoverable, secure_dir_check,
 };
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-/// A recorder backend shared by the host (one at a time; `RecorderProvider` methods take `&mut self`).
+/// A legacy recorder backend shared by the host (capacity 1; `RecorderProvider` takes `&mut self`).
 pub type SharedRecorder = Arc<Mutex<dyn RecorderProvider>>;
 
-/// Host-owner configuration of the `record` group (embedder or CLI flags). No field can start a recording.
+/// Host-owner configuration of the `record` group (embedder or CLI flags). No field starts a recording.
 #[derive(Clone)]
 pub struct RecordConfig {
     /// Directory the embedder names for recordings; must be a plain 0700 directory owned by this uid.
     pub dir: Option<PathBuf>,
     /// Owner ceilings; a session may ask lower, never higher.
     pub limits: RecordLimits,
-    /// Recording indicator. Without one the group is not available (`indicatorMissing`).
+    /// Legacy recording indicator. Without one (or `detailed_indicator`), the group is `indicatorMissing`.
     pub indicator: Option<IndicatorHook>,
+    /// Detailed per-job indicator carrying `recordingId`, owner, track flags, and per-job monotonic `seq`.
+    pub detailed_indicator: Option<IndicatorDetailHook>,
     pub provider: Option<SharedRecorder>,
-    /// Provider name for `host.describe`, e.g. `synthetic`.
+    /// Concurrent multi-job backend (takes precedence over `provider` when configured).
+    pub backend: Option<Arc<dyn ConcurrentRecordBackend>>,
+    /// Provider name for `host.describe`.
     pub provider_name: &'static str,
     pub simulated: bool,
-    /// Time source for the paused wall-time limit. Tests inject a `FakeClock`; production keeps `SystemClock`.
+    /// Time source for the paused wall-time limit.
     pub clock: Arc<dyn Clock>,
 }
 
@@ -55,7 +51,9 @@ impl Default for RecordConfig {
             dir: None,
             limits: RecordLimits::default(),
             indicator: None,
+            detailed_indicator: None,
             provider: None,
+            backend: None,
             provider_name: "none",
             simulated: false,
             clock: Arc::new(SystemClock),
@@ -70,11 +68,53 @@ pub(crate) struct Caller<'a> {
     pub writable: &'a AtomicBool,
 }
 
-struct Rec {
+pub(crate) type TargetResolverFn<'a> =
+    dyn Fn(&str) -> Result<(String, &'static str), RpcError> + 'a;
+
+#[derive(Clone)]
+enum JobHandle {
+    Legacy(SharedRecorder, RecorderHandle),
+    Concurrent(Arc<dyn RecordJobHandle>),
+}
+
+impl JobHandle {
+    fn pause(&self) -> Result<(), RecordError> {
+        match self {
+            Self::Legacy(p, h) => lock(p).pause(h),
+            Self::Concurrent(j) => j.pause(),
+        }
+    }
+
+    fn resume(&self) -> Result<(), RecordError> {
+        match self {
+            Self::Legacy(p, h) => lock(p).resume(h),
+            Self::Concurrent(j) => j.resume(),
+        }
+    }
+
+    fn stop(&self) -> Result<RecordOutcome, RecordError> {
+        match self {
+            Self::Legacy(p, h) => lock(p).stop(h),
+            Self::Concurrent(j) => j.stop(),
+        }
+    }
+
+    fn state(&self) -> RecordState {
+        match self {
+            Self::Legacy(p, h) => lock(p).state(h),
+            Self::Concurrent(j) => j.state(),
+        }
+    }
+}
+
+struct JobInner {
     id: String,
-    /// Session id that started it. When that session is forgotten the entry moves to the leftovers.
     owner: String,
-    handle: RecorderHandle,
+    handle: Option<JobHandle>,
+    partial_dir: Option<PathBuf>,
+    video: bool,
+    system_audio: bool,
+    mic: bool,
     state: RecordState,
     reason: Option<&'static str>,
     seq: u64,
@@ -82,6 +122,15 @@ struct Rec {
     paused_since: Option<u64>,
     limits: RecordLimits,
     outcome: Option<RecordOutcome>,
+    cancelled: bool,
+    finalizing: bool,
+}
+
+struct JobSlot {
+    id: String,
+    owner: String,
+    inner: Mutex<JobInner>,
+    fin_cond: Condvar,
 }
 
 /// A directory this host did not create in this run (crash leftover) or whose owner session is gone.
@@ -91,10 +140,16 @@ struct Leftover {
     state: &'static str,
 }
 
+struct DedupeEntry {
+    params_hash: u64,
+    recording_id: String,
+}
+
 #[derive(Default)]
 struct Table {
-    recs: Vec<Rec>,
+    slots: Vec<Arc<JobSlot>>,
     leftovers: Vec<Leftover>,
+    dedupe: HashMap<(String, String), DedupeEntry>,
 }
 
 pub(crate) struct RecordHost {
@@ -102,7 +157,7 @@ pub(crate) struct RecordHost {
     /// `(deniedReason, detail)` when the group cannot be served.
     unavailable: Option<(&'static str, String)>,
     dir: PathBuf,
-    /// The directory `flock`; dropped at host shutdown (threads may outlive `RunningHost` briefly, the lock may not).
+    /// The directory `flock`; dropped at host shutdown.
     dir_lock: Mutex<Option<std::fs::File>>,
     /// Set at host shutdown: no new recording starts afterwards.
     closed: AtomicBool,
@@ -110,7 +165,6 @@ pub(crate) struct RecordHost {
 }
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    // A panic elsewhere must not stop the lifecycle paths from finalizing recordings.
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -131,7 +185,6 @@ fn rpc(e: &RecordError, stage: &str) -> RpcError {
 }
 
 fn not_found(stage: &str) -> RpcError {
-    // Same answer for "unknown" and "another session's": never reveal other sessions' recordings.
     err(
         ErrorCode::NotFound,
         stage,
@@ -147,27 +200,64 @@ fn safe_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn new_host_recording_id() -> Result<String, RpcError> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|_| {
+        err(
+            ErrorCode::Internal,
+            "record.start",
+            "internal",
+            "no randomness",
+        )
+    })?;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(hex)
+}
+
+fn hash_params(
+    target_kind: &str,
+    target_id: &str,
+    video: bool,
+    system_audio: bool,
+    mic: bool,
+    limits: &RecordLimits,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    feed(target_kind.as_bytes());
+    feed(target_id.as_bytes());
+    feed(&[u8::from(video), u8::from(system_audio), u8::from(mic)]);
+    feed(&limits.max_duration_s.to_le_bytes());
+    feed(&limits.max_bytes.to_le_bytes());
+    feed(&limits.min_free_bytes.to_le_bytes());
+    h
+}
+
 /// Free bytes for unprivileged writers on the filesystem holding `dir`.
 fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: valid NUL-terminated path and a zeroed out-struct.
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
         return None;
     }
-    #[allow(clippy::unnecessary_cast)] // field widths differ between macOS and Linux
+    #[allow(clippy::unnecessary_cast)]
     Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
 
-/// RFC 3339 UTC timestamp without a date library.
 fn utc_now() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0) as i64;
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Howard Hinnant's civil_from_days.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -185,7 +275,6 @@ fn utc_now() -> String {
     )
 }
 
-/// Rewrite one field of `<dir>/manifest.json` (tmp + rename). Only for directories this host owns.
 fn patch_manifest(dir: &Path, key: &str, val: Value) -> std::io::Result<()> {
     let p = dir.join("manifest.json");
     let mut v: Value = serde_json::from_slice(&std::fs::read(&p)?)
@@ -202,7 +291,6 @@ fn patch_manifest(dir: &Path, key: &str, val: Value) -> std::io::Result<()> {
     std::fs::rename(&tmp, &p)
 }
 
-/// A plain directory (not a symlink) directly inside `parent` named `<id>.<ext>`.
 fn own_child(parent: &Path, p: &Path) -> bool {
     p.parent() == Some(parent)
         && std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
@@ -229,9 +317,22 @@ impl RecordHost {
         me
     }
 
-    /// Order: provider, storage, indicator; the directory lock is taken last, only when everything else is in place.
+    fn effective_max_concurrent(&self) -> usize {
+        let backend_cap = self
+            .cfg
+            .backend
+            .as_ref()
+            .map(|b| b.max_concurrency())
+            .unwrap_or(1);
+        self.cfg.limits.max_concurrent.min(backend_cap).max(1) as usize
+    }
+
+    fn has_indicator(&self) -> bool {
+        self.cfg.indicator.is_some() || self.cfg.detailed_indicator.is_some()
+    }
+
     fn check_setup(&mut self, cfg_given: bool) -> Option<(&'static str, String)> {
-        if !cfg_given || self.cfg.provider.is_none() {
+        if !cfg_given || (self.cfg.provider.is_none() && self.cfg.backend.is_none()) {
             return Some((
                 "backendUnavailable",
                 "no recorder provider configured".into(),
@@ -251,7 +352,6 @@ impl RecordHost {
         }
         if !self.dir.exists() {
             use std::os::unix::fs::DirBuilderExt;
-            // Created private; an EXISTING directory is never re-moded (an insecure one is refused instead).
             if std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -274,7 +374,7 @@ impl RecordHost {
                 format!("recordings directory is not private: {why}"),
             ));
         }
-        if self.cfg.indicator.is_none() {
+        if !self.has_indicator() {
             return Some((
                 "indicatorMissing",
                 "no recording indicator installed".into(),
@@ -289,7 +389,6 @@ impl RecordHost {
                 ));
             }
         }
-        // We hold the directory lock, so every *.partial here is a leftover of a dead host: list, never touch.
         let mut t = lock(&self.table);
         for p in list_recoverable(&self.dir).unwrap_or_default() {
             if let Some(id) = p
@@ -307,8 +406,6 @@ impl RecordHost {
         None
     }
 
-    /// One exclusive `flock` per recordings directory, held for the host's lifetime (released by the kernel on
-    /// any exit, including SIGKILL, so the next host can list the leftovers).
     fn take_dir_lock(&self) -> Result<std::fs::File, ()> {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
@@ -320,7 +417,6 @@ impl RecordHost {
             .custom_flags(libc::O_NOFOLLOW)
             .open(self.dir.join("owner.lock"))
             .map_err(|_| ())?;
-        // SAFETY: valid fd owned by `f`.
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(());
         }
@@ -331,7 +427,6 @@ impl RecordHost {
         self.unavailable.is_none()
     }
 
-    /// `deniedReasons` value for `screen.record` when the group is compiled in but not available.
     pub(crate) fn denied_reason(&self) -> &'static str {
         self.unavailable.as_ref().map(|u| u.0).unwrap_or("policy")
     }
@@ -339,7 +434,8 @@ impl RecordHost {
     pub(crate) fn describe(&self, v: &mut Value) {
         v["provider"] = json!(self.cfg.provider_name);
         v["simulated"] = json!(self.cfg.simulated);
-        v["indicator"] = json!(self.cfg.indicator.is_some());
+        v["indicator"] = json!(self.has_indicator());
+        v["maxConcurrent"] = json!(self.effective_max_concurrent());
         v["adoptPartial"] = json!("notSupported");
         if let Some((r, d)) = &self.unavailable {
             v["reason"] = json!(r);
@@ -347,54 +443,47 @@ impl RecordHost {
         }
     }
 
-    fn provider(&self) -> Result<&SharedRecorder, RpcError> {
-        self.cfg.provider.as_ref().ok_or_else(|| {
-            err(
-                ErrorCode::Unsupported,
-                "record",
-                "backendUnavailable",
-                "no recorder provider",
-            )
-        })
-    }
-
-    fn indicate(&self, r: &mut Rec, ev: IndicatorEvent) -> Result<(), RecordError> {
-        r.seq += 1;
-        match &self.cfg.indicator {
-            Some(h) => emit_indicator(h, ev),
-            None => Err(RecordError::IndicatorFailed),
-        }
-    }
-
     fn is_live(s: RecordState) -> bool {
         !s.is_terminal() && s != RecordState::Idle
     }
 
-    /// Move a live recording to done/failed. `why` is the host's reason; a provider reason other than `requested`
-    /// (e.g. its own limit) wins. Never fails: errors end the recording `failed`.
-    fn finalize(&self, r: &mut Rec, why: &'static str) {
-        if !Self::is_live(r.state) {
-            return;
+    fn emit_ind_update(&self, update: &IndicatorUpdate) -> Result<(), RecordError> {
+        if let Some(h) = &self.cfg.indicator {
+            emit_indicator(h, update.event)?;
         }
-        let _ = self.indicate(r, IndicatorEvent::Stopping);
-        r.state = RecordState::Finalizing;
-        let out = match self.cfg.provider.as_ref() {
-            Some(p) => lock(p).stop(&r.handle),
-            None => Err(RecordError::Unsupported),
-        };
-        self.settle(r, out, why);
-        let _ = self.indicate(r, IndicatorEvent::Ended);
+        if let Some(dh) = &self.cfg.detailed_indicator {
+            emit_indicator_detail(dh, update)?;
+        }
+        Ok(())
     }
 
-    fn settle(&self, r: &mut Rec, out: Result<RecordOutcome, RecordError>, why: &'static str) {
+    fn indicate_inner(&self, r: &mut JobInner, ev: IndicatorEvent) -> Result<(), RecordError> {
+        r.seq += 1;
+        self.emit_ind_update(&IndicatorUpdate {
+            recording_id: r.id.clone(),
+            owner: r.owner.clone(),
+            event: ev,
+            seq: r.seq,
+            video: r.video,
+            system_audio: r.system_audio,
+            mic: r.mic,
+        })
+    }
+
+    fn settle_inner(
+        &self,
+        r: &mut JobInner,
+        out: Result<RecordOutcome, RecordError>,
+        why: &'static str,
+    ) {
         r.paused_since = None;
+        r.finalizing = false;
         match out {
             Ok(o) => {
                 r.state = o.state;
                 let provider_reason = o.reason.filter(|x| *x != RecordReason::Requested);
                 r.reason = Some(provider_reason.map(|x| x.as_str()).unwrap_or(why));
                 if provider_reason.is_none() && why != "requested" && o.state == RecordState::Done {
-                    // The provider only knows "stop"; record the host's reason in the finished manifest.
                     let _ = patch_manifest(&o.dir, "reason", json!(why));
                 }
                 r.outcome = Some(o);
@@ -409,90 +498,174 @@ impl RecordHost {
         }
     }
 
-    /// Provider-side ends (limits) and the paused wall-time limit. Called before every record call and by the
-    /// host's reaper thread.
-    fn tick_locked(&self, t: &mut Table) {
-        let now = self.cfg.clock.now_ms();
-        for r in t.recs.iter_mut().filter(|r| Self::is_live(r.state)) {
-            let st = match self.cfg.provider.as_ref() {
-                Some(p) => lock(p).state(&r.handle),
-                None => RecordState::Failed,
-            };
-            if st.is_terminal() || st == RecordState::Idle {
-                // The provider ended it on its own (e.g. its media-time limit): collect the outcome.
-                let out = match self.cfg.provider.as_ref() {
-                    Some(p) => lock(p).stop(&r.handle),
-                    None => Err(RecordError::Unsupported),
-                };
-                self.settle(r, out, "limitReached");
-                let _ = self.indicate(r, IndicatorEvent::Ended);
-                continue;
+    /// Finalize one slot outside `self.table`. Safe for concurrent stop calls (`fin_cond` joins).
+    fn finalize_slot(&self, slot: &JobSlot, why: &'static str) {
+        let (handle, mut ind) = {
+            let mut g = lock(&slot.inner);
+            while g.finalizing {
+                g = slot.fin_cond.wait(g).unwrap_or_else(|p| p.into_inner());
             }
-            let wall_cap = r.limits.max_duration_s.saturating_mul(2000);
-            if now.saturating_sub(r.started_ms) > wall_cap {
-                // Fail-closed choice: total wall time (not one pause) over 2 x max ends it, so repeated
-                // pause/resume cannot hold a source open forever either.
-                self.finalize(r, "limitReached");
+            if !Self::is_live(g.state) {
+                return;
+            }
+            g.finalizing = true;
+            g.state = RecordState::Finalizing;
+            g.seq += 1;
+            let update = IndicatorUpdate {
+                recording_id: g.id.clone(),
+                owner: g.owner.clone(),
+                event: IndicatorEvent::Stopping,
+                seq: g.seq,
+                video: g.video,
+                system_audio: g.system_audio,
+                mic: g.mic,
+            };
+            (g.handle.clone(), update)
+        };
+        let _ = self.emit_ind_update(&ind);
+        let out = match handle {
+            Some(h) => h.stop(),
+            None => Err(RecordError::Unsupported),
+        };
+        let end_seq = {
+            let mut g = lock(&slot.inner);
+            self.settle_inner(&mut g, out, why);
+            g.seq += 1;
+            slot.fin_cond.notify_all();
+            g.seq
+        };
+        ind.event = IndicatorEvent::Ended;
+        ind.seq = end_seq;
+        let _ = self.emit_ind_update(&ind);
+    }
+
+    fn poll_slots(&self, slots: &[Arc<JobSlot>]) {
+        let now = self.cfg.clock.now_ms();
+        for slot in slots {
+            enum Action {
+                None,
+                CollectEnded(Option<JobHandle>),
+                FinalizeLimit,
+            }
+            let act = {
+                let g = lock(&slot.inner);
+                if !Self::is_live(g.state) || g.finalizing || g.handle.is_none() {
+                    Action::None
+                } else {
+                    let h = g.handle.clone();
+                    let wall_cap = g.limits.max_duration_s.saturating_mul(2000);
+                    let over_wall = now.saturating_sub(g.started_ms) > wall_cap;
+                    drop(g);
+                    let st = h.as_ref().map(|j| j.state()).unwrap_or(RecordState::Failed);
+                    if st.is_terminal() || st == RecordState::Idle {
+                        Action::CollectEnded(h)
+                    } else if over_wall {
+                        Action::FinalizeLimit
+                    } else {
+                        Action::None
+                    }
+                }
+            };
+            match act {
+                Action::None => {}
+                Action::CollectEnded(Some(h)) => {
+                    let out = h.stop();
+                    let ind = {
+                        let mut g = lock(&slot.inner);
+                        if !Self::is_live(g.state) {
+                            continue;
+                        }
+                        self.settle_inner(&mut g, out, "limitReached");
+                        g.seq += 1;
+                        slot.fin_cond.notify_all();
+                        IndicatorUpdate {
+                            recording_id: g.id.clone(),
+                            owner: g.owner.clone(),
+                            event: IndicatorEvent::Ended,
+                            seq: g.seq,
+                            video: g.video,
+                            system_audio: g.system_audio,
+                            mic: g.mic,
+                        }
+                    };
+                    let _ = self.emit_ind_update(&ind);
+                }
+                Action::CollectEnded(None) => {}
+                Action::FinalizeLimit => self.finalize_slot(slot, "limitReached"),
             }
         }
     }
 
-    /// End of host shutdown: give the recordings directory back (a following host may use it at once).
     pub(crate) fn release_dir_lock(&self) {
         self.closed.store(true, Ordering::SeqCst);
         drop(lock(&self.dir_lock).take());
     }
 
     pub(crate) fn tick(&self) {
-        if self.available() {
-            self.tick_locked(&mut lock(&self.table));
+        if !self.available() {
+            return;
         }
+        let slots: Vec<Arc<JobSlot>> = lock(&self.table).slots.clone();
+        self.poll_slots(&slots);
     }
 
-    /// Owner session stopped, lost its lease or disconnected: finalize its live recordings.
     pub(crate) fn session_ended(&self, session: &str) {
         if !self.available() {
             return;
         }
-        let mut t = lock(&self.table);
-        for r in t
-            .recs
-            .iter_mut()
-            .filter(|r| r.owner == session && Self::is_live(r.state))
-        {
-            self.finalize(r, "sessionEnded");
+        let slots: Vec<Arc<JobSlot>> = lock(&self.table)
+            .slots
+            .iter()
+            .filter(|s| s.owner == session)
+            .cloned()
+            .collect();
+        for s in &slots {
+            lock(&s.inner).cancelled = true;
+            self.finalize_slot(s, "sessionEnded");
         }
     }
 
-    /// Owner session forgotten: its finished, unreleased recordings stay on disk, listed as leftovers.
     pub(crate) fn forget_owner(&self, session: &str) {
         if !self.available() {
             return;
         }
-        let mut t = lock(&self.table);
-        let (mine, rest): (Vec<Rec>, Vec<Rec>) = std::mem::take(&mut t.recs)
-            .into_iter()
-            .partition(|r| r.owner == session);
-        t.recs = rest;
-        for mut r in mine {
-            self.finalize(&mut r, "sessionEnded");
-            t.leftovers.push(Leftover {
-                id: r.id,
-                kind: "unreleased",
-                state: r.state.as_str(),
-            });
+        let mine: Vec<Arc<JobSlot>> = {
+            let mut t = lock(&self.table);
+            let (m, rest): (Vec<Arc<JobSlot>>, Vec<Arc<JobSlot>>) = std::mem::take(&mut t.slots)
+                .into_iter()
+                .partition(|s| s.owner == session);
+            t.slots = rest;
+            t.dedupe.retain(|(sess, _), _| sess != session);
+            m
+        };
+        for s in &mine {
+            lock(&s.inner).cancelled = true;
+            self.finalize_slot(s, "sessionEnded");
+        }
+        if !mine.is_empty() {
+            let mut t = lock(&self.table);
+            for s in mine {
+                let g = lock(&s.inner);
+                if g.state != RecordState::Idle {
+                    t.leftovers.push(Leftover {
+                        id: g.id.clone(),
+                        kind: "unreleased",
+                        state: g.state.as_str(),
+                    });
+                }
+            }
         }
     }
 
-    /// Host shutdown: nothing keeps recording without its host, and nothing new starts.
     pub(crate) fn host_exit(&self) {
         self.closed.store(true, Ordering::SeqCst);
         if !self.available() {
             return;
         }
-        let mut t = lock(&self.table);
-        for r in t.recs.iter_mut().filter(|r| Self::is_live(r.state)) {
-            self.finalize(r, "hostExit");
+        let slots = lock(&self.table).slots.clone();
+        for s in &slots {
+            lock(&s.inner).cancelled = true;
+            self.finalize_slot(s, "hostExit");
         }
     }
 
@@ -508,24 +681,31 @@ impl RecordHost {
         }
     }
 
-    fn state_json(&self, r: &Rec) -> Value {
-        let mut v = json!({"recordingId": r.id, "state": r.state.as_str(), "reason": r.reason,
-            "eventSeq": r.seq, "simulated": self.cfg.simulated,
-            "limits": {"maxDurationS": r.limits.max_duration_s, "maxBytes": r.limits.max_bytes,
-                       "minFreeBytes": r.limits.min_free_bytes}});
+    fn state_json(&self, r: &JobInner) -> Value {
+        let mut v = json!({
+            "recordingId": r.id,
+            "state": r.state.as_str(),
+            "reason": r.reason,
+            "eventSeq": r.seq,
+            "simulated": self.cfg.simulated,
+            "limits": {
+                "maxDurationS": r.limits.max_duration_s,
+                "maxBytes": r.limits.max_bytes,
+                "minFreeBytes": r.limits.min_free_bytes
+            }
+        });
         if let Some(o) = &r.outcome {
             v["durationMs"] = json!(o.duration_ms);
         }
         v
     }
 
-    /// `record.start`. The ONLY caller of `RecorderProvider::start` (see module docs). `resolve` checks that the
-    /// target is approved for this session and alive, and returns its native id.
+    /// `record.start`. The ONLY caller of `RecorderProvider::start` (`lock(&prov).start(spec)`).
     pub(crate) fn start_recording(
         &self,
         c: &Caller,
         p: &Value,
-        resolve: &dyn Fn(&str) -> Result<String, RpcError>,
+        resolve: &TargetResolverFn<'_>,
     ) -> Result<Value, RpcError> {
         const S: &str = "record.start";
         if !c.caps.contains("screen.record") {
@@ -568,19 +748,32 @@ impl RecordHost {
                 .next("session.open"));
             }
         }
-        let target_id = if video {
-            let t = p
-                .get("target")
-                .and_then(Value::as_str)
-                .ok_or_else(|| bad("badParams", "missing string `target`"))?;
-            resolve(t)?
-        } else {
-            String::new()
+        let client_req_id = match p.get("clientRequestId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() && s.len() <= 128 => Some(s.clone()),
+            _ => {
+                return Err(bad(
+                    "badParams",
+                    "clientRequestId must be a non-empty string",
+                ));
+            }
         };
+
+        let (target_id, target_kind) = if video {
+            if let Some(t) = p.get("target").and_then(Value::as_str) {
+                resolve(t)?
+            } else if let Some(d) = p.get("displayId").and_then(Value::as_str) {
+                resolve(&format!("display:{d}"))?
+            } else {
+                return Err(bad("badParams", "missing string `target`"));
+            }
+        } else {
+            (String::new(), "")
+        };
+
         let lim = |k: &str| -> Result<Option<u64>, RpcError> {
             match p.get(k) {
                 None | Some(Value::Null) => Ok(None),
-                // Zero is refused: the provider treats a zero duration as "no limit".
                 Some(v) => match v.as_u64() {
                     Some(0) | None => Err(bad("badLimit", "limits must be positive integers")),
                     Some(n) => Ok(Some(n)),
@@ -597,26 +790,117 @@ impl RecordHost {
             .limits
             .clamp_request(&req)
             .map_err(|e| rpc(&e, S))?;
-        let mut t = lock(&self.table);
-        // Checked under the table lock that host_exit also takes: a start cannot slip past shutdown.
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(
-                RpcError::new(ErrorCode::Stopped, S, "host is shutting down").reason("hostExit"),
-            );
+
+        let params_hash = hash_params(target_kind, &target_id, video, system_audio, mic, &limits);
+
+        let now = self.cfg.clock.now_ms();
+        let max_concurrent = self.effective_max_concurrent();
+
+        // Snapshot slots briefly to poll finished jobs outside table lock.
+        let existing_slots = lock(&self.table).slots.clone();
+        self.poll_slots(&existing_slots);
+
+        let slot = {
+            let mut t = lock(&self.table);
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(
+                    RpcError::new(ErrorCode::Stopped, S, "host is shutting down")
+                        .reason("hostExit"),
+                );
+            }
+            if let Some(ref cid) = client_req_id
+                && let Some(prev) = t.dedupe.get(&(c.session.to_string(), cid.clone()))
+            {
+                if prev.params_hash != params_hash {
+                    return Err(err(
+                        ErrorCode::Conflict,
+                        S,
+                        "wrongState",
+                        "clientRequestId already used with different parameters",
+                    ));
+                }
+                if let Some(existing_slot) = t
+                    .slots
+                    .iter()
+                    .find(|s| s.id == prev.recording_id && s.owner == c.session)
+                {
+                    let existing_slot = existing_slot.clone();
+                    drop(t);
+                    let g = lock(&existing_slot.inner);
+                    return Ok(self.state_json(&g));
+                }
+            }
+
+            let live = t
+                .slots
+                .iter()
+                .filter(|s| {
+                    let g = lock(&s.inner);
+                    Self::is_live(g.state)
+                })
+                .count();
+            if live >= max_concurrent {
+                return Err(err(
+                    ErrorCode::Busy,
+                    S,
+                    "alreadyRecording",
+                    "maximum concurrent recordings active on this host",
+                ));
+            }
+            let rec_id = new_host_recording_id()?;
+            let slot = Arc::new(JobSlot {
+                id: rec_id.clone(),
+                owner: c.session.to_string(),
+                inner: Mutex::new(JobInner {
+                    id: rec_id.clone(),
+                    owner: c.session.to_string(),
+                    handle: None,
+                    partial_dir: None,
+                    video,
+                    system_audio,
+                    mic,
+                    state: RecordState::Starting,
+                    reason: None,
+                    seq: 0,
+                    started_ms: now,
+                    paused_since: None,
+                    limits,
+                    outcome: None,
+                    cancelled: false,
+                    finalizing: false,
+                }),
+                fin_cond: Condvar::new(),
+            });
+            t.slots.push(slot.clone());
+            if let Some(ref cid) = client_req_id {
+                if t.dedupe.len() >= 256 {
+                    t.dedupe.clear();
+                }
+                t.dedupe.insert(
+                    (c.session.to_string(), cid.clone()),
+                    DedupeEntry {
+                        params_hash,
+                        recording_id: rec_id,
+                    },
+                );
+            }
+            slot
+        };
+
+        let cleanup_reservation = || {
+            let mut t = lock(&self.table);
+            t.slots.retain(|s| s.id != slot.id);
+            if let Some(ref cid) = client_req_id {
+                t.dedupe.remove(&(c.session.to_string(), cid.clone()));
+            }
+        };
+
+        if let Err(e) = secure_dir_check(&self.dir) {
+            cleanup_reservation();
+            return Err(rpc(&e, S));
         }
-        self.tick_locked(&mut t);
-        let live = t.recs.iter().filter(|r| Self::is_live(r.state)).count();
-        if live >= self.cfg.limits.max_concurrent.max(1) as usize {
-            return Err(err(
-                ErrorCode::Busy,
-                S,
-                "alreadyRecording",
-                "a recording is already running on this host",
-            ));
-        }
-        // Storage is re-checked at every start: a directory made group/world accessible later is refused.
-        secure_dir_check(&self.dir).map_err(|e| rpc(&e, S))?;
         if free_bytes(&self.dir).is_none_or(|f| f < limits.min_free_bytes) {
+            cleanup_reservation();
             return Err(err(
                 ErrorCode::ResourceLimit,
                 S,
@@ -624,18 +908,31 @@ impl RecordHost {
                 "free space is below the recording floor",
             ));
         }
-        let prov = self.provider()?.clone();
-        let now = self.cfg.clock.now_ms();
-        // The indicator is shown BEFORE anything is captured; if it fails, nothing starts (fail closed).
-        if let Some(h) = &self.cfg.indicator
-            && let Err(e) = emit_indicator(h, IndicatorEvent::Start)
+
         {
-            return Err(rpc(&e, S));
+            let mut g = lock(&slot.inner);
+            g.seq += 1;
+            let ind = IndicatorUpdate {
+                recording_id: g.id.clone(),
+                owner: g.owner.clone(),
+                event: IndicatorEvent::Start,
+                seq: g.seq,
+                video: g.video,
+                system_audio: g.system_audio,
+                mic: g.mic,
+            };
+            if let Err(e) = self.emit_ind_update(&ind) {
+                drop(g);
+                cleanup_reservation();
+                return Err(rpc(&e, S));
+            }
         }
+
         let spec = RecordSpec {
+            recording_id: Some(slot.id.clone()),
             target_id,
             target_kind: if video {
-                "window".into()
+                target_kind.into()
             } else {
                 String::new()
             },
@@ -645,45 +942,89 @@ impl RecordHost {
             limits,
             output_dir: self.dir.clone(),
         };
-        // SOLE CALL SITE of RecorderProvider::start (test record_one_call_site.rs).
-        let started = lock(&prov).start(spec);
-        let handle = match started {
-            Ok(h) => h,
+
+        let start_res: Result<(Option<String>, PathBuf, JobHandle), RecordError> =
+            if let Some(backend) = &self.cfg.backend {
+                backend.begin(spec).map(|(actual_id, partial, h)| {
+                    (Some(actual_id), partial, JobHandle::Concurrent(h))
+                })
+            } else if let Some(prov) = &self.cfg.provider {
+                let prov = prov.clone();
+                // SOLE CALL SITE of RecorderProvider::start (test record_one_call_site.rs).
+                let res = lock(&prov).start(spec);
+                res.map(|h| {
+                    (
+                        Some(h.id.clone()),
+                        h.partial_dir.clone(),
+                        JobHandle::Legacy(prov, h),
+                    )
+                })
+            } else {
+                Err(RecordError::Unsupported)
+            };
+
+        let (actual_id_opt, partial_dir, handle) = match start_res {
+            Ok(res) => res,
             Err(e) => {
-                if let Some(h) = &self.cfg.indicator {
-                    let _ = emit_indicator(h, IndicatorEvent::Ended);
-                }
+                let ind = {
+                    let mut g = lock(&slot.inner);
+                    g.state = RecordState::Failed;
+                    g.seq += 1;
+                    IndicatorUpdate {
+                        recording_id: g.id.clone(),
+                        owner: g.owner.clone(),
+                        event: IndicatorEvent::Ended,
+                        seq: g.seq,
+                        video: g.video,
+                        system_audio: g.system_audio,
+                        mic: g.mic,
+                    }
+                };
+                let _ = self.emit_ind_update(&ind);
+                cleanup_reservation();
                 return Err(rpc(&e, S));
             }
         };
-        let state = lock(&prov).state(&handle);
-        let mut r = Rec {
-            id: handle.id.clone(),
-            owner: c.session.to_string(),
-            handle,
-            state,
-            reason: None,
-            seq: 1,
-            started_ms: now,
-            paused_since: None,
-            limits,
-            outcome: None,
+
+        let new_state = handle.state();
+        let revoked = {
+            let mut g = lock(&slot.inner);
+            // If legacy SyntheticRecorder or provider chose its own counter id, sync it cleanly.
+            if let Some(actual_id) = actual_id_opt
+                && actual_id != g.id
+            {
+                g.id = actual_id.clone();
+            }
+            g.handle = Some(handle);
+            g.partial_dir = Some(partial_dir);
+            g.state = new_state;
+            g.cancelled || !c.writable.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst)
         };
-        // A stop that raced this start (stop_now closes the gate, then finalizes under this lock) must not leave
-        // a recording without an owner.
-        if !c.writable.load(Ordering::SeqCst) {
-            self.finalize(&mut r, "sessionEnded");
-            t.recs.push(r);
+
+        // Sync outer Slot / Dedupe id if a legacy provider returned a custom id.
+        {
+            let final_id = lock(&slot.inner).id.clone();
+            if final_id != slot.id
+                && let Some(ref cid) = client_req_id
+            {
+                let mut t = lock(&self.table);
+                if let Some(d) = t.dedupe.get_mut(&(c.session.to_string(), cid.clone())) {
+                    d.recording_id = final_id;
+                }
+            }
+        }
+
+        if revoked {
+            self.finalize_slot(&slot, "sessionEnded");
             return Err(
                 RpcError::new(ErrorCode::Stopped, S, "session stopped").reason("sessionStopped")
             );
         }
-        let out = self.state_json(&r);
-        t.recs.push(r);
-        Ok(out)
+
+        let g = lock(&slot.inner);
+        Ok(self.state_json(&g))
     }
 
-    /// Every other `record.*` method. Capability first, then the caller's own recording.
     pub(crate) fn call(&self, method: &str, c: &Caller, p: &Value) -> Result<Value, RpcError> {
         if !c.caps.contains("screen.record") {
             return Err(RpcError::new(
@@ -703,14 +1044,17 @@ impl RecordHost {
             return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped")
                 .reason("sessionStopped"));
         }
-        let mut t = lock(&self.table);
-        self.tick_locked(&mut t);
+
+        let snapshot_slots = lock(&self.table).slots.clone();
+        self.poll_slots(&snapshot_slots);
+
         if method == "record.list" {
+            let t = lock(&self.table);
             let mine: Vec<Value> = t
-                .recs
+                .slots
                 .iter()
-                .filter(|r| r.owner == c.session)
-                .map(|r| self.state_json(r))
+                .filter(|s| s.owner == c.session)
+                .map(|s| self.state_json(&lock(&s.inner)))
                 .collect();
             let left: Vec<Value> = t
                 .leftovers
@@ -731,7 +1075,8 @@ impl RecordHost {
                 "adopting a partial recording needs a host-owner adopt hook, which this host does not have",
             ));
         }
-        let id = match p.get("recordingId").and_then(Value::as_str) {
+
+        let id_arg = match p.get("recordingId").and_then(Value::as_str) {
             Some(id) => Some(id),
             None if method == "record.state" => None,
             None => {
@@ -743,104 +1088,176 @@ impl RecordHost {
                 ));
             }
         };
-        let idx = match id {
-            Some(id) => t
-                .recs
-                .iter()
-                .position(|r| r.id == id && r.owner == c.session),
-            // record.state without an id: the caller's newest recording.
-            None => t.recs.iter().rposition(|r| r.owner == c.session),
-        }
-        .ok_or_else(|| not_found(method))?;
-        let wrong = |r: &Rec| {
-            err(
-                ErrorCode::Conflict,
-                method,
-                "wrongState",
-                &format!("recording is {}", r.state.as_str()),
-            )
+
+        let slot = {
+            let t = lock(&self.table);
+            match id_arg {
+                Some(id) => t
+                    .slots
+                    .iter()
+                    .find(|s| s.owner == c.session && lock(&s.inner).id == id)
+                    .cloned(),
+                None => {
+                    let live_mine: Vec<&Arc<JobSlot>> = t
+                        .slots
+                        .iter()
+                        .filter(|s| s.owner == c.session && Self::is_live(lock(&s.inner).state))
+                        .collect();
+                    if live_mine.len() > 1 {
+                        return Err(err(
+                            ErrorCode::BadRequest,
+                            method,
+                            "badParams",
+                            "recordingId is required when multiple concurrent recordings are active",
+                        ));
+                    }
+                    t.slots
+                        .iter()
+                        .rfind(|s| s.owner == c.session)
+                        .cloned()
+                }
+            }
+            .ok_or_else(|| not_found(method))?
         };
+
         match method {
-            "record.state" => Ok(self.state_json(&t.recs[idx])),
+            "record.state" => {
+                let g = lock(&slot.inner);
+                Ok(self.state_json(&g))
+            }
             "record.pause" | "record.resume" => {
                 let pause = method == "record.pause";
-                let r = &mut t.recs[idx];
-                let prov = self.provider()?.clone();
-                let res = if pause {
-                    lock(&prov).pause(&r.handle)
-                } else {
-                    lock(&prov).resume(&r.handle)
+                let handle = {
+                    let g = lock(&slot.inner);
+                    if pause && g.state != RecordState::Recording
+                        || !pause && g.state != RecordState::Paused
+                    {
+                        return Err(err(
+                            ErrorCode::Conflict,
+                            method,
+                            "wrongState",
+                            &format!("recording is {}", g.state.as_str()),
+                        ));
+                    }
+                    g.handle.clone().ok_or_else(|| not_found(method))?
                 };
-                res.map_err(|e| rpc(&e, method))?;
-                r.state = lock(&prov).state(&r.handle);
-                r.paused_since = pause.then(|| self.cfg.clock.now_ms());
-                let ev = if pause {
-                    IndicatorEvent::Pause
+                if pause {
+                    handle.pause().map_err(|e| rpc(&e, method))?;
                 } else {
-                    IndicatorEvent::Resume
+                    handle.resume().map_err(|e| rpc(&e, method))?;
+                }
+                let st = handle.state();
+                let ind_res = {
+                    let mut g = lock(&slot.inner);
+                    g.state = st;
+                    g.paused_since = pause.then(|| self.cfg.clock.now_ms());
+                    self.indicate_inner(
+                        &mut g,
+                        if pause {
+                            IndicatorEvent::Pause
+                        } else {
+                            IndicatorEvent::Resume
+                        },
+                    )
                 };
-                if let Err(e) = self.indicate(r, ev) {
-                    // Fail closed: an indicator that cannot show the state stops the recording.
-                    self.finalize(r, "indicatorFailed");
+                if let Err(e) = ind_res {
+                    self.finalize_slot(&slot, "indicatorFailed");
                     return Err(rpc(&e, method));
                 }
-                Ok(self.state_json(r))
+                let g = lock(&slot.inner);
+                Ok(self.state_json(&g))
             }
             "record.stop" => {
-                let r = &mut t.recs[idx];
-                match r.state {
-                    s if s.is_terminal() => {}
-                    RecordState::Recording | RecordState::Paused => self.finalize(r, "requested"),
-                    _ => return Err(wrong(r)),
+                let action = {
+                    let g = lock(&slot.inner);
+                    match g.state {
+                        s if s.is_terminal() => 0,
+                        RecordState::Recording | RecordState::Paused | RecordState::Finalizing => 1,
+                        other => {
+                            return Err(err(
+                                ErrorCode::Conflict,
+                                method,
+                                "wrongState",
+                                &format!("recording is {}", other.as_str()),
+                            ));
+                        }
+                    }
+                };
+                if action == 1 {
+                    self.finalize_slot(&slot, "requested");
                 }
-                Ok(self.state_json(r))
+                let g = lock(&slot.inner);
+                Ok(self.state_json(&g))
             }
             "record.release" => {
-                let r = &t.recs[idx];
-                if r.state != RecordState::Done {
-                    return Err(wrong(r));
-                }
-                let dir = final_dir(&self.dir, &r.id);
-                if !own_child(&self.dir, &dir) || r.outcome.as_ref().map(|o| &o.dir) != Some(&dir) {
-                    return Err(err(
-                        ErrorCode::Internal,
-                        method,
-                        "storageUnavailable",
-                        "the finished recording is not where the host left it",
-                    ));
-                }
-                patch_manifest(&dir, "releasedAt", json!(utc_now())).map_err(|_| {
-                    err(
-                        ErrorCode::Internal,
-                        method,
-                        "storageUnavailable",
-                        "cannot update the manifest",
-                    )
-                })?;
-                let r = t.recs.remove(idx);
-                Ok(
-                    json!({"recordingId": r.id, "dir": dir, "manifest": dir.join("manifest.json"),
-                    "released": true}),
-                )
+                let rec_id = {
+                    let g = lock(&slot.inner);
+                    if g.state != RecordState::Done {
+                        return Err(err(
+                            ErrorCode::Conflict,
+                            method,
+                            "wrongState",
+                            &format!("recording is {}", g.state.as_str()),
+                        ));
+                    }
+                    let dir = final_dir(&self.dir, &g.id);
+                    if !own_child(&self.dir, &dir)
+                        || g.outcome.as_ref().map(|o| &o.dir) != Some(&dir)
+                    {
+                        return Err(err(
+                            ErrorCode::Internal,
+                            method,
+                            "storageUnavailable",
+                            "the finished recording is not where the host left it",
+                        ));
+                    }
+                    patch_manifest(&dir, "releasedAt", json!(utc_now())).map_err(|_| {
+                        err(
+                            ErrorCode::Internal,
+                            method,
+                            "storageUnavailable",
+                            "cannot update the manifest",
+                        )
+                    })?;
+                    g.id.clone()
+                };
+                let dir = final_dir(&self.dir, &rec_id);
+                let mut t = lock(&self.table);
+                t.slots.retain(|s| s.id != slot.id);
+                Ok(json!({
+                    "recordingId": rec_id,
+                    "dir": dir,
+                    "manifest": dir.join("manifest.json"),
+                    "released": true
+                }))
             }
             "record.discard" => {
-                let r = &t.recs[idx];
-                if !r.state.is_terminal() {
-                    return Err(wrong(r));
-                }
-                let dir = r
-                    .outcome
-                    .as_ref()
-                    .map(|o| o.dir.clone())
-                    .unwrap_or_else(|| r.handle.partial_dir.clone());
-                if !own_child(&self.dir, &dir) {
-                    return Err(err(
-                        ErrorCode::Internal,
-                        method,
-                        "storageUnavailable",
-                        "the recording is not where the host left it",
-                    ));
-                }
+                let (rec_id, dir) = {
+                    let g = lock(&slot.inner);
+                    if !g.state.is_terminal() {
+                        return Err(err(
+                            ErrorCode::Conflict,
+                            method,
+                            "wrongState",
+                            &format!("recording is {}", g.state.as_str()),
+                        ));
+                    }
+                    let dir = g
+                        .outcome
+                        .as_ref()
+                        .map(|o| o.dir.clone())
+                        .or_else(|| g.partial_dir.clone())
+                        .ok_or_else(|| not_found(method))?;
+                    if !own_child(&self.dir, &dir) {
+                        return Err(err(
+                            ErrorCode::Internal,
+                            method,
+                            "storageUnavailable",
+                            "the recording is not where the host left it",
+                        ));
+                    }
+                    (g.id.clone(), dir)
+                };
                 std::fs::remove_dir_all(&dir).map_err(|_| {
                     err(
                         ErrorCode::Internal,
@@ -849,8 +1266,9 @@ impl RecordHost {
                         "cannot delete the recording",
                     )
                 })?;
-                let r = t.recs.remove(idx);
-                Ok(json!({"recordingId": r.id, "discarded": true}))
+                let mut t = lock(&self.table);
+                t.slots.retain(|s| s.id != slot.id);
+                Ok(json!({"recordingId": rec_id, "discarded": true}))
             }
             _ => Err(RpcError::new(
                 ErrorCode::Unsupported,

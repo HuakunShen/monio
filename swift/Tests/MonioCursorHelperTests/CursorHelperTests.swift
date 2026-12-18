@@ -101,4 +101,87 @@ final class CursorHelperTests: XCTestCase {
       ]
     )
   }
+
+  func testHelloHandshakeAndAnnotationLifecycle() throws {
+    let legacyRouter = CursorRouter(backend: FakeCursorBackend())
+    let legacyHello = try sendJSON(legacyRouter, ["id": 1, "cmd": "hello"])
+    XCTAssertEqual(legacyHello["capabilities"] as? [String], ["cursor"])
+    let legacyDraw = try sendJSON(
+      legacyRouter,
+      [
+        "id": 2,
+        "cmd": "annotation.draw",
+        "annotationId": "a1",
+        "sessionId": "s1",
+        "layerId": "default",
+        "revision": 1,
+        "shape": "rectangle",
+        "geometry": ["x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2],
+      ]
+    )
+    XCTAssertEqual(legacyDraw["error"] as? String, "unsupported")
+
+    let router = CursorRouter(backend: FakeCursorBackend(), annotationBackend: FakeAnnotationBackend())
+    let hello = try sendJSON(router, ["id": 10, "cmd": "hello"])
+    XCTAssertEqual(hello["version"] as? Int, 2)
+    XCTAssertEqual(hello["capabilities"] as? [String], ["cursor", "annotation"])
+
+    let draw1 = try sendJSON(
+      router,
+      [
+        "id": 11,
+        "cmd": "annotation.draw",
+        "annotationId": "rect-1",
+        "sessionId": "s1",
+        "layerId": "agent",
+        "revision": 1,
+        "shape": "rectangle",
+        "geometry": ["x": 0.1, "y": 0.2, "w": 0.3, "h": 0.25],
+        "style": ["color": "#7EAFFF", "strokePt": 3, "opacity": 0.85],
+        "ttlMs": 5000,
+      ]
+    )
+    XCTAssertEqual(draw1["deliveryState"] as? String, "applied")
+    XCTAssertEqual(draw1["count"] as? Int, 1)
+
+    let draw2 = try sendJSON(
+      router,
+      [
+        "id": 12,
+        "cmd": "annotation.draw",
+        "annotationId": "arrow-2",
+        "sessionId": "s2",
+        "layerId": "agent",
+        "revision": 1,
+        "shape": "arrow",
+        "geometry": ["x1": 0.1, "y1": 0.1, "x2": 0.5, "y2": 0.5],
+      ]
+    )
+    XCTAssertEqual(draw2["count"] as? Int, 2)
+
+    let stale = try sendJSON(
+      router,
+      [
+        "id": 13,
+        "cmd": "annotation.update",
+        "annotationId": "rect-1",
+        "sessionId": "s1",
+        "layerId": "agent",
+        "revision": 1,
+        "shape": "rectangle",
+        "geometry": ["x": 0.2, "y": 0.2, "w": 0.2, "h": 0.2],
+      ]
+    )
+    XCTAssertEqual(stale["deliveryState"] as? String, "ignoredStale")
+
+    let clearS1 = try sendJSON(router, ["id": 14, "cmd": "annotation.clear", "sessionId": "s1"])
+    XCTAssertEqual(clearS1["cleared"] as? Int, 1)
+
+    let stS2 = try sendJSON(router, ["id": 15, "cmd": "annotation.state", "sessionId": "s2"])
+    XCTAssertEqual(stS2["count"] as? Int, 1)
+    XCTAssertEqual(stS2["panelVisible"] as? Bool, true)
+
+    let clearAll = try sendJSON(router, ["id": 16, "cmd": "annotation.clearAll"])
+    XCTAssertEqual(clearAll["cleared"] as? Int, 1)
+  }
 }

@@ -374,6 +374,7 @@ impl RecordLimits {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordSpec {
+    pub recording_id: Option<String>,
     pub target_id: String,
     /// `display` or `window` (the approved target's kind; empty when there is no video).
     pub target_kind: String,
@@ -411,6 +412,25 @@ pub trait RecorderProvider: Send {
     fn state(&mut self, h: &RecorderHandle) -> RecordState;
 }
 
+/// Per-job handle for a concurrent recording backend (no shared lock held across IPC/disk work).
+pub trait RecordJobHandle: Send + Sync {
+    fn pause(&self) -> Result<(), RecordError>;
+    fn resume(&self) -> Result<(), RecordError>;
+    fn stop(&self) -> Result<RecordOutcome, RecordError>;
+    fn state(&self) -> RecordState;
+}
+
+/// Concurrent recording provider factory/worker endpoint. Only `RecordHost::start_recording` invokes `begin`.
+pub trait ConcurrentRecordBackend: Send + Sync {
+    fn max_concurrency(&self) -> u32 {
+        1
+    }
+    fn begin(
+        &self,
+        spec: RecordSpec,
+    ) -> Result<(String, PathBuf, Arc<dyn RecordJobHandle>), RecordError>;
+}
+
 // ---------------------------------------------------------------- indicator
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -422,11 +442,31 @@ pub enum IndicatorEvent {
     Ended,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndicatorUpdate {
+    pub recording_id: String,
+    pub owner: String,
+    pub event: IndicatorEvent,
+    pub seq: u64,
+    pub video: bool,
+    pub system_audio: bool,
+    pub mic: bool,
+}
+
 pub type IndicatorHook = Arc<dyn Fn(IndicatorEvent) + Send + Sync>;
+pub type IndicatorDetailHook = Arc<dyn Fn(&IndicatorUpdate) + Send + Sync>;
 
 /// Fail closed: a panic in the hook becomes `Err(IndicatorFailed)`; the caller must stop the recording.
 pub fn emit_indicator(hook: &IndicatorHook, ev: IndicatorEvent) -> Result<(), RecordError> {
     catch_unwind(AssertUnwindSafe(|| hook(ev))).map_err(|_| RecordError::IndicatorFailed)
+}
+
+/// Fail closed detailed indicator emission carrying `recording_id`, owner, tracks, and `seq`.
+pub fn emit_indicator_detail(
+    hook: &IndicatorDetailHook,
+    update: &IndicatorUpdate,
+) -> Result<(), RecordError> {
+    catch_unwind(AssertUnwindSafe(|| hook(update))).map_err(|_| RecordError::IndicatorFailed)
 }
 
 /// `emit_indicator`, and on failure stop the recording before returning the error.
@@ -1146,6 +1186,7 @@ mod tests {
 
     fn spec(dir: &Path, secs: u64) -> RecordSpec {
         RecordSpec {
+            recording_id: None,
             target_id: "t1".into(),
             target_kind: "window".into(),
             video: true,

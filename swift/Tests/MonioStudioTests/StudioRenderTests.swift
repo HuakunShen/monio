@@ -1,5 +1,7 @@
 import AppKit
+import MonioDesignKit
 import MonioPicker
+import SwiftUI
 import XCTest
 
 @testable import MonioStudio
@@ -109,5 +111,43 @@ final class RenderNewPagesTests: XCTestCase {
 
   func testMCPPage() throws {
     try renderBoth(StudioState(page: .mcp, recordLaunch: false, host: rig.model), "mcp")
+  }
+
+  func testAnnotationPlaygroundLightAndDark() throws {
+    let model = AnnotationPlaygroundModel()
+    model.ttlSeconds = 8
+    let app = NSApplication.shared
+    let previousAppearance = app.appearance
+    defer { app.appearance = previousAppearance }
+    let size = NSSize(width: 780, height: 640)
+    for dark in [false, true] {
+      let path = out.appendingPathComponent("annotation-playground-\(dark ? "dark" : "light").png").path
+      let window = NSWindow(
+        contentRect: NSRect(origin: .zero, size: size),
+        styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+      let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+      window.appearance = appearance
+      app.appearance = appearance
+      let hosting = NSHostingView(
+        rootView: AnnotationPlaygroundPage(model: model)
+          .background(Color(nsColor: .windowBackgroundColor))
+          .preferredColorScheme(dark ? .dark : .light))
+      hosting.frame = NSRect(origin: .zero, size: size)
+      window.contentView = hosting
+      hosting.layoutSubtreeIfNeeded()
+      RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+      hosting.layoutSubtreeIfNeeded()
+      let rep = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+      hosting.cacheDisplay(in: hosting.bounds, to: rep)
+      let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+      try data.write(to: URL(fileURLWithPath: path))
+      XCTAssertTrue(try nonblank(path), "annotation playground \(dark ? "dark" : "light") is blank")
+      if let exportDir = ProcessInfo.processInfo.environment["MONIO_PLAYGROUND_EXPORT_DIR"] {
+        try FileManager.default.createDirectory(atPath: exportDir, withIntermediateDirectories: true)
+        let exportPath = URL(fileURLWithPath: exportDir)
+          .appendingPathComponent("11-annotation-playground-\(dark ? "dark" : "light").png").path
+        try data.write(to: URL(fileURLWithPath: exportPath))
+      }
+    }
   }
 }

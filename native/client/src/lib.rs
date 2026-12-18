@@ -6,11 +6,14 @@ pub mod handle;
 pub mod inputhook;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod runtime;
+pub mod snapshot;
 mod transport;
 use monio_native_core::error::RpcError;
 use monio_native_core::protocol::*;
 use monio_native_core::wire;
 use serde_json::{Value, json};
+pub use snapshot::{SnapshotChannel, SnapshotPayload};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,6 +62,7 @@ pub fn host_restarted_error(stage: &str) -> ClientError {
 pub struct Client {
     sock: std::path::PathBuf,
     stream: Stream,
+    token: String,
     next: u64,
     pub hello: HelloResult,
     /// The host process this client is pinned to (`hostId`, or `hostEpoch` from a pre-0.2 host).
@@ -98,6 +102,7 @@ impl Client {
         let mut c = Client {
             sock: sock.to_path_buf(),
             stream,
+            token: token.to_string(),
             next: 1,
             hello: HelloResult {
                 major: 0,
@@ -192,6 +197,11 @@ impl Client {
     /// The host process this client is pinned to (random per host start).
     pub fn host_id(&self) -> &str {
         &self.host_id
+    }
+
+    /// Session authentication token held by this client (for bound data-channel proofs).
+    pub fn token(&self) -> &str {
+        &self.token
     }
 
     /// The host's own protocol version (major, minor); a pre-0.2 host reports only the negotiated one.
@@ -317,6 +327,41 @@ impl Client {
         let max = t["maxFrameBytes"].as_u64().unwrap_or(0) as usize;
         DataChannel::attach(&self.sock, &ticket, max)
     }
+    /// Two-stage high-resolution snapshot (`display.snapshot` -> bound binary channel).
+    pub fn snapshot(&mut self, params: Value) -> Result<SnapshotPayload, ClientError> {
+        let meta = self.call("display.snapshot", params)?;
+        let snapshot_id = meta["snapshotId"]
+            .as_str()
+            .ok_or_else(|| ClientError::Protocol("missing snapshotId".into()))?;
+        let ticket = meta["ticket"]
+            .as_str()
+            .ok_or_else(|| ClientError::Protocol("missing snapshot ticket".into()))?;
+        let attach_ms = meta["attachWithinMs"].as_u64().unwrap_or(5_000);
+        let ch = self.attach_snapshot(snapshot_id, ticket)?;
+        ch.read(attach_ms.max(5_000))
+    }
+
+    /// Attach to a staged snapshot ticket using this client's token proof.
+    pub fn attach_snapshot(
+        &self,
+        snapshot_id: &str,
+        ticket: &str,
+    ) -> Result<SnapshotChannel, ClientError> {
+        let holder_proof =
+            monio_native_core::protocol::proof(&self.token, "snapshot", &[snapshot_id, ticket]);
+        SnapshotChannel::attach_with_proof(&self.sock, snapshot_id, ticket, &holder_proof)
+    }
+
+    /// Attach to a staged snapshot ticket with an explicit proof (for security tests).
+    pub fn attach_snapshot_with_proof(
+        &self,
+        snapshot_id: &str,
+        ticket: &str,
+        holder_proof: &str,
+    ) -> Result<SnapshotChannel, ClientError> {
+        SnapshotChannel::attach_with_proof(&self.sock, snapshot_id, ticket, holder_proof)
+    }
+
     pub fn stop(&mut self) -> Result<Value, ClientError> {
         self.call("session.stop", json!({}))
     }

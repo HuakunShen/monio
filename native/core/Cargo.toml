@@ -25,6 +25,7 @@ input-inject = []
 # PARITY gaps (default off): menu (G6), cursor (G8), encode (G16), scroll-capture (G17), obs (P7).
 menu = []
 cursor = []
+annotation = []
 encode = []
 scroll-capture = []
 obs = []

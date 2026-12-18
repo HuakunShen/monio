@@ -37,6 +37,7 @@ const ROWS: &[(&str, Option<&str>)] = &[
     ("scroll-capture", Some("scroll.capture")),
     ("obs", Some("obs.status")),
     ("cursor", Some("cursor.state")),
+    ("annotation", Some("annotation.clear")),
     ("mcp", None),
 ];
 
@@ -57,6 +58,7 @@ fn compiled(id: &str) -> bool {
         "scroll-capture" => cfg!(feature = "scroll-capture"),
         "obs" => cfg!(feature = "obs"),
         "cursor" => cfg!(feature = "cursor"),
+        "annotation" => cfg!(feature = "annotation"),
         // Registry groups this build does not implement at all (no cargo feature yet).
         "audio-mic" | "audio-playback" | "camera" | "input-observe" | "trajectory" | "record"
         | "mcp" => false,
@@ -99,7 +101,8 @@ fn probe_params(method: &str, target: &str) -> Value {
         | "display.list"
         | "encode.capabilities"
         | "obs.status"
-        | "cursor.state" => json!({}),
+        | "cursor.state"
+        | "annotation.clear" => json!({}),
         "input.act" => json!({"op": "click", "target": target, "x": 1, "y": 1}),
         "action.commit" => {
             json!({"opId": "s04-probe", "target": target, "color": "blue", "generation": 1})
@@ -122,6 +125,7 @@ fn success_key(method: &str) -> &'static str {
         "scroll.capture" => "dataB64",
         "obs.status" => "publications",
         "cursor.state" => "visible",
+        "annotation.clear" => "cleared",
         other => panic!("no success key for {other}"),
     }
 }

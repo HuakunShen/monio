@@ -33,6 +33,7 @@ pub const CAPABILITIES: &[&str] = &[
     "screen.scroll",
     "obs.publish",
     "cursor.control",
+    "screen.annotate",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

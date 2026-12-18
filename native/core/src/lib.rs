@@ -8,6 +8,8 @@
 // RpcError is intentionally a rich, flat struct; error paths are cold.
 #![allow(clippy::result_large_err)]
 
+#[cfg(feature = "annotation")]
+pub mod annotation;
 #[cfg(feature = "audio")]
 pub mod audio;
 pub mod capture;

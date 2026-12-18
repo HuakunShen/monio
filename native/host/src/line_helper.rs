@@ -33,11 +33,15 @@ pub struct LineHelper {
 
 impl LineHelper {
     pub fn spawn(path: &Path, stage: &'static str) -> std::io::Result<Self> {
-        let mut child = Command::new(path)
+        let child = Command::new(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
+        Self::from_child(child, stage)
+    }
+
+    pub fn from_child(mut child: Child, stage: &'static str) -> std::io::Result<Self> {
         let stdin = child
             .stdin
             .take()
@@ -479,6 +483,9 @@ mod display {
     impl HelperDisplay {
         pub fn spawn(path: &Path) -> std::io::Result<Self> {
             LineHelper::spawn(path, "display.capture").map(Self)
+        }
+        pub fn spawn_v2(path: &Path) -> std::io::Result<crate::display_transport::HelperDisplayV2> {
+            crate::display_transport::HelperDisplayV2::spawn(path)
         }
     }
     impl DisplayProvider for HelperDisplay {

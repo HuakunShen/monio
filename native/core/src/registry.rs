@@ -119,7 +119,13 @@ pub const GROUPS: &[Group] = &[
     // display (G7): screenshot of a whole display or a region. Distinct from `screen.read` (frames of an approved
     // window). Risk `read`; the host additionally requires a per-session display approval (`display.pick`).
     g("display", &["screen.display.read"], Some("display"), "read")
-        .methods(&["display.list", "display.pick", "display.capture"])
+        .methods(&[
+            "display.list",
+            "display.pick",
+            "display.capture",
+            "display.snapshot",
+            "display.snapshotRelease",
+        ])
         .tools(&[
             "monio_list_displays",
             "monio_screenshot_display",
@@ -172,6 +178,19 @@ pub const GROUPS: &[Group] = &[
             "monio_cursor_click",
             "monio_cursor_hide",
         ]),
+    g(
+        "annotation",
+        &["screen.annotate"],
+        Some("annotation"),
+        "act",
+    )
+    .methods(&[
+        "annotation.draw",
+        "annotation.update",
+        "annotation.remove",
+        "annotation.clear",
+        "annotation.pointer",
+    ]),
     g("mcp", &[], None, "none"),
 ];
 
@@ -357,7 +376,13 @@ mod tests {
         assert_eq!(d.risk, "read");
         assert_eq!(
             d.rpc_methods.to_vec(),
-            vec!["display.list", "display.pick", "display.capture"]
+            vec![
+                "display.list",
+                "display.pick",
+                "display.capture",
+                "display.snapshot",
+                "display.snapshotRelease"
+            ]
         );
         assert_eq!(
             d.mcp_tools.to_vec(),

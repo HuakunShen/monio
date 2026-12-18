@@ -40,6 +40,7 @@ input-inject = ["monio-native-core/input-inject", "dep:monio"]
 # G6/G8/G16/G17/OBS opt-in groups (all off by default so cua/minimal embeds pay zero size cost).
 menu = ["monio-native-core/menu"]
 cursor = ["monio-native-core/cursor"]
+annotation = ["monio-native-core/annotation"]
 encode = ["monio-native-core/encode"]
 scroll-capture = ["monio-native-core/scroll-capture"]
 obs = ["monio-native-core/obs", "dep:monio-native-obs"]
