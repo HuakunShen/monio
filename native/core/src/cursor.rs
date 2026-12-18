@@ -147,6 +147,9 @@ pub trait CursorProvider: Send + Sync {
     ) -> Result<CursorState, RpcError>;
     fn hide(&self) -> Result<CursorState, RpcError>;
     fn state(&self) -> Result<CursorState, RpcError>;
+    fn set_appearance(&self, _appearance: CursorAppearance) -> Result<(), RpcError> {
+        Ok(())
+    }
     fn is_simulated(&self) -> bool {
         false
     }
@@ -284,6 +287,16 @@ impl CursorProvider for SyntheticCursor {
 
     fn state(&self) -> Result<CursorState, RpcError> {
         Ok(self.state.lock().unwrap_or_else(|p| p.into_inner()).clone())
+    }
+
+    fn set_appearance(&self, appearance: CursorAppearance) -> Result<(), RpcError> {
+        appearance.validate().map_err(|mut e| {
+            e.stage = "cursor.appearance".into();
+            e
+        })?;
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.appearance = appearance;
+        Ok(())
     }
 }
 

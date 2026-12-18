@@ -74,14 +74,18 @@ need "$IH/debug/monio-host" "CGEventTapCreate" "host --features input-hook,input
 need "$IH/debug/monio-host" "IsSecureEventInputEnabled" "host --features input-hook,input-inject (secure-input probe)"
 # G6/G8/G16/G17/OBS groups (all off by default): neither --no-default-features nor default host may contain them;
 # a host built with all 5 features must contain each group's markers (positive control).
-NEWGROUPS='HelperMenu|SyntheticMenu|CursorHost|SyntheticCursor|EncodeHost|HelperEncoder|SyntheticEncoder|ScrollCaptureHost|SyntheticScrollCapture|ObsHost|ObsBridge'
+NEWGROUPS='HelperMenu|SyntheticMenu|CursorHost|HelperCursor|SyntheticCursor|EncodeHost|HelperEncoder|SyntheticEncoder|ScrollCaptureHost|SyntheticScrollCapture|ObsHost|ObsBridge'
 NG="$BUILD_ROOT/monio-profile-newgroups"
 CARGO_TARGET_DIR="$NG" cargo build -q --manifest-path "$ROOT/native/Cargo.toml" -p monio-native-host --features menu,cursor,encode,scroll-capture,obs --bin monio-host
 deny "$CUT/release/monio-host" "$NEWGROUPS" "host --no-default-features (no menu/cursor/encode/scroll-capture/obs)"
 deny "$FULL/debug/monio-host" "$NEWGROUPS" "host default features (no menu/cursor/encode/scroll-capture/obs)"
-for mk in HelperMenu CursorHost EncodeHost ScrollCaptureHost ObsHost ObsBridge; do
+for mk in HelperMenu CursorHost HelperCursor EncodeHost ScrollCaptureHost ObsHost ObsBridge; do
   need "$NG/debug/monio-host" "$mk" "host --features menu,cursor,encode,scroll-capture,obs ($mk)"
 done
+if [ -f "$SB/debug/monio-cursor-helper" ]; then
+  need "$SB/debug/monio-cursor-helper" "MonioAgentCursor" "monio-cursor-helper (agent cursor)"
+  deny "$SB/debug/monio-cursor-helper" "$ACT|CGWindowListCopyWindowInfo|AXUIElementCopyAttributeValue|AVAssetWriter" "monio-cursor-helper (overlay only)"
+fi
 need "$FULL/debug/monio-host" "HelperWindows" "host default features (window)"
 need "$FULL/debug/monio-host" "HelperInput" "host default features (input-control)"
 need "$SB/debug/monio-window-helper" "CGWindowListCopyWindowInfo" "monio-window-helper"

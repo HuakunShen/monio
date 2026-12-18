@@ -57,6 +57,7 @@ if [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>&1; then
     step "swift build encode helper" swift build --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" --product monio-encode-helper
     if [ -f "$ENCODE_HELPER" ]; then export MONIO_ENCODE_HELPER="$ENCODE_HELPER"; fi
   fi
+  step "swift build cursor helper" swift build --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" --product monio-cursor-helper
 fi
 echo "gate: MONIO_RECORD_HELPER=${MONIO_RECORD_HELPER:-unset} MONIO_ENCODE_HELPER=${MONIO_ENCODE_HELPER:-unset}"
 
@@ -65,7 +66,7 @@ FEAT_HOST="${GATE}-feat/debug/monio-host"
 if [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>&1; then
   step "swift studio & helper tests" env MONIO_HOST_BIN="$FEAT_HOST" TMPDIR="$TMPDIR" \
     swift test --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" \
-    --filter "MonioStudioTests|MonioRecordManifestTests|MonioRecorderTests|MonioMenuHelperTests|MonioEncodeHelperTests"
+    --filter "MonioStudioTests|MonioRecordManifestTests|MonioRecorderTests|MonioMenuHelperTests|MonioEncodeHelperTests|MonioCursorHelperTests"
 fi
 
 # Only ORPHANS (parent pid 1) that were not there before count as leaks: hosts that another session or lane

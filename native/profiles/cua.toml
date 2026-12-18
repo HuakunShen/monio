@@ -11,11 +11,11 @@ deny_plist_keys = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription", "
 # A host built with these features must refuse these capabilities even when --grant passes them.
 refused_capabilities = ["audio.system"]
 # R6 trim proof (profile-check.sh): no record, display or editor code in the shipped Swift products or the cua release host.
-trim_absent = ["AVAssetWriter", "MovieWriter", "MonioRecordHelper", "MonioRecorder", "MonioRecordManifest", "SCScreenshotManager", "MonioDisplayHelper", "DisplayCore", "MonioEditorCore", "MonioEditorRender", "MonioMenuHelper", "MonioEncodeHelper"]
+trim_absent = ["AVAssetWriter", "MovieWriter", "MonioRecordHelper", "MonioRecorder", "MonioRecordManifest", "SCScreenshotManager", "MonioDisplayHelper", "DisplayCore", "MonioEditorCore", "MonioEditorRender", "MonioMenuHelper", "MonioEncodeHelper", "MonioCursorHelper"]
 # Swift-only binary names excluded from shipped CUA Swift products (G12 permissions_guide static metadata keeps helper names in monio-host alongside RPC method names).
-trim_swift_absent = ["monio-record-helper", "monio-display-helper", "monio-menu-helper", "monio-encode-helper"]
+trim_swift_absent = ["monio-record-helper", "monio-display-helper", "monio-menu-helper", "monio-encode-helper", "monio-cursor-helper"]
 # Host only (release monio-host without features): recorder/display/new-group providers and the input hook/inject library.
-trim_host_absent = ["HelperRecorder", "SyntheticRecorder", "HelperDisplay", "SyntheticDisplays", "InputHookHost", "SyntheticInputHook", "SyntheticInputInject", "MacInputHook", "MacInputInject", "CGEventTapCreate", "CGPreflightListenEventAccess", "IsSecureEventInputEnabled", "HelperMenu", "SyntheticMenu", "CursorHost", "SyntheticCursor", "EncodeHost", "HelperEncoder", "SyntheticEncoder", "ScrollCaptureHost", "SyntheticScrollCapture", "ObsHost", "ObsBridge"]
+trim_host_absent = ["HelperRecorder", "SyntheticRecorder", "HelperDisplay", "SyntheticDisplays", "InputHookHost", "SyntheticInputHook", "SyntheticInputInject", "MacInputHook", "MacInputInject", "CGEventTapCreate", "CGPreflightListenEventAccess", "IsSecureEventInputEnabled", "HelperMenu", "SyntheticMenu", "CursorHost", "HelperCursor", "SyntheticCursor", "EncodeHost", "HelperEncoder", "SyntheticEncoder", "ScrollCaptureHost", "SyntheticScrollCapture", "ObsHost", "ObsBridge"]
 # Built but not shipped in cua: they carry their own record/display code, but never editor code.
 trim_helpers = ["monio-record-helper", "monio-display-helper"]
 trim_helpers_absent = ["MonioEditorCore", "MonioEditorRender"]

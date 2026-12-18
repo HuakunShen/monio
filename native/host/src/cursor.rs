@@ -1,16 +1,268 @@
 //! Group `cursor` host side (G8 Agent Cursor Overlay): tracks exclusive session ownership while
 //! visible (`busy` + `alreadyActive`), auto-hides on session stop or host shutdown, and dispatches
-//! `cursor.show`, `cursor.move`, `cursor.click`, `cursor.hide`, `cursor.state`.
+//! `cursor.show`, `cursor.move`, `cursor.click`, `cursor.hide`, `cursor.state` (as well as
+//! best-effort automatic cursor animation during `input.act`).
+use crate::line_helper::LineHelper;
 use monio_native_core::cursor::{
     CursorAppearance, CursorProvider, CursorState, CursorStyle, validate_coord,
 };
 use monio_native_core::error::{ErrorCode, RpcError};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// REAL macOS AppKit agent cursor overlay backed lazily by `monio-cursor-helper`.
+/// Never spawns the AppKit helper process until a visible command (`show`/`move`/`click`/`appearance`) runs.
+pub struct HelperCursor {
+    helper_path: PathBuf,
+    helper: Mutex<Option<LineHelper>>,
+    timeout: Duration,
+}
+
+impl HelperCursor {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self::with_timeout(path, DEFAULT_TIMEOUT)
+    }
+
+    pub fn with_timeout(path: impl Into<PathBuf>, timeout: Duration) -> Self {
+        Self {
+            helper_path: path.into(),
+            helper: Mutex::new(None),
+            timeout,
+        }
+    }
+
+    pub fn helper_path(&self) -> &Path {
+        &self.helper_path
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.helper
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+
+    fn call_loaded(&self, stage: &'static str, cmd: &str, args: Value) -> Result<Value, RpcError> {
+        let mut guard = self.helper.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            let h = LineHelper::spawn(&self.helper_path, "cursor").map_err(|e| {
+                RpcError::new(
+                    ErrorCode::Unsupported,
+                    stage,
+                    format!("failed to spawn cursor helper: {e}"),
+                )
+                .reason("backendUnavailable")
+            })?;
+            *guard = Some(h);
+        }
+        let res = guard
+            .as_ref()
+            .expect("cursor helper initialized")
+            .call(cmd, args, self.timeout);
+        match res {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                if err.reason.as_deref() == Some("backendUnavailable") {
+                    *guard = None;
+                }
+                let mut err = err;
+                err.stage = stage.into();
+                Err(err)
+            }
+        }
+    }
+
+    fn call_if_running(
+        &self,
+        stage: &'static str,
+        cmd: &str,
+        args: Value,
+    ) -> Result<Option<Value>, RpcError> {
+        let mut guard = self.helper.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(h) = guard.as_ref() else {
+            return Ok(None);
+        };
+        match h.call(cmd, args, self.timeout) {
+            Ok(v) => Ok(Some(v)),
+            Err(err) => {
+                if err.reason.as_deref() == Some("backendUnavailable") {
+                    *guard = None;
+                    return Ok(None);
+                }
+                let mut err = err;
+                err.stage = stage.into();
+                Err(err)
+            }
+        }
+    }
+}
+
+fn hidden_native_state() -> CursorState {
+    CursorState {
+        visible: false,
+        x: 0.0,
+        y: 0.0,
+        style: CursorStyle::default(),
+        appearance: CursorAppearance::default(),
+        click_count: 0,
+        owner_session: None,
+        simulated: false,
+    }
+}
+
+fn parse_cursor_state(v: &Value, stage: &str) -> Result<CursorState, RpcError> {
+    let visible = v
+        .get("visible")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| bad_params(stage, "missing `visible` in cursor helper reply"))?;
+    let x = v.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+    let y = v.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+    let style = match v.get("style").and_then(Value::as_str) {
+        Some(s) => CursorStyle::parse(s).unwrap_or_default(),
+        None => CursorStyle::default(),
+    };
+    let appearance: CursorAppearance = v
+        .get("appearance")
+        .filter(|a| a.is_object())
+        .and_then(|a| serde_json::from_value(a.clone()).ok())
+        .unwrap_or_default();
+    let click_count = v.get("clickCount").and_then(Value::as_u64).unwrap_or(0);
+    Ok(CursorState {
+        visible,
+        x,
+        y,
+        style,
+        appearance,
+        click_count,
+        owner_session: None,
+        simulated: false,
+    })
+}
+
+impl CursorProvider for HelperCursor {
+    fn is_simulated(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &'static str {
+        "appkit-overlay"
+    }
+
+    fn show(
+        &self,
+        x: f64,
+        y: f64,
+        style: Option<CursorStyle>,
+        appearance: Option<CursorAppearance>,
+    ) -> Result<CursorState, RpcError> {
+        const STAGE: &str = "cursor.show";
+        validate_coord(x, "x", STAGE)?;
+        validate_coord(y, "y", STAGE)?;
+        if let Some(ref app) = appearance {
+            app.validate().map_err(|mut e| {
+                e.stage = STAGE.into();
+                e
+            })?;
+        }
+        let v = self.call_loaded(
+            STAGE,
+            "show",
+            json!({
+                "x": x,
+                "y": y,
+                "style": style.map(CursorStyle::as_str),
+                "appearance": appearance,
+            }),
+        )?;
+        parse_cursor_state(&v, STAGE)
+    }
+
+    fn move_to(
+        &self,
+        x: f64,
+        y: f64,
+        duration_ms: Option<u64>,
+        style: Option<CursorStyle>,
+    ) -> Result<CursorState, RpcError> {
+        const STAGE: &str = "cursor.move";
+        validate_coord(x, "x", STAGE)?;
+        validate_coord(y, "y", STAGE)?;
+        let v = self.call_loaded(
+            STAGE,
+            "move",
+            json!({
+                "x": x,
+                "y": y,
+                "durationMs": duration_ms,
+                "style": style.map(CursorStyle::as_str),
+            }),
+        )?;
+        parse_cursor_state(&v, STAGE)
+    }
+
+    fn click(
+        &self,
+        x: Option<f64>,
+        y: Option<f64>,
+        style: Option<CursorStyle>,
+    ) -> Result<CursorState, RpcError> {
+        const STAGE: &str = "cursor.click";
+        if let (Some(nx), Some(ny)) = (x, y) {
+            validate_coord(nx, "x", STAGE)?;
+            validate_coord(ny, "y", STAGE)?;
+        } else if x.is_some() || y.is_some() {
+            return Err(bad_params(
+                STAGE,
+                "`x` and `y` must both be provided or both omitted",
+            ));
+        }
+        let v = self.call_loaded(
+            STAGE,
+            "click",
+            json!({
+                "x": x,
+                "y": y,
+                "style": style.map(CursorStyle::as_str),
+            }),
+        )?;
+        parse_cursor_state(&v, STAGE)
+    }
+
+    fn hide(&self) -> Result<CursorState, RpcError> {
+        const STAGE: &str = "cursor.hide";
+        match self.call_if_running(STAGE, "hide", json!({}))? {
+            Some(v) => parse_cursor_state(&v, STAGE),
+            None => Ok(hidden_native_state()),
+        }
+    }
+
+    fn state(&self) -> Result<CursorState, RpcError> {
+        const STAGE: &str = "cursor.state";
+        match self.call_if_running(STAGE, "state", json!({}))? {
+            Some(v) => parse_cursor_state(&v, STAGE),
+            None => Ok(hidden_native_state()),
+        }
+    }
+
+    fn set_appearance(&self, appearance: CursorAppearance) -> Result<(), RpcError> {
+        const STAGE: &str = "cursor.appearance";
+        appearance.validate().map_err(|mut e| {
+            e.stage = STAGE.into();
+            e
+        })?;
+        let _ = self.call_loaded(STAGE, "appearance", json!({ "appearance": appearance }))?;
+        Ok(())
+    }
+}
 
 pub struct CursorHost {
     provider: Option<Arc<dyn CursorProvider>>,
     owner: Mutex<Option<String>>,
+    auto_cursor: bool,
 }
 
 fn bad_params(stage: &str, msg: impl Into<String>) -> RpcError {
@@ -19,9 +271,14 @@ fn bad_params(stage: &str, msg: impl Into<String>) -> RpcError {
 
 impl CursorHost {
     pub fn new(provider: Option<Arc<dyn CursorProvider>>) -> Self {
+        Self::new_with_auto(provider, false)
+    }
+
+    pub fn new_with_auto(provider: Option<Arc<dyn CursorProvider>>, auto_cursor: bool) -> Self {
         Self {
             provider,
             owner: Mutex::new(None),
+            auto_cursor,
         }
     }
 
@@ -182,6 +439,63 @@ impl CursorHost {
             && let Some(prov) = &self.provider
         {
             let _ = prov.hide();
+        }
+    }
+
+    /// Best-effort automatic visual cursor update during `input.act` (computer use).
+    /// Respects another session's active lock and never fails the caller's input action.
+    pub fn auto_show_for_input(
+        &self,
+        session_id: &str,
+        op: &str,
+        x: f64,
+        y: f64,
+        to: Option<(f64, f64)>,
+    ) {
+        if !self.auto_cursor || !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let Some(prov) = &self.provider else {
+            return;
+        };
+        let mut owner = self.owner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cur) = owner.as_deref()
+            && cur != session_id
+        {
+            return;
+        }
+        let (color, label) = match op {
+            "click" => ("7EAFFF", "Clicking"),
+            "drag" => ("7EAFFF", "Dragging"),
+            "scroll" => ("35C7C7", "Scrolling"),
+            "type" | "set_value" | "key" => ("B58AFF", "Typing"),
+            _ => ("FF7246", "Working"),
+        };
+        let _ = prov.set_appearance(CursorAppearance {
+            color: Some(color.into()),
+            label: Some(label.into()),
+            glyph: None,
+            animation: None,
+        });
+        let st = match op {
+            "click" => prov.click(Some(x), Some(y), None),
+            "drag" => {
+                let first = prov.move_to(x, y, None, None);
+                if let Some((tx, ty)) = to
+                    && tx.is_finite()
+                    && ty.is_finite()
+                {
+                    prov.move_to(tx, ty, None, None)
+                } else {
+                    first
+                }
+            }
+            _ => prov.move_to(x, y, None, None),
+        };
+        if let Ok(state) = st
+            && state.visible
+        {
+            *owner = Some(session_id.to_string());
         }
     }
 
@@ -486,5 +800,39 @@ mod tests {
 
         let e = h.dispatch("s1", "cursor.unknown", &json!({})).unwrap_err();
         assert_eq!(e.code, ErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn auto_show_updates_cursor_when_enabled() {
+        let h = CursorHost::new_with_auto(Some(Arc::new(SyntheticCursor::new())), true);
+        h.auto_show_for_input("s1", "click", 220.0, 330.0, None);
+        let st = h.cursor_state().unwrap();
+        assert!(st.visible);
+        assert_eq!((st.x, st.y), (220.0, 330.0));
+        assert_eq!(st.click_count, 1);
+        assert_eq!(st.appearance.color.as_deref(), Some("7EAFFF"));
+        assert_eq!(st.appearance.label.as_deref(), Some("Clicking"));
+        assert_eq!(st.owner_session.as_deref(), Some("s1"));
+
+        h.auto_show_for_input("s1", "drag", 10.0, 20.0, Some((150.0, 250.0)));
+        let st = h.cursor_state().unwrap();
+        assert_eq!((st.x, st.y), (150.0, 250.0));
+        assert_eq!(st.appearance.label.as_deref(), Some("Dragging"));
+    }
+
+    #[test]
+    fn auto_show_is_noop_when_disabled_and_respects_other_session_lock() {
+        let disabled = CursorHost::new(Some(Arc::new(SyntheticCursor::new())));
+        disabled.auto_show_for_input("s1", "click", 10.0, 20.0, None);
+        let st = disabled.cursor_state().unwrap();
+        assert!(!st.visible);
+        assert_eq!(st.click_count, 0);
+
+        let locked = CursorHost::new_with_auto(Some(Arc::new(SyntheticCursor::new())), true);
+        locked.cursor_show("s1", 40.0, 50.0, None, None).unwrap();
+        locked.auto_show_for_input("s2", "click", 300.0, 400.0, None);
+        let st = locked.cursor_state().unwrap();
+        assert_eq!((st.x, st.y), (40.0, 50.0));
+        assert_eq!(st.owner_session.as_deref(), Some("s1"));
     }
 }

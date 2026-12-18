@@ -72,6 +72,9 @@ fn main() {
     let mut input_helper: Option<String> = None;
     let mut display_helper: Option<String> = None;
     let mut menu_helper: Option<String> = None;
+    let mut cursor_helper: Option<String> = None;
+    let mut auto_cursor = false;
+    let mut no_auto_cursor = false;
     let mut encode_helper: Option<String> = None;
     let mut enable_obs = false;
     #[allow(unused_mut, unused_variables)]
@@ -195,6 +198,27 @@ fn main() {
                     std::process::exit(2);
                 }
                 menu_helper = a.next();
+            }
+            "--cursor-helper" => {
+                if !cfg!(feature = "cursor") {
+                    eprintln!("--cursor-helper: group cursor is not compiled into this host");
+                    std::process::exit(2);
+                }
+                cursor_helper = a.next();
+            }
+            "--auto-cursor" => {
+                if !cfg!(feature = "cursor") {
+                    eprintln!("--auto-cursor: group cursor is not compiled into this host");
+                    std::process::exit(2);
+                }
+                auto_cursor = true;
+            }
+            "--no-auto-cursor" => {
+                if !cfg!(feature = "cursor") {
+                    eprintln!("--no-auto-cursor: group cursor is not compiled into this host");
+                    std::process::exit(2);
+                }
+                no_auto_cursor = true;
             }
             "--encode-helper" => {
                 if !cfg!(feature = "encode") {
@@ -444,11 +468,31 @@ fn main() {
     #[cfg(feature = "cursor")]
     {
         use monio_native_core::cursor::{CursorProvider, SyntheticCursor};
-        desktop.cursor = if synthetic {
-            Some(std::sync::Arc::new(SyntheticCursor::new()) as std::sync::Arc<dyn CursorProvider>)
+        if synthetic {
+            desktop.cursor =
+                Some(std::sync::Arc::new(SyntheticCursor::new())
+                    as std::sync::Arc<dyn CursorProvider>);
+            desktop.auto_cursor = auto_cursor && !no_auto_cursor;
+        } else if let Some(p) = &cursor_helper {
+            if !std::path::Path::new(p).is_file() {
+                eprintln!("cannot find cursor helper {p}");
+                std::process::exit(3);
+            }
+            desktop.cursor = Some(
+                std::sync::Arc::new(monio_native_host::cursor::HelperCursor::new(p))
+                    as std::sync::Arc<dyn CursorProvider>,
+            );
+            desktop.auto_cursor = !no_auto_cursor;
+        } else if let Some(p) = discover_cursor_helper(input_helper.as_deref()) {
+            desktop.cursor = Some(
+                std::sync::Arc::new(monio_native_host::cursor::HelperCursor::new(p))
+                    as std::sync::Arc<dyn CursorProvider>,
+            );
+            desktop.auto_cursor = !no_auto_cursor;
         } else {
-            None
-        };
+            desktop.cursor = None;
+            desktop.auto_cursor = false;
+        }
     }
     #[cfg(feature = "encode")]
     {
@@ -490,6 +534,9 @@ fn main() {
         &input_helper,
         &display_helper,
         &menu_helper,
+        &cursor_helper,
+        auto_cursor,
+        no_auto_cursor,
         &encode_helper,
         enable_obs,
     );
@@ -550,6 +597,41 @@ fn main() {
             eprintln!("start failed: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(feature = "cursor")]
+fn discover_cursor_helper(input_helper: Option<&str>) -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(p) = input_helper
+        && let Some(dir) = std::path::Path::new(p).parent()
+    {
+        candidates.push(dir.join("monio-cursor-helper"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("monio-cursor-helper"));
+        candidates.push(dir.join("../Helpers/monio-cursor-helper"));
+    }
+    candidates.into_iter().find(|p| is_executable_file(p))
+}
+
+#[cfg(feature = "cursor")]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 

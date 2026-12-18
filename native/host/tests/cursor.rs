@@ -115,6 +115,69 @@ mod with_cursor {
         assert_eq!(first_text_json(&res[1])["clickCount"], 1);
         assert_eq!(first_text_json(&res[2])["visible"], false);
     }
+
+    #[test]
+    fn input_act_automatically_drives_cursor_when_auto_cursor_enabled() {
+        let h = start_host(
+            "cur-auto",
+            &[
+                "--synthetic",
+                "--auto-cursor",
+                "--approve",
+                "all",
+                "--grant",
+                "metadata.list,target.select,window.list,ui.read,input.control,cursor.control",
+            ],
+        );
+
+        let mut c = client(&h, "cur-auto-c");
+        c.open_session_with(&[
+            "metadata.list",
+            "target.select",
+            "window.list",
+            "ui.read",
+            "input.control",
+            "cursor.control",
+        ])
+        .unwrap();
+
+        let targets = c.call("targets.list", json!({})).unwrap();
+        let target = targets["targets"][0]["target"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        c.pick(&monio_native_core::protocol::TargetRef(target.clone()))
+            .unwrap();
+
+        let snap = c.call("ui.snapshot", json!({ "target": target })).unwrap();
+        let el = snap["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["actionable"] == true && e["frame"]["w"].as_f64().unwrap_or(0.0) > 0.0)
+            .expect("actionable fixture element");
+        let tok = el["elementToken"].as_str().unwrap().to_string();
+        let expected_x =
+            el["frame"]["x"].as_f64().unwrap() + el["frame"]["w"].as_f64().unwrap() / 2.0;
+        let expected_y =
+            el["frame"]["y"].as_f64().unwrap() + el["frame"]["h"].as_f64().unwrap() / 2.0;
+
+        c.call("input.act", json!({ "op": "click", "elementToken": tok }))
+            .unwrap();
+
+        let st = c.call("cursor.state", json!({})).unwrap();
+        assert_eq!(st["visible"], true, "{st}");
+        assert_eq!(st["clickCount"], 1, "{st}");
+        assert_eq!(st["x"], expected_x, "{st}");
+        assert_eq!(st["y"], expected_y, "{st}");
+        assert_eq!(st["appearance"]["label"], "Clicking", "{st}");
+
+        c.call("session.close", json!({})).unwrap();
+        let mut c2 = client(&h, "cur-auto-c2");
+        c2.open_session_with(&["cursor.control"]).unwrap();
+        let after = c2.call("cursor.state", json!({})).unwrap();
+        assert_eq!(after["visible"], false, "{after}");
+    }
 }
 
 #[cfg(not(feature = "cursor"))]

@@ -218,6 +218,7 @@ public final class AgentCursor {
   // MARK: public API
   public private(set) var state: CursorState = .idle
   public private(set) var appearance = CursorState.idle.appearance
+  public var isVisible: Bool { visible }
   private let pill = CALayer()
   private let pillText = CATextLayer()
   private let pillDot = CALayer()

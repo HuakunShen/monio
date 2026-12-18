@@ -64,6 +64,9 @@ pub struct DesktopBackends {
     /// Group `cursor` (G8): agent cursor overlay provider.
     #[cfg(feature = "cursor")]
     pub cursor: Option<Arc<dyn monio_native_core::cursor::CursorProvider>>,
+    /// Automatically show/move/click the agent cursor during `input.act`.
+    #[cfg(feature = "cursor")]
+    pub auto_cursor: bool,
     /// Group `encode` (G16): video/audio streaming encoder provider.
     #[cfg(feature = "encode")]
     pub encode: Option<Arc<dyn monio_native_core::encode::EncoderProvider>>,
@@ -586,7 +589,8 @@ pub fn start_with(
     #[cfg(feature = "display")]
     let display = crate::display::DisplayHost::new(desktop.display.clone());
     #[cfg(feature = "cursor")]
-    let cursor = crate::cursor::CursorHost::new(desktop.cursor.clone());
+    let cursor =
+        crate::cursor::CursorHost::new_with_auto(desktop.cursor.clone(), desktop.auto_cursor);
     #[cfg(feature = "encode")]
     let encode = crate::encode::EncodeHost::with_host_id(&hub.host_epoch, desktop.encode.clone());
     #[cfg(feature = "scroll-capture")]
@@ -2939,6 +2943,43 @@ fn input_act(
         return Err(stopped());
     }
     sh.hub.resolve(&s.id, &target)?;
+    #[cfg(feature = "cursor")]
+    {
+        let elem_pt = element.as_ref().and_then(|e| {
+            let f = e.element.frame;
+            (f[2] > 0.0 || f[3] > 0.0).then_some((f[0] + f[2] / 2.0, f[1] + f[3] / 2.0))
+        });
+        let win_origin = || -> Option<[f64; 2]> {
+            #[cfg(feature = "window")]
+            if let Some(w) = &sh.desktop.windows
+                && let Ok(ws) = w.windows()
+            {
+                return ws
+                    .iter()
+                    .find(|w| w.id == d.id)
+                    .map(|w| [w.frame[0], w.frame[1]]);
+            }
+            None
+        };
+        let origin = if elem_pt.is_none() || (a.point.is_some() && a.to.is_some()) {
+            win_origin()
+        } else {
+            None
+        };
+        let start_pt = elem_pt.or_else(|| {
+            a.point.map(|[rx, ry]| match origin {
+                Some([wx, wy]) => (wx + rx, wy + ry),
+                None => (rx, ry),
+            })
+        });
+        let to_pt = a.to.map(|[tx, ty]| match origin {
+            Some([wx, wy]) => (wx + tx, wy + ty),
+            None => (tx, ty),
+        });
+        if let Some((gx, gy)) = start_pt {
+            sh.cursor.auto_show_for_input(&s.id, &op, gx, gy, to_pt);
+        }
+    }
     let del = ip.act(&a)?;
     Ok(
         json!({"op": op, "target": target.0, "elementToken": p.get("elementToken"),

@@ -18,6 +18,7 @@ pub mod input_hook;
     feature = "input-control",
     feature = "display",
     feature = "menu",
+    feature = "cursor",
     feature = "encode"
 ))]
 pub mod line_helper;
