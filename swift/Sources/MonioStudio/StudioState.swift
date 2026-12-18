@@ -41,6 +41,11 @@ final class StudioState: ObservableObject {
     self.trajectory.clientProvider = { [weak hostModel] in hostModel?.client }
     let trajectoryModel = self.trajectory
     hostModel.onDrop { [weak trajectoryModel] in trajectoryModel?.hostDropped() }
+    let mediaModel = self.media
+    mediaModel.clientProvider = { [weak hostModel] in
+      hostModel?.connectDedicatedClient(label: "studio-obs") ?? hostModel?.client
+    }
+    hostModel.onDrop { [weak mediaModel] in mediaModel?.hostDropped() }
     if recordLaunch {
       // `exit()` does not run deinit: stop the owned host child before the app goes.
       NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak hostModel] _ in

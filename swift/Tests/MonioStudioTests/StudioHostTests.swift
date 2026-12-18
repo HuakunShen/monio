@@ -248,4 +248,13 @@ final class NoAutoStartTests: XCTestCase {
     XCTAssertFalse(StudioOptions.parse(["x", "--page", "record"]).automated)
     XCTAssertTrue(StudioOptions.parse(["x", "--synthetic"]).synthetic)
   }
+
+  func testObsPublishAndCursorHelperArguments() {
+    let cursor = URL(fileURLWithPath: "/h/monio-cursor-helper")
+    let args = HostLaunchPlan.arguments(
+      synthetic: true, grants: GrantSelection(enabled: ["obs.publish"]), recordingsDir: URL(fileURLWithPath: "/r"),
+      recordHelper: nil, cursorHelper: cursor, debugIndicator: false)
+    XCTAssertTrue(args.contains("--enable-obs"))
+    XCTAssertTrue(zip(args, args.dropFirst()).contains { $0 == "--cursor-helper" && $1 == cursor.path })
+  }
 }

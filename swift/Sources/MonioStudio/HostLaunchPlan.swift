@@ -33,6 +33,9 @@ enum StudioCapabilities {
       id: "audio.mic", title: "Record the microphone",
       risk: "Adds your microphone to a recording. Microphone access must be allowed.", level: .observe),
     StudioCapability(
+      id: "obs.publish", title: "Publish OBS browser source",
+      risk: "Starts a loopback HTTP/WebSocket bridge on 127.0.0.1 for OBS Browser Source.", level: .export),
+    StudioCapability(
       id: "input.hook.listen", title: "Listen to global input (hook)",
       risk: "Sees mouse and keyboard activity across all apps. Also needs a host-owner policy; Studio supplies none, so the host refuses it.",
       level: .observe),
@@ -62,6 +65,7 @@ struct GrantSelection: Equatable {
 
   var isEmpty: Bool { enabled.isEmpty }
   var wantsRecord: Bool { enabled.contains("screen.record") }
+  var wantsObs: Bool { enabled.contains("obs.publish") }
 
   /// The value after `--grant`, or nil when nothing is on (then the flag is not passed at all).
   var grantArgument: String? { enabled.isEmpty ? nil : enabled.sorted().joined(separator: ",") }
@@ -122,6 +126,15 @@ enum HostBinaryLocator {
     if let path = environment["MONIO_RECORD_HELPER"], !path.isEmpty, let url = executable(URL(fileURLWithPath: path)) { return url }
     return executable(bundleURL.appendingPathComponent("Contents/Helpers/monio-record-helper"))
   }
+
+  /// MONIO_CURSOR_HELPER, then `Contents/Helpers/monio-cursor-helper`.
+  static func cursorHelper(
+    environment: [String: String] = ProcessInfo.processInfo.environment,
+    bundleURL: URL = Bundle.main.bundleURL
+  ) -> URL? {
+    if let path = environment["MONIO_CURSOR_HELPER"], !path.isEmpty, let url = executable(URL(fileURLWithPath: path)) { return url }
+    return executable(bundleURL.appendingPathComponent("Contents/Helpers/monio-cursor-helper"))
+  }
 }
 
 enum HostLaunchPlan {
@@ -137,11 +150,14 @@ enum HostLaunchPlan {
   /// - No `--grant` unless the user turned something on.
   /// - Record flags only when the user turned `screen.record` on: they configure the group, they never start a recording.
   static func arguments(
-    synthetic: Bool, grants: GrantSelection, recordingsDir: URL, recordHelper: URL?, debugIndicator: Bool = debugBuild
+    synthetic: Bool, grants: GrantSelection, recordingsDir: URL, recordHelper: URL?,
+    cursorHelper: URL? = nil, debugIndicator: Bool = debugBuild
   ) -> [String] {
     var args: [String] = []
     if synthetic { args += ["--synthetic", "--approve", "all"] }
     if let grant = grants.grantArgument { args += ["--grant", grant] }
+    if grants.wantsObs { args += ["--enable-obs"] }
+    if let ch = cursorHelper { args += ["--cursor-helper", ch.path] }
     if grants.wantsRecord {
       if let helper = recordHelper {
         args += ["--record-helper", helper.path]

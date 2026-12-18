@@ -64,6 +64,31 @@ public struct HostTarget: Sendable, Equatable {
   public let geometryRevision: Int
 }
 
+public struct HostObsPublication: Sendable, Equatable {
+  public let id: String
+  public let url: String
+  public let video: String?
+  public let audio: String?
+  public let port: Int
+  public let viewerCount: Int
+
+  public init(id: String, url: String, video: String? = nil, audio: String? = nil, port: Int = 0, viewerCount: Int = 0) {
+    self.id = id
+    self.url = url
+    self.video = video
+    self.audio = audio
+    self.port = port
+    self.viewerCount = viewerCount
+  }
+}
+
+public struct HostObsStatus: Sendable, Equatable {
+  public let listening: Bool
+  public let port: Int
+  public let viewerCount: Int
+  public let publications: [HostObsPublication]
+}
+
 /// One step in a `batch.run` request (G11).
 public struct HostBatchStep {
   public let method: String
@@ -434,6 +459,75 @@ public final class MonioHostClient: @unchecked Sendable {
   }
   public func unsubscribe(_ subscription: String) { _ = try? call("capture.unsubscribe", ["subscription": subscription]) }
   public func stopSession() { _ = try? call("session.stop") }
+
+  @discardableResult
+  public func obsStart() throws -> (listening: Bool, port: Int) {
+    guard let r = try call("obs.start") as? [String: Any] else {
+      throw MonioHostClientError.protocolViolation("bad obs.start")
+    }
+    return ((r["listening"] as? Bool) ?? false, (r["port"] as? NSNumber)?.intValue ?? 0)
+  }
+
+  public func obsPublish(video: String? = nil, audio: String? = nil) throws -> HostObsPublication {
+    var params: [String: Any] = [:]
+    if let video { params["video"] = video }
+    if let audio { params["audio"] = audio }
+    guard let r = try call("obs.publish", params) as? [String: Any],
+          let id = r["id"] as? String,
+          let url = r["url"] as? String else {
+      throw MonioHostClientError.protocolViolation("bad obs.publish")
+    }
+    let spec = r["spec"] as? [String: Any]
+    return HostObsPublication(
+      id: id, url: url, video: spec?["video"] as? String, audio: spec?["audio"] as? String,
+      port: (r["port"] as? NSNumber)?.intValue ?? 0)
+  }
+
+  public func obsUnpublish(id: String) throws { _ = try call("obs.unpublish", ["id": id]) }
+
+  public func obsStop() throws { _ = try call("obs.stop") }
+
+  public func obsStatus() throws -> HostObsStatus {
+    guard let r = try call("obs.status") as? [String: Any] else {
+      throw MonioHostClientError.protocolViolation("bad obs.status")
+    }
+    let rawPubs = r["publications"] as? [[String: Any]] ?? []
+    let pubs = rawPubs.compactMap { entry -> HostObsPublication? in
+      guard let id = entry["id"] as? String else { return nil }
+      let spec = entry["spec"] as? [String: Any]
+      return HostObsPublication(
+        id: id, url: entry["url"] as? String ?? "",
+        video: spec?["video"] as? String, audio: spec?["audio"] as? String,
+        port: (r["port"] as? NSNumber)?.intValue ?? 0,
+        viewerCount: (entry["viewerCount"] as? NSNumber)?.intValue ?? 0)
+    }
+    return HostObsStatus(
+      listening: (r["listening"] as? Bool) ?? false,
+      port: (r["port"] as? NSNumber)?.intValue ?? 0,
+      viewerCount: (r["viewerCount"] as? NSNumber)?.intValue ?? 0,
+      publications: pubs)
+  }
+
+  @discardableResult
+  public func obsPushFrame(id: String, jpeg: Data, width: Int, height: Int, ptsNs: UInt64 = 0) throws -> Int {
+    guard let r = try call("obs.pushFrame", [
+      "id": id, "width": width, "height": height, "ptsNs": ptsNs, "dataB64": jpeg.base64EncodedString(),
+    ]) as? [String: Any] else {
+      throw MonioHostClientError.protocolViolation("bad obs.pushFrame")
+    }
+    return (r["pushed"] as? NSNumber)?.intValue ?? 0
+  }
+
+  @discardableResult
+  public func obsPushAudio(id: String, pcmF32: Data, sampleRate: Int, channels: Int, frames: Int, ptsNs: UInt64 = 0) throws -> Int {
+    guard let r = try call("obs.pushAudio", [
+      "id": id, "sampleRate": sampleRate, "channels": channels, "frames": frames, "ptsNs": ptsNs,
+      "dataB64": pcmF32.base64EncodedString(),
+    ]) as? [String: Any] else {
+      throw MonioHostClientError.protocolViolation("bad obs.pushAudio")
+    }
+    return (r["pushed"] as? NSNumber)?.intValue ?? 0
+  }
 
   /// Runs up to 32 RPC steps in order on this session through the host's single-call dispatch (`batch.run`, G11).
   public func batch(_ steps: [HostBatchStep], stopOnError: Bool = true, maxSteps: Int? = nil) throws -> HostBatchResult {

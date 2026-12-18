@@ -66,6 +66,18 @@ final class HostStatusModel: ObservableObject {
   /// Runtime dir other parts of the app may connect to by token file: only a host somebody else started.
   var externalRuntimeDir: String { ownsHost ? "" : runtimeDir }
 
+  /// Opens an isolated RPC client connection to whichever host is currently active (Studio-owned or external).
+  func connectDedicatedClient(label: String) -> StudioHostClient? {
+    if let host, ownsHost {
+      return try? host.connect(label: label)
+    }
+    let dir = runtimeDir.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !dir.isEmpty {
+      return try? MonioHostClient.connect(runtimeDir: dir, name: label)
+    }
+    return nil
+  }
+
   /// The directory `monio --runtime-dir` would be given: the attached host's, else the owned host's.
   var mcpRuntimeDir: String { ownsHost ? ownedRuntimeDir : runtimeDir.trimmingCharacters(in: .whitespaces) }
 
@@ -88,7 +100,8 @@ final class HostStatusModel: ObservableObject {
       runtimeDirURL = try paths.makeRuntimeDir()
       args = HostLaunchPlan.arguments(
         synthetic: synthetic, grants: grants, recordingsDir: paths.recordingsDir,
-        recordHelper: HostBinaryLocator.recordHelper(environment: environment, bundleURL: bundleURL))
+        recordHelper: HostBinaryLocator.recordHelper(environment: environment, bundleURL: bundleURL),
+        cursorHelper: HostBinaryLocator.cursorHelper(environment: environment, bundleURL: bundleURL))
     } catch {
       state = .stopped("cannot prepare Studio's folders: \(error)")
       return
