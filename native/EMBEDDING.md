@@ -105,5 +105,15 @@ Orphans: a host started with `--token-fd` exits when its parent (the embedder) d
 runtime dir after its parent is SIGKILLed and must be stopped explicitly (or, once it exists, started with
 `--exit-when-parent-dies`). Tests: `host/tests/restart_{ids,client,version,mcp,orphan,record}.rs`.
 
+## Trim proof by artifact (R6, macOS release builds)
+`native/scripts/profile-check.sh cua|studio` (lists in `native/profiles/*.toml`, keys `trim_*`) scans the built binaries with nm and strings:
+- **cua** (no record, display or editor): the shipped Swift products (`monio-capture-helper`, `monio-demo-app`, `monio-approver`) and the release `monio-host --no-default-features` contain none of the recorder/display/editor markers (`AVAssetWriter`, `MovieWriter`, `MonioRecorder`, `MonioRecordHelper`, `SCScreenshotManager`, `MonioDisplayHelper`, `MonioEditorCore`, `MonioEditorRender`, and for the host the recorder/display providers and the input hook/inject symbols). The built but unshipped `monio-record-helper` and `monio-display-helper` must not contain `MonioEditorCore` or `MonioEditorRender`.
+- **studio** (present): `monio-studio` carries `MonioEditorCore` and `MonioEditorRender`; `monio-record-helper` carries `AVAssetWriter`, `MovieWriter`, `MonioRecorder`; `monio-display-helper` carries `SCScreenshotManager`.
+- **Negative control**: `profile-check.sh cua --negative-control` copies a shipped product, plants `AVAssetWriter` in the copy and must report the check as failed (`NEGATIVE CONTROL OK`).
+- Run with `MONIO_BUILD_DIR=<root>` (the Rust host in `<root>/monio-profile-cua/release`, the Swift products in `<root>/monio-swift/<MONIO_SWIFT_CONFIG>`, default `debug`).
+
+Proven: those markers are absent from the cua artifacts and present in the studio artifacts, for the build tested on 2026-12-18.
+NOT proven: RPC method-name strings of uncompiled groups (for example `record.start` in the host registry table) remain in the cua host by design (`host.describe` reports them as `notCompiledIn`); the marker list is a sample of the record, display and editor code, not a full symbol inventory; the cua check is only as strong as the names it lists; a missing `MonioDemo.app` makes the Info.plist check pass vacuously (it reads nothing); the cua and studio hosts are not run, only inspected; and no Windows or Linux artifact is covered.
+
 ## Not verified
 Whether macOS attributes a spawned child's permission to the embedder or to the helper (design 19 test T1, must be run first); embedding in Xross itself (round 1 does not touch Xross); Windows and Linux hosts.

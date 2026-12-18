@@ -10,3 +10,11 @@ deny_markers = ["MonioMediaCore", "MonioMic", "MonioCamera", "MonioSystemAudio",
 deny_plist_keys = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription", "NSAudioCaptureUsageDescription"]
 # A host built with these features must refuse these capabilities even when --grant passes them.
 refused_capabilities = ["audio.system"]
+# R6 trim proof (profile-check.sh): no record, display or editor code in the shipped Swift products or the cua release host.
+trim_absent = ["AVAssetWriter", "MovieWriter", "MonioRecordHelper", "MonioRecorder", "MonioRecordManifest", "monio-record-helper", "SCScreenshotManager", "MonioDisplayHelper", "monio-display-helper", "DisplayCore", "MonioEditorCore", "MonioEditorRender"]
+# Host only (release monio-host without features): recorder/display providers and the input hook/inject library.
+trim_host_absent = ["HelperRecorder", "SyntheticRecorder", "HelperDisplay", "SyntheticDisplays", "InputHookHost", "SyntheticInputHook", "SyntheticInputInject", "MacInputHook", "MacInputInject", "CGEventTapCreate", "CGPreflightListenEventAccess", "IsSecureEventInputEnabled"]
+# Built but not shipped in cua: they carry their own record/display code, but never editor code.
+trim_helpers = ["monio-record-helper", "monio-display-helper"]
+trim_helpers_absent = ["MonioEditorCore", "MonioEditorRender"]
+trim_require = []
