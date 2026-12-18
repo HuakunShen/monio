@@ -114,6 +114,16 @@ enum RefusalText {
     "alreadyActive": "A trajectory is already active on this host.",
     "exportDenied": "The host owner's policy does not allow export.",
     "typedTextNotAllowed": "The host does not allow keeping typed text.",
+    // batch.run
+    "tooManySteps": "The batch has more steps than the host allows.",
+    "nestedBatch": "A batch cannot contain another batch.",
+    "notBatchable": "That connection-level method cannot be run inside a batch.",
+    "batchResultTooLarge": "The combined batch results exceed the frame size limit.",
+    // encode
+    "encoderStopped": "The encoder session has stopped.",
+    "unknownEncoder": "This session has no encoder with that id.",
+    // obs
+    "unknownPublication": "This session has no OBS publication with that id.",
   ]
 
   /// The sentence for a refusal: the reason when it is known, else the code, else the raw words.

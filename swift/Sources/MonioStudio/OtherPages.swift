@@ -26,12 +26,17 @@ struct CapturePage: View {
             ? "Freezes the screen, lets you drag a region and returns it as a PNG. Screen Recording is allowed for this build."
             : "The picker runs on synthetic frames (a gradient with a coordinate grid), not your screen. Real pixels need Screen Recording allowed for this build, and Synthetic switched off.")
             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-          Picker("Frames", selection: $capture.forceSynthetic) {
-            Text("Real when allowed").tag(false)
-            Text("Synthetic (SIMULATED)").tag(true)
+          HStack(spacing: MonioTheme.Spacing.sm) {
+            Text("Frames").font(.callout.weight(.medium)).fixedSize()
+            Picker("Frames", selection: $capture.forceSynthetic) {
+              Text("Real when allowed").tag(false)
+              Text("Synthetic (SIMULATED)").tag(true)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 340)
+            .disabled(capture.phase == .picking)
           }
-          .pickerStyle(.segmented).frame(width: 320)
-          .disabled(capture.phase == .picking)
           HStack(spacing: MonioTheme.Spacing.xs) {
             Button {
               Task { await capture.pick(realAllowed: real) }

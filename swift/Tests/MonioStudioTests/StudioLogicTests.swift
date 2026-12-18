@@ -5,15 +5,16 @@ import XCTest
 @testable import MonioStudio
 
 final class PageRoutingTests: XCTestCase {
-  // J-2 added Record and Edit after Capture: nine pages, Command-1...9.
-  func testNinePagesInOrder() {
+  // Ten pages: Trajectory after Edit, Command-1...9 and Command-0 for About.
+  func testTenPagesInOrder() {
     XCTAssertEqual(
       StudioPage.allCases.map(\.rawValue),
-      ["overview", "permissions", "capture", "record", "edit", "sources", "obs", "mcp", "about"])
+      ["overview", "permissions", "capture", "record", "edit", "trajectory", "sources", "obs", "mcp", "about"])
   }
 
-  func testShortcutDigitsAreOneThroughNine() {
-    XCTAssertEqual(StudioPage.allCases.map(\.shortcutDigit), [1, 2, 3, 4, 5, 6, 7, 8, 9])
+  func testShortcutDigitsAreOneThroughNineThenZero() {
+    XCTAssertEqual(StudioPage.allCases.map(\.shortcutDigit), [1, 2, 3, 4, 5, 6, 7, 8, 9, 0])
+    XCTAssertEqual(StudioPage.allCases.map(\.shortcutCharacter), ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"])
   }
 
   func testShortcutMapsToPageAndBack() {
@@ -21,18 +22,20 @@ final class PageRoutingTests: XCTestCase {
       XCTAssertEqual(StudioPage.page(forShortcut: page.shortcutCharacter), page)
     }
     XCTAssertEqual(StudioPage.page(forShortcut: "2"), .permissions)
+    XCTAssertEqual(StudioPage.page(forShortcut: "6"), .trajectory)
+    XCTAssertEqual(StudioPage.page(forShortcut: "0"), .about)
   }
 
   func testShortcutOutsideRangeIsNil() {
-    XCTAssertNil(StudioPage.page(forShortcut: "0"))
     XCTAssertNil(StudioPage.page(forShortcut: "a"))
     XCTAssertEqual(StudioPage.page(forShortcut: "4"), .record)
     XCTAssertNil(StudioPage.page(forShortcut: "x"))
+    XCTAssertNil(StudioPage.page(forShortcut: "-"))
   }
 
   func testOptionsParsePageAppearanceAndRender() {
-    let o = StudioOptions.parse(["monio-studio", "--page", "capture", "--appearance", "dark", "--render-png", "/x/a.png"])
-    XCTAssertEqual(o.page, .capture)
+    let o = StudioOptions.parse(["monio-studio", "--page", "trajectory", "--appearance", "dark", "--render-png", "/x/a.png"])
+    XCTAssertEqual(o.page, .trajectory)
     XCTAssertTrue(o.dark)
     XCTAssertTrue(o.appearanceGiven)
     XCTAssertEqual(o.renderPNG, "/x/a.png")

@@ -1,4 +1,4 @@
-// The SwiftUI app: one window, a Go menu with Command-1...7, and the flags for automated runs.
+// The SwiftUI app: one window, a Go menu with Command-1...0, and the flags for automated runs.
 
 import AppKit
 import MonioDesignKit

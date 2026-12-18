@@ -101,6 +101,14 @@ enum MCPToolCatalog {
     MCPToolInfo(name: "monio_trajectory_state", group: "trajectory", note: "reads its state"),
     MCPToolInfo(name: "monio_list_displays", group: "display", note: "displays"),
     MCPToolInfo(name: "monio_screenshot_display", group: "display", note: "one display screenshot; needs approval"),
+    MCPToolInfo(name: "monio_batch", group: "batch", note: "runs several RPC calls in order; off unless named"),
+    MCPToolInfo(name: "monio_run_script", group: "batch", note: "runs a bounded control-flow script (call/if/repeat); off unless named"),
+    MCPToolInfo(name: "monio_list_menus", group: "menu", note: "lists application menu bar items; off unless named"),
+    MCPToolInfo(name: "monio_invoke_menu", group: "menu", note: "invokes a menu bar item by path; off unless named"),
+    MCPToolInfo(name: "monio_scroll_capture", group: "scroll-capture", note: "captures and stitches a scrolling window; off unless named"),
+    MCPToolInfo(name: "monio_cursor_move", group: "cursor", note: "moves the agent cursor overlay; off unless named"),
+    MCPToolInfo(name: "monio_cursor_click", group: "cursor", note: "animates a click on the agent cursor overlay; off unless named"),
+    MCPToolInfo(name: "monio_cursor_hide", group: "cursor", note: "hides the agent cursor overlay; off unless named"),
   ]
 
   static let hookAndInjectNote =

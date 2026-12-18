@@ -1,6 +1,7 @@
 // The Record page: window picker, in-window indicator HUD (no menu bar item), Start / Pause / Resume / Stop, elapsed time,
 // limits, refusal reasons in plain words, and the finished `.rec` with its manifest summary.
 
+import AppKit
 import MonioDesignKit
 import MonioPermissionKit
 import SwiftUI
@@ -11,6 +12,7 @@ struct RecordPage: View {
   @ObservedObject var record: RecordController
 
   private var plan: RecordSourcePlan { record.sourcePlan(screenGranted: state.screenAllowed) }
+  private var launchSynthetic: Bool { StudioLaunch.options.synthetic || host.synthetic }
 
   var body: some View {
     PageScaffold {
@@ -48,6 +50,8 @@ struct RecordPage: View {
           Label("The host is not running. Turn on Record a window under Grants on Overview, then press Start host.", systemImage: "bolt.slash")
             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
           Button("Go to Overview") { state.go(.overview) }.buttonStyle(.soft)
+          Divider()
+          sourceSelector
         } else {
           HStack(spacing: MonioTheme.Spacing.xs) {
             Picker("Window", selection: $record.selectedTarget) {
@@ -65,11 +69,8 @@ struct RecordPage: View {
             Toggle("Microphone", isOn: $record.includeMic)
               .disabled(record.phase.isLive || !host.grants.isOn("audio.mic"))
           }
-          Toggle("Use the real screen as the source", isOn: $record.wantsRealSource)
-            .disabled(record.phase.isLive || !state.screenAllowed)
-          if case .synthetic(let why) = plan {
-            Text("Source: SIMULATED, \(why).").font(.caption).foregroundStyle(.secondary)
-          }
+          Divider()
+          sourceSelector
           Button {
             Task { await record.start() }
           } label: { Label("Start recording", systemImage: "record.circle") }
@@ -77,6 +78,53 @@ struct RecordPage: View {
             .disabled(!record.canStart)
         }
         Text("Nothing records until you press Start. The recording goes to Studio's own recordings folder; limits can only be lowered, never raised.")
+          .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      }
+    }
+  }
+
+  private var sourceSelector: some View {
+    VStack(alignment: .leading, spacing: MonioTheme.Spacing.xs) {
+      HStack(spacing: MonioTheme.Spacing.sm) {
+        Text("Source").font(.callout.weight(.semibold))
+        Picker("Source", selection: $record.wantsRealSource) {
+          Text("Simulated source").tag(false)
+          Text("Real ScreenCaptureKit window").tag(true)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(maxWidth: 420)
+        .disabled(record.phase.isLive)
+      }
+      KeyValueRow(
+        label: "Launch flag",
+        value: launchSynthetic
+          ? "--synthetic (StudioLaunch.options.synthetic enabled; host providers stay simulated)"
+          : "Live host launch (no --synthetic flag; governed by live toggle above)")
+      KeyValueRow(
+        label: "Live toggle",
+        value: record.wantsRealSource ? "Real ScreenCaptureKit window" : "Simulated source")
+      if !state.screenAllowed {
+        HStack(alignment: .center, spacing: MonioTheme.Spacing.xs) {
+          Label(
+            record.sourceUnavailableReason(screenGranted: false, launchSynthetic: launchSynthetic) ?? "",
+            systemImage: "exclamationmark.triangle.fill"
+          )
+          .font(.caption)
+          .foregroundStyle(.orange)
+          .fixedSize(horizontal: false, vertical: true)
+          Spacer(minLength: MonioTheme.Spacing.xs)
+          Button("Permissions") { state.go(.permissions) }.buttonStyle(.soft)
+          Button("Open Settings") { NSWorkspace.shared.open(MonioPermission.screenRecording.settingsURL) }.buttonStyle(.soft)
+        }
+      } else if let why = record.sourceUnavailableReason(screenGranted: true, launchSynthetic: launchSynthetic) {
+        Text(why)
+          .font(.caption)
+          .foregroundStyle(launchSynthetic ? .orange : .secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      if case .synthetic(let why) = plan {
+        Text("Effective source: SIMULATED — \(why).")
           .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       }
     }

@@ -218,6 +218,7 @@ final class NoAutoStartTests: XCTestCase {
       XCTAssertTrue(StudioRender.renderPNG(state: state, dark: false, to: out.appendingPathComponent("\(page.rawValue).png").path), page.title)
       // The appearance hooks, called directly in case the offscreen window does not deliver onAppear.
       state.record.onAppear()
+      state.trajectory.onAppear()
     }
     try await Task.sleep(nanoseconds: 150_000_000)  // let any task an appearance hook spawned run
     let calls = counting.calls

@@ -31,6 +31,7 @@ struct RootView: View {
     case .capture: CapturePage(state: state, permissions: state.permissions, capture: state.capture)
     case .record: RecordPage(state: state, host: state.host, record: state.record)
     case .edit: EditPage(state: state, edit: state.edit, record: state.record)
+    case .trajectory: TrajectoryPage(state: state, host: state.host, trajectory: state.trajectory)
     case .sources: SourcesPage(state: state, permissions: state.permissions, media: state.media)
     case .obs: OBSPage(media: state.media)
     case .mcp: MCPPage(host: state.host)
@@ -88,7 +89,7 @@ struct SidebarRow: View {
           .font(.callout.weight(selected ? .semibold : .regular))
           .lineLimit(1)
         Spacer(minLength: 0)
-        Text("⌘\(page.shortcutDigit)").font(.caption2).foregroundStyle(.tertiary)
+        Text("⌘\(String(page.shortcutCharacter))").font(.caption2).foregroundStyle(.tertiary)
       }
       .padding(.vertical, 7)
       .padding(.horizontal, MonioTheme.Spacing.xs)

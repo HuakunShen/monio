@@ -127,6 +127,21 @@ final class RecordController: ObservableObject {
     RecordSourcePlan.decide(userWantsReal: wantsRealSource, screenRecordingGranted: screenGranted, hostCanUseRealSource: false)
   }
 
+  /// Plain-words explanation of why the live source toggle yields Simulated vs Real, distinguishing the
+  /// process-wide `--synthetic` launch flag from the live user toggle.
+  func sourceUnavailableReason(screenGranted: Bool, launchSynthetic: Bool) -> String? {
+    if !screenGranted {
+      return "Real ScreenCaptureKit window is unavailable because Screen Recording permission is not granted for this build."
+    }
+    if launchSynthetic {
+      return "Studio was launched with --synthetic, so the host provides simulated sources regardless of the live toggle."
+    }
+    if wantsRealSource {
+      return "This host build cannot select a real ScreenCaptureKit window from its command line yet."
+    }
+    return nil
+  }
+
   /// Elapsed recording time at `date` (pauses excluded), without changing any state.
   func elapsed(at date: Date) -> TimeInterval {
     if let runningSince { return accumulated + date.timeIntervalSince(runningSince) }

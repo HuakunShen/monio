@@ -230,4 +230,15 @@ final class RecordControllerTests: XCTestCase {
     XCTAssertEqual(synthetic(true, true, true), .real)
     XCTAssertTrue(controller.sourcePlan(screenGranted: true).isSimulated, "today's host CLI cannot pick a real source")
   }
+
+  func testSourceUnavailableReasonDistinguishesPermissionLaunchFlagAndToggle() {
+    XCTAssertTrue(
+      controller.sourceUnavailableReason(screenGranted: false, launchSynthetic: false)?.contains("Screen Recording") ?? false)
+    XCTAssertTrue(
+      controller.sourceUnavailableReason(screenGranted: true, launchSynthetic: true)?.contains("--synthetic") ?? false)
+    XCTAssertNil(controller.sourceUnavailableReason(screenGranted: true, launchSynthetic: false))
+    controller.wantsRealSource = true
+    XCTAssertTrue(
+      controller.sourceUnavailableReason(screenGranted: true, launchSynthetic: false)?.contains("command line") ?? false)
+  }
 }

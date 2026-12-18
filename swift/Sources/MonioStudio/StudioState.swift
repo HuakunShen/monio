@@ -13,6 +13,7 @@ final class StudioState: ObservableObject {
   let capture = CaptureModel()
   let media = MediaModel()
   let record = RecordController()
+  let trajectory = TrajectoryController()
   let edit: EditModel
   let identity: RunningBundleIdentity
   let identityChanged: Bool
@@ -32,11 +33,14 @@ final class StudioState: ObservableObject {
     identityChanged = record.identityChangedSinceLastLaunch(identity)
     if recordLaunch { record.recordLaunch(identity) }
     self.permissions.refresh()  // free reads only; never prompts
-    // The record page reads the host model's client; a restart or exit drops its session.
+    // The record and trajectory pages read the host model's client; a restart or exit drops their sessions.
     let hostModel = self.host
     self.record.clientProvider = { [weak hostModel] in hostModel?.client }
     let recordModel = self.record
     hostModel.onDrop { [weak recordModel] in recordModel?.hostDropped() }
+    self.trajectory.clientProvider = { [weak hostModel] in hostModel?.client }
+    let trajectoryModel = self.trajectory
+    hostModel.onDrop { [weak trajectoryModel] in trajectoryModel?.hostDropped() }
     if recordLaunch {
       // `exit()` does not run deinit: stop the owned host child before the app goes.
       NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak hostModel] _ in

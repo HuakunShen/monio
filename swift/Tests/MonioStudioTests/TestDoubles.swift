@@ -44,6 +44,21 @@ final class CountingClient: StudioHostClient, @unchecked Sendable {
   var recordReason: String?
   var recDir = ""
   var recordingId = "rec1"
+  var trajId = "a1b2c3d4e5f60708"
+  var trajState = "idle"
+  var trajReason: String?
+  var trajTurns = 0
+  var trajBytes = 0
+  var trajDroppedTurns = 0
+  var trajRefusedAtLimit = 0
+  var trajScreenshotsDroppedFrom: Int?
+  var trajFull = false
+  var trajMaxTurns = 500
+  var trajMaxBytes = 200 * 1024 * 1024
+  var trajExportDir = "/tmp/traj"
+  var trajRetainNone = false
+  var trajRecoverable: [[String: Any]] = []
+  var trajOptions: [String: Any] = ["screenshots": "after", "typedText": "lengthOnly", "tree": "inline"]
 
   var calls: [String] { lock.lock(); defer { lock.unlock() }; return log }
   func paramsOf(_ method: String) -> [String: Any]? { lock.lock(); defer { lock.unlock() }; return params.last { $0.0 == method }?.1 }
@@ -75,8 +90,59 @@ final class CountingClient: StudioHostClient, @unchecked Sendable {
     case "record.state": return stateReply()
     case "record.release":
       return ["recordingId": recordingId, "dir": recDir, "manifest": recDir + "/manifest.json", "released": true] as [String: Any]
+    case "trajectory.start":
+      trajState = "active"
+      trajReason = nil
+      if let opts = p["options"] as? [String: Any] { trajOptions = opts }
+      if let mt = (p["maxTurns"] as? NSNumber)?.intValue { trajMaxTurns = mt }
+      if let mb = (p["maxBytes"] as? NSNumber)?.intValue { trajMaxBytes = mb }
+      return trajStateReply()
+    case "trajectory.state":
+      return [
+        "trajectory": trajState == "idle" ? NSNull() : trajStateReply(),
+        "recoverable": trajRecoverable,
+        "adoptPartial": "notSupported",
+      ] as [String: Any]
+    case "trajectory.stop":
+      trajState = "stopped"
+      trajReason = "requested"
+      var out = trajStateReply()
+      if trajRetainNone {
+        out["deleted"] = true
+        trajState = "idle"
+      }
+      return out
+    case "trajectory.export":
+      let dir = "\(trajExportDir)/\(trajId).traj"
+      trajState = "idle"
+      trajReason = "exported"
+      return [
+        "trajId": trajId, "dir": dir, "manifest": "\(dir)/trajectory.json",
+        "exported": true, "turns": trajTurns, "bytes": trajBytes,
+      ] as [String: Any]
+    case "trajectory.discard":
+      trajState = "idle"
+      trajReason = nil
+      return ["trajId": trajId, "discarded": true] as [String: Any]
     default: return [:] as [String: Any]
     }
+  }
+
+  private func trajStateReply() -> [String: Any] {
+    var out: [String: Any] = [
+      "trajId": trajId,
+      "state": trajState,
+      "turns": trajTurns,
+      "bytes": trajBytes,
+      "droppedTurns": trajDroppedTurns,
+      "refusedAtLimit": trajRefusedAtLimit,
+      "full": trajFull,
+      "limits": ["maxTurns": trajMaxTurns, "maxBytes": trajMaxBytes],
+      "options": trajOptions,
+    ]
+    if let trajReason { out["reason"] = trajReason }
+    if let trajScreenshotsDroppedFrom { out["screenshotsDroppedFrom"] = trajScreenshotsDroppedFrom }
+    return out
   }
 
   private func stateReply() -> [String: Any] {
