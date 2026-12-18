@@ -45,7 +45,7 @@ open_enum!(
     /// Recording lifecycle state as written in the manifest.
     ManifestState { Idle => "idle", Starting => "starting", Recording => "recording", Paused => "paused",
         Finalizing => "finalizing", Done => "done", Failed => "failed" });
-open_enum!(TrackKind { Video => "video", Audio => "audio" });
+open_enum!(TrackKind { Video => "video", Audio => "audio", Pointer => "pointer" });
 
 impl Default for TrackKind {
     /// A missing kind is unknown, never a guessed kind.
@@ -124,6 +124,18 @@ pub struct Track {
     pub last_host_frame: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drift_ppm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift_corrected_frames: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift_correction_applied: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coordinate_space: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_clicks: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_keys: Option<bool>,
     /// Free-form source description (`{"type":"window","app":"Safari"}`); never a window title.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<Value>,
@@ -411,4 +423,158 @@ impl Manifest {
 fn is_ns(s: &str) -> bool {
     let d = s.strip_prefix('-').unwrap_or(s);
     !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())
+}
+
+pub const POINTER_SCHEMA: &str = "monio.pointer";
+pub const POINTER_VERSION: u32 = 1;
+
+open_enum!(
+    /// Pointer sample event kind; unknown values round-trip verbatim in `Other`.
+    PointerEventKind {
+        Move => "move",
+        Down => "down",
+        Up => "up",
+        Drag => "drag",
+        Scroll => "scroll",
+    }
+);
+
+impl Default for PointerEventKind {
+    /// A missing event kind is unknown, never guessed.
+    fn default() -> Self {
+        Self::Other(String::new())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PointerSample {
+    pub t_ns: String,
+    pub x: f64,
+    pub y: f64,
+    pub event: PointerEventKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub button: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PointerTrackSidecar {
+    pub schema: String,
+    pub version: u32,
+    pub coordinate_space: String,
+    pub include_clicks: bool,
+    pub include_keys: bool,
+    pub samples: Vec<PointerSample>,
+}
+
+impl Default for PointerTrackSidecar {
+    fn default() -> Self {
+        Self {
+            schema: Self::SCHEMA.into(),
+            version: Self::VERSION,
+            coordinate_space: String::new(),
+            include_clicks: false,
+            include_keys: false,
+            samples: vec![],
+        }
+    }
+}
+
+impl PointerTrackSidecar {
+    pub const SCHEMA: &'static str = POINTER_SCHEMA;
+    pub const VERSION: u32 = POINTER_VERSION;
+
+    pub fn new(coordinate_space: impl Into<String>) -> Self {
+        Self {
+            coordinate_space: coordinate_space.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Tolerant decode (unknown keys ignored, missing optionals default). Refuses a non-pointer
+    /// schema and a higher major version (`version > 1`).
+    pub fn from_json_slice(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let v: Value =
+            serde_json::from_slice(bytes).map_err(|e| DecodeError::Malformed(e.to_string()))?;
+        Self::from_value(v)
+    }
+
+    pub fn decode(json: &str) -> Result<Self, DecodeError> {
+        Self::from_json_slice(json.as_bytes())
+    }
+
+    pub fn from_value(v: Value) -> Result<Self, DecodeError> {
+        let schema_ok = v.get("schema").and_then(Value::as_str) == Some(Self::SCHEMA);
+        let s: Self =
+            serde_json::from_value(v).map_err(|e| DecodeError::Malformed(e.to_string()))?;
+        if !schema_ok {
+            return Err(DecodeError::NotAManifest);
+        }
+        if s.version > Self::VERSION {
+            return Err(DecodeError::UnsupportedManifestVersion(s.version));
+        }
+        Ok(s)
+    }
+
+    pub fn to_json_vec(&self) -> Vec<u8> {
+        serde_json::to_vec_pretty(self).expect("pointer track sidecar serializes")
+    }
+
+    pub fn encode(&self) -> String {
+        serde_json::to_string_pretty(self).expect("pointer track sidecar serializes")
+    }
+
+    pub fn problems(&self) -> Vec<Problem> {
+        let mut p: Vec<Problem> = Vec::new();
+        let mut add = |code: &'static str, message: String| p.push(Problem { code, message });
+        if self.schema != Self::SCHEMA {
+            add(
+                "schema_mismatch",
+                format!("schema must be {}, got {:?}", Self::SCHEMA, self.schema),
+            );
+        }
+        if self.version == 0 || self.version > Self::VERSION {
+            add(
+                "version_unsupported",
+                format!("version {} unsupported", self.version),
+            );
+        }
+        if self.coordinate_space.is_empty() {
+            add("coordinate_space_empty", "coordinateSpace is empty".into());
+        }
+        for (i, s) in self.samples.iter().enumerate() {
+            if !is_ns(&s.t_ns) {
+                add(
+                    "sample_ns_invalid",
+                    format!("samples[{i}].tNs is not a decimal string"),
+                );
+            }
+            if !s.x.is_finite() || !s.y.is_finite() {
+                add(
+                    "sample_coord_invalid",
+                    format!("samples[{i}] has non-finite coordinates"),
+                );
+            }
+            if !s.event.is_known() {
+                add(
+                    "sample_event_unknown",
+                    format!("samples[{i}].event {:?} unknown", s.event.as_str()),
+                );
+            }
+        }
+        p
+    }
+
+    pub fn validate(&self) -> Vec<String> {
+        self.problems().into_iter().map(|p| p.message).collect()
+    }
+
+    pub fn problem_codes(&self) -> Vec<String> {
+        let mut codes: Vec<String> = self.problems().iter().map(|p| p.code.to_string()).collect();
+        codes.sort();
+        codes
+    }
 }

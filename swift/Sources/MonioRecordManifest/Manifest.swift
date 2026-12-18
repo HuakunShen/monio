@@ -55,15 +55,16 @@ public enum RecordState: Equatable, Sendable, Codable {
   }
 }
 
-/// Track kind. `video`, `audio`, or an unknown value kept verbatim in `.other(raw)`. A missing kind is `.other("")`.
+/// Track kind. `video`, `audio`, `pointer`, or an unknown value kept verbatim in `.other(raw)`. A missing kind is `.other("")`.
 public enum TrackKind: Equatable, Sendable, Codable {
-  case video, audio
+  case video, audio, pointer
   case other(String)
 
   public init(rawValue: String) {
     switch rawValue {
     case "video": self = .video
     case "audio": self = .audio
+    case "pointer": self = .pointer
     default: self = .other(rawValue)
     }
   }
@@ -71,6 +72,7 @@ public enum TrackKind: Equatable, Sendable, Codable {
     switch self {
     case .video: return "video"
     case .audio: return "audio"
+    case .pointer: return "pointer"
     case .other(let raw): return raw
     }
   }
@@ -181,22 +183,34 @@ public struct ManifestTrack: Codable, Equatable, Sendable {
   public var lastHostNs: String?
   public var lastHostFrame: Int64?
   public var driftPpm: Double?
+  public var driftCorrectedFrames: Int?
+  public var driftCorrectionApplied: Bool?
+  public var sampleCount: Int?
+  public var coordinateSpace: String?
+  public var includeClicks: Bool?
+  public var includeKeys: Bool?
   /// Free-form source description (`{"type":"window","app":"Safari"}`); never a window title.
   public var source: JSONValue?
 
   public init(id: String, kind: TrackKind, file: String, trackIndex: Int? = nil, codec: String? = nil, width: Int? = nil,
               height: Int? = nil, fpsNominal: Double? = nil, framesWritten: Int? = nil, framesDropped: Int? = nil,
               sampleRate: Int? = nil, channels: Int? = nil, chunksDropped: Int? = nil, firstHostNs: String? = nil,
-              lastHostNs: String? = nil, lastHostFrame: Int64? = nil, driftPpm: Double? = nil, source: JSONValue? = nil) {
+              lastHostNs: String? = nil, lastHostFrame: Int64? = nil, driftPpm: Double? = nil, source: JSONValue? = nil,
+              driftCorrectedFrames: Int? = nil, driftCorrectionApplied: Bool? = nil, sampleCount: Int? = nil,
+              coordinateSpace: String? = nil, includeClicks: Bool? = nil, includeKeys: Bool? = nil) {
     self.id = id; self.kind = kind; self.file = file; self.trackIndex = trackIndex; self.codec = codec
     self.width = width; self.height = height; self.fpsNominal = fpsNominal; self.framesWritten = framesWritten
     self.framesDropped = framesDropped; self.sampleRate = sampleRate; self.channels = channels
     self.chunksDropped = chunksDropped; self.firstHostNs = firstHostNs; self.lastHostNs = lastHostNs
     self.lastHostFrame = lastHostFrame; self.driftPpm = driftPpm; self.source = source
+    self.driftCorrectedFrames = driftCorrectedFrames; self.driftCorrectionApplied = driftCorrectionApplied
+    self.sampleCount = sampleCount; self.coordinateSpace = coordinateSpace
+    self.includeClicks = includeClicks; self.includeKeys = includeKeys
   }
   enum CodingKeys: String, CodingKey {
     case id, kind, file, trackIndex, codec, width, height, fpsNominal, framesWritten, framesDropped
     case sampleRate, channels, chunksDropped, firstHostNs, lastHostNs, lastHostFrame, driftPpm, source
+    case driftCorrectedFrames, driftCorrectionApplied, sampleCount, coordinateSpace, includeClicks, includeKeys
   }
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -217,6 +231,12 @@ public struct ManifestTrack: Codable, Equatable, Sendable {
     lastHostNs = try c.decodeIfPresent(String.self, forKey: .lastHostNs)
     lastHostFrame = try c.decodeIfPresent(Int64.self, forKey: .lastHostFrame)
     driftPpm = try c.decodeIfPresent(Double.self, forKey: .driftPpm)
+    driftCorrectedFrames = try c.decodeIfPresent(Int.self, forKey: .driftCorrectedFrames)
+    driftCorrectionApplied = try c.decodeIfPresent(Bool.self, forKey: .driftCorrectionApplied)
+    sampleCount = try c.decodeIfPresent(Int.self, forKey: .sampleCount)
+    coordinateSpace = try c.decodeIfPresent(String.self, forKey: .coordinateSpace)
+    includeClicks = try c.decodeIfPresent(Bool.self, forKey: .includeClicks)
+    includeKeys = try c.decodeIfPresent(Bool.self, forKey: .includeKeys)
     source = try? c.decodeIfPresent(JSONValue.self, forKey: .source)
   }
 }
@@ -431,5 +451,127 @@ public enum ManifestCodec {
     guard m.schema == RecordManifest.schemaName else { throw ManifestError.notAManifest }
     guard m.version <= RecordManifest.currentVersion else { throw ManifestError.unsupportedManifestVersion(m.version) }
     return m
+  }
+}
+
+/// Pointer sample event kind. Unknown values round-trip verbatim in `.other(raw)`.
+public enum PointerEventKind: Equatable, Sendable, Codable {
+  case move, down, up, drag, scroll
+  case other(String)
+
+  public init(rawValue: String) {
+    switch rawValue {
+    case "move": self = .move
+    case "down": self = .down
+    case "up": self = .up
+    case "drag": self = .drag
+    case "scroll": self = .scroll
+    default: self = .other(rawValue)
+    }
+  }
+  public var rawValue: String {
+    switch self {
+    case .move: return "move"
+    case .down: return "down"
+    case .up: return "up"
+    case .drag: return "drag"
+    case .scroll: return "scroll"
+    case .other(let raw): return raw
+    }
+  }
+  public init(from decoder: Decoder) throws {
+    self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+  }
+  public func encode(to encoder: Encoder) throws {
+    var c = encoder.singleValueContainer()
+    try c.encode(rawValue)
+  }
+}
+
+public struct PointerSample: Codable, Equatable, Sendable {
+  public var tNs: String
+  public var x: Double
+  public var y: Double
+  public var event: PointerEventKind
+  public var button: String?
+  public var displayId: String?
+
+  public init(tNs: String, x: Double, y: Double, event: PointerEventKind, button: String? = nil, displayId: String? = nil) {
+    self.tNs = tNs; self.x = x; self.y = y; self.event = event; self.button = button; self.displayId = displayId
+  }
+  enum CodingKeys: String, CodingKey { case tNs, x, y, event, button, displayId }
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    tNs = try c.decodeIfPresent(String.self, forKey: .tNs) ?? ""
+    x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 0
+    y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 0
+    event = try c.decodeIfPresent(PointerEventKind.self, forKey: .event) ?? .other("")
+    button = try c.decodeIfPresent(String.self, forKey: .button)
+    displayId = try c.decodeIfPresent(String.self, forKey: .displayId)
+  }
+}
+
+public struct PointerTrackSidecar: Codable, Equatable, Sendable {
+  public static let schemaName = "monio.pointer"
+  public static let currentVersion = 1
+
+  public var schema: String
+  public var version: Int
+  public var coordinateSpace: String
+  public var includeClicks: Bool
+  public var includeKeys: Bool
+  public var samples: [PointerSample]
+
+  public init(coordinateSpace: String = "", includeClicks: Bool = false, includeKeys: Bool = false, samples: [PointerSample] = []) {
+    self.schema = Self.schemaName
+    self.version = Self.currentVersion
+    self.coordinateSpace = coordinateSpace
+    self.includeClicks = includeClicks
+    self.includeKeys = includeKeys
+    self.samples = samples
+  }
+
+  enum CodingKeys: String, CodingKey { case schema, version, coordinateSpace, includeClicks, includeKeys, samples }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    schema = try c.decodeIfPresent(String.self, forKey: .schema) ?? ""
+    version = try c.decodeIfPresent(Int.self, forKey: .version) ?? Self.currentVersion
+    coordinateSpace = try c.decodeIfPresent(String.self, forKey: .coordinateSpace) ?? ""
+    includeClicks = try c.decodeIfPresent(Bool.self, forKey: .includeClicks) ?? false
+    includeKeys = try c.decodeIfPresent(Bool.self, forKey: .includeKeys) ?? false
+    samples = try c.decodeIfPresent([PointerSample].self, forKey: .samples) ?? []
+  }
+
+  public func problems() -> [ManifestProblem] {
+    var p: [ManifestProblem] = []
+    func add(_ code: String, _ message: String) { p.append(ManifestProblem(code: code, message: message)) }
+    if schema != Self.schemaName { add("schema_mismatch", "schema must be \(Self.schemaName), got \(schema)") }
+    if version == 0 || version > Self.currentVersion { add("version_unsupported", "version \(version) unsupported") }
+    if coordinateSpace.isEmpty { add("coordinate_space_empty", "coordinateSpace is empty") }
+    for (i, s) in samples.enumerated() {
+      if !RecordManifest.isNs(s.tNs) { add("sample_ns_invalid", "samples[\(i)].tNs is not a decimal string") }
+      if !s.x.isFinite || !s.y.isFinite { add("sample_coord_invalid", "samples[\(i)] has non-finite coordinates") }
+      if case .other(let raw) = s.event { add("sample_event_unknown", "samples[\(i)].event \"\(raw)\" unknown") }
+    }
+    return p
+  }
+
+  public var problemCodes: [String] { problems().map(\.code).sorted() }
+}
+
+public enum PointerTrackCodec {
+  public static func encode(_ sidecar: PointerTrackSidecar) throws -> Data {
+    let e = JSONEncoder()
+    e.outputFormatting = [.prettyPrinted, .sortedKeys]
+    return try e.encode(sidecar)
+  }
+
+  public static func decode(_ data: Data) throws -> PointerTrackSidecar {
+    let s: PointerTrackSidecar
+    do { s = try JSONDecoder().decode(PointerTrackSidecar.self, from: data) } catch { throw ManifestError.notAManifest }
+    guard s.schema == PointerTrackSidecar.schemaName else { throw ManifestError.notAManifest }
+    guard s.version <= PointerTrackSidecar.currentVersion else { throw ManifestError.unsupportedManifestVersion(s.version) }
+    return s
   }
 }

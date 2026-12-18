@@ -109,4 +109,66 @@ final class ManifestTests: XCTestCase {
     XCTAssertEqual(obj["schema"] as? String, "monio.recording")
     XCTAssertEqual(obj["version"] as? Int, 1)
   }
+
+  func testPointerAndDriftManifestFixture() throws {
+    let m = try ManifestCodec.decode(fixture("pointer-and-drift"))
+    XCTAssertEqual(m.tracks.count, 4)
+    XCTAssertEqual(m.tracks[1].driftCorrectedFrames, 0)
+    XCTAssertEqual(m.tracks[1].driftCorrectionApplied, false)
+    XCTAssertEqual(m.tracks[2].driftCorrectedFrames, 490)
+    XCTAssertEqual(m.tracks[2].driftCorrectionApplied, true)
+    XCTAssertEqual(m.tracks[3].kind, .pointer)
+    XCTAssertEqual(m.tracks[3].file, "pointer.json")
+    XCTAssertEqual(m.tracks[3].sampleCount, 5)
+    XCTAssertEqual(m.tracks[3].coordinateSpace, "display")
+    XCTAssertEqual(m.tracks[3].includeClicks, true)
+    XCTAssertEqual(m.tracks[3].includeKeys, false)
+    XCTAssertEqual(m.problemCodes, [])
+    XCTAssertEqual(try ManifestCodec.decode(ManifestCodec.encode(m)), m)
+  }
+
+  func testPointerSidecarDecodeRoundTripAndValidation() throws {
+    let s = try PointerTrackCodec.decode(fixture("pointer-sidecar"))
+    XCTAssertEqual(s.schema, "monio.pointer")
+    XCTAssertEqual(s.version, 1)
+    XCTAssertEqual(s.coordinateSpace, "display")
+    XCTAssertTrue(s.includeClicks)
+    XCTAssertFalse(s.includeKeys)
+    XCTAssertEqual(s.samples.count, 5)
+    XCTAssertEqual(s.samples.map(\.event), [.move, .down, .drag, .up, .scroll])
+    XCTAssertEqual(s.samples[1].button, "left")
+    XCTAssertNil(s.samples[4].button)
+    XCTAssertEqual(s.problemCodes, [])
+    XCTAssertEqual(try PointerTrackCodec.decode(PointerTrackCodec.encode(s)), s)
+
+    // Defaults + unknown keys/enum preservation
+    let raw = Data("""
+    {
+      "schema": "monio.pointer",
+      "coordinateSpace": "window",
+      "unknownTop": 1,
+      "samples": [{ "tNs": "42", "x": 1.5, "y": 2.5, "event": "hover", "extra": "x" }]
+    }
+    """.utf8)
+    let custom = try PointerTrackCodec.decode(raw)
+    XCTAssertEqual(custom.version, 1)
+    XCTAssertFalse(custom.includeClicks)
+    XCTAssertFalse(custom.includeKeys)
+    XCTAssertEqual(custom.samples[0].event, .other("hover"))
+    XCTAssertEqual(custom.problemCodes, ["sample_event_unknown"])
+    let reencoded = String(decoding: try PointerTrackCodec.encode(custom), as: UTF8.self)
+    XCTAssertFalse(reencoded.contains("unknownTop"))
+    XCTAssertTrue(reencoded.contains("\"hover\""))
+
+    // Refusals
+    XCTAssertThrowsError(try PointerTrackCodec.decode(fixture("complete"))) {
+      XCTAssertEqual($0 as? ManifestError, .notAManifest)
+    }
+    XCTAssertThrowsError(try PointerTrackCodec.decode(Data(#"{"schema":"monio.pointer","version":2}"#.utf8))) {
+      XCTAssertEqual($0 as? ManifestError, .unsupportedManifestVersion(2))
+    }
+    XCTAssertThrowsError(try PointerTrackCodec.decode(Data("not json".utf8))) {
+      XCTAssertEqual($0 as? ManifestError, .notAManifest)
+    }
+  }
 }

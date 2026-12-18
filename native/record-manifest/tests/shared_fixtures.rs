@@ -6,7 +6,7 @@
 //! - Swift decodes `$MONIO_COMPAT_DIR/rust/` and writes `$MONIO_COMPAT_DIR/swift/`.
 //! - Rust decodes `$MONIO_COMPAT_DIR/swift/` (`compat_read_swift_encoded`).
 
-use monio_record_manifest::{DecodeError, Manifest};
+use monio_record_manifest::{DecodeError, Manifest, PointerTrackSidecar};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -55,6 +55,62 @@ fn refusal_name(e: &DecodeError) -> &'static str {
 /// Checks one document (text) against its expectation. `label` names the source in failures.
 fn assert_expectation(label: &str, text: &str, expect: &Value) {
     let decodes = expect["decodes"].as_bool().expect("expect.decodes");
+    if expect["schema"].as_str() == Some(PointerTrackSidecar::SCHEMA) {
+        // A pointer sidecar is not a recording manifest (`NotAManifest`).
+        assert_eq!(
+            Manifest::decode(text),
+            Err(DecodeError::NotAManifest),
+            "{label}: pointer sidecar must not decode as recording manifest"
+        );
+        match PointerTrackSidecar::from_json_slice(text.as_bytes()) {
+            Err(e) => {
+                assert!(
+                    !decodes,
+                    "{label}: expected pointer sidecar to decode, got {e}"
+                );
+                assert_eq!(
+                    Some(refusal_name(&e)),
+                    expect["refusal"].as_str(),
+                    "{label}: refusal mismatch"
+                );
+            }
+            Ok(s) => {
+                assert!(
+                    decodes,
+                    "{label}: expected pointer sidecar refusal, but it decoded"
+                );
+                assert_eq!(
+                    s.coordinate_space,
+                    expect["coordinateSpace"].as_str().unwrap(),
+                    "{label}: coordinateSpace"
+                );
+                assert_eq!(
+                    s.include_clicks,
+                    expect["includeClicks"].as_bool().unwrap(),
+                    "{label}: includeClicks"
+                );
+                assert_eq!(
+                    s.include_keys,
+                    expect["includeKeys"].as_bool().unwrap(),
+                    "{label}: includeKeys"
+                );
+                assert_eq!(
+                    s.samples.len(),
+                    expect["sampleCount"].as_u64().unwrap() as usize,
+                    "{label}: sampleCount"
+                );
+                let mut want: Vec<String> = expect["problemCodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_string())
+                    .collect();
+                want.sort();
+                assert_eq!(s.problem_codes(), want, "{label}: problemCodes");
+            }
+        }
+        return;
+    }
     match Manifest::decode(text) {
         Err(e) => {
             assert!(!decodes, "{label}: expected to decode, got {e}");
@@ -123,7 +179,21 @@ fn every_shared_fixture_matches_its_expectation() {
 #[test]
 fn every_decodable_fixture_round_trips() {
     for name in fixture_names() {
-        if read_expect(&name)["decodes"] != Value::Bool(true) {
+        let expect = read_expect(&name);
+        if expect["decodes"] != Value::Bool(true) {
+            continue;
+        }
+        if expect["schema"].as_str() == Some(PointerTrackSidecar::SCHEMA) {
+            let a = PointerTrackSidecar::from_json_slice(read_fixture(&name).as_bytes()).unwrap();
+            let once = a.to_json_vec();
+            let b = PointerTrackSidecar::from_json_slice(&once).unwrap();
+            assert_eq!(a, b, "{name}: decode(encode(x)) != x");
+            assert_eq!(once, b.to_json_vec(), "{name}: encoding is not stable");
+            assert_expectation(
+                &format!("{name} re-encoded"),
+                std::str::from_utf8(&once).unwrap(),
+                &expect,
+            );
             continue;
         }
         let a = Manifest::decode(&read_fixture(&name)).unwrap();
@@ -131,7 +201,7 @@ fn every_decodable_fixture_round_trips() {
         let b = Manifest::decode(&once).unwrap();
         assert_eq!(a, b, "{name}: decode(encode(x)) != x");
         assert_eq!(once, b.encode(), "{name}: encoding is not stable");
-        assert_expectation(&format!("{name} re-encoded"), &once, &read_expect(&name));
+        assert_expectation(&format!("{name} re-encoded"), &once, &expect);
     }
 }
 
@@ -144,7 +214,15 @@ fn compat_write_rust_encoded() {
     let out = PathBuf::from(dir).join("rust");
     std::fs::create_dir_all(&out).unwrap();
     for name in fixture_names() {
-        if read_expect(&name)["decodes"] != Value::Bool(true) {
+        let expect = read_expect(&name);
+        if expect["decodes"] != Value::Bool(true) {
+            continue;
+        }
+        if expect["schema"].as_str() == Some(PointerTrackSidecar::SCHEMA) {
+            let encoded = PointerTrackSidecar::from_json_slice(read_fixture(&name).as_bytes())
+                .unwrap()
+                .to_json_vec();
+            std::fs::write(out.join(format!("{name}.json")), encoded).unwrap();
             continue;
         }
         let encoded = Manifest::decode(&read_fixture(&name)).unwrap().encode();

@@ -176,4 +176,142 @@ fn keys_are_camel_case() {
 fn enum_names_are_stable() {
     assert_eq!(ManifestState::from_name("done").as_str(), "done");
     assert_eq!(TrackKind::from_name("audio"), TrackKind::Audio);
+    assert_eq!(TrackKind::from_name("pointer"), TrackKind::Pointer);
+    assert_eq!(TrackKind::Pointer.as_str(), "pointer");
+    assert_eq!(PointerEventKind::from_name("move"), PointerEventKind::Move);
+    assert_eq!(PointerEventKind::from_name("down"), PointerEventKind::Down);
+    assert_eq!(PointerEventKind::from_name("up"), PointerEventKind::Up);
+    assert_eq!(PointerEventKind::from_name("drag"), PointerEventKind::Drag);
+    assert_eq!(
+        PointerEventKind::from_name("scroll"),
+        PointerEventKind::Scroll
+    );
+}
+
+#[test]
+fn pointer_track_and_drift_fields_round_trip() {
+    let mut m = Manifest {
+        recording_id: "ab12cd34".into(),
+        complete: true,
+        state: ManifestState::Done,
+        created_at: "2026-12-18T10:00:00Z".into(),
+        duration_sec: 4.0,
+        tracks: vec![
+            Track {
+                id: "mic".into(),
+                kind: TrackKind::Audio,
+                file: "mic.m4a".into(),
+                sample_rate: Some(48_000),
+                channels: Some(1),
+                drift_ppm: Some(725.5),
+                drift_corrected_frames: Some(140),
+                drift_correction_applied: Some(true),
+                ..Track::default()
+            },
+            Track {
+                id: "pointer".into(),
+                kind: TrackKind::Pointer,
+                file: "pointer.json".into(),
+                sample_count: Some(2),
+                coordinate_space: Some("display".into()),
+                include_clicks: Some(true),
+                include_keys: Some(false),
+                ..Track::default()
+            },
+        ],
+        ..Manifest::default()
+    };
+    assert!(m.validate().is_empty(), "{:?}", m.validate());
+    let encoded = m.encode();
+    let v: Value = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(v["tracks"][0]["driftCorrectedFrames"], 140);
+    assert_eq!(v["tracks"][0]["driftCorrectionApplied"], true);
+    assert_eq!(v["tracks"][1]["kind"], "pointer");
+    assert_eq!(v["tracks"][1]["sampleCount"], 2);
+    assert_eq!(v["tracks"][1]["coordinateSpace"], "display");
+    assert_eq!(v["tracks"][1]["includeClicks"], true);
+    assert_eq!(v["tracks"][1]["includeKeys"], false);
+    let decoded = Manifest::decode(&encoded).unwrap();
+    assert_eq!(m, decoded);
+    m.tracks[1].kind = TrackKind::Other("custom".into());
+    assert!(
+        m.problem_codes()
+            .contains(&"track_kind_unknown".to_string())
+    );
+}
+
+#[test]
+fn pointer_sidecar_round_trip_and_defaults() {
+    let d = PointerTrackSidecar::default();
+    assert_eq!(d.schema, "monio.pointer");
+    assert_eq!(d.version, 1);
+    assert!(!d.include_keys);
+    assert!(!d.include_clicks);
+
+    let minimal = PointerTrackSidecar::from_json_slice(br#"{"schema":"monio.pointer"}"#).unwrap();
+    assert_eq!(minimal.version, 1);
+    assert!(!minimal.include_keys);
+    assert!(!minimal.include_clicks);
+    assert!(minimal.samples.is_empty());
+
+    let raw = br#"{
+      "schema": "monio.pointer",
+      "version": 1,
+      "coordinateSpace": "window",
+      "includeClicks": true,
+      "futureField": 123,
+      "samples": [
+        { "tNs": "0", "x": 10.5, "y": 20.25, "event": "move", "extra": true },
+        { "tNs": "5000000", "x": 12.0, "y": 22.0, "event": "hover", "button": "left", "displayId": "1" }
+      ]
+    }"#;
+    let decoded = PointerTrackSidecar::from_json_slice(raw).unwrap();
+    assert!(!decoded.include_keys, "includeKeys must default to false");
+    assert_eq!(
+        decoded.samples[1].event,
+        PointerEventKind::Other("hover".into())
+    );
+    assert_eq!(
+        decoded.problem_codes(),
+        vec!["sample_event_unknown".to_string()]
+    );
+    let bytes = decoded.to_json_vec();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(v.get("futureField").is_none());
+    assert!(v["samples"][0].get("extra").is_none());
+    assert_eq!(v["samples"][1]["event"], "hover");
+    let redecoded = PointerTrackSidecar::from_json_slice(&bytes).unwrap();
+    assert_eq!(decoded, redecoded);
+}
+
+#[test]
+fn pointer_sidecar_refuses_wrong_schema_version_or_bad_json() {
+    assert_eq!(
+        PointerTrackSidecar::from_json_slice(br#"{"schema":"monio.recording","version":1}"#),
+        Err(DecodeError::NotAManifest)
+    );
+    assert_eq!(
+        PointerTrackSidecar::from_json_slice(br#"{"schema":"monio.pointer","version":2}"#),
+        Err(DecodeError::UnsupportedManifestVersion(2))
+    );
+    assert!(matches!(
+        PointerTrackSidecar::from_json_slice(b"{not json"),
+        Err(DecodeError::Malformed(_))
+    ));
+    let mut bad = PointerTrackSidecar::new("display");
+    bad.samples.push(PointerSample {
+        t_ns: "bad".into(),
+        x: f64::NAN,
+        y: 1.0,
+        event: PointerEventKind::Move,
+        button: None,
+        display_id: None,
+    });
+    assert_eq!(
+        bad.problem_codes(),
+        vec![
+            "sample_coord_invalid".to_string(),
+            "sample_ns_invalid".to_string()
+        ]
+    );
 }

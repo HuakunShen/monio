@@ -23,9 +23,18 @@ public struct RecordOptions: Sendable {
   /// Movie-fragment interval; see FRAGMENT-RESULTS.md: a non-fragmented mp4/m4a is unreadable after SIGKILL.
   public var fragmentInterval: TimeInterval? = 1.0
   public var producer = ManifestProducer()
-  public init(video: Bool = true, fps: Int = 30, systemAudioSampleRate: Int? = nil, micSampleRate: Int? = nil, fragmentInterval: TimeInterval? = 1.0) {
+  /// Opt-in audio drift correction (R12). Off by default so existing sessions are unchanged.
+  public var driftCorrection: Bool = false
+  public var driftCorrectionConfig: DriftCorrector.Config = .init()
+  /// Opt-in pointer track sidecar recording (`pointer.json`, R12 / design 05 D5). Off by default.
+  public var pointerTrack: PointerTrackOptions? = nil
+  public init(video: Bool = true, fps: Int = 30, systemAudioSampleRate: Int? = nil, micSampleRate: Int? = nil, fragmentInterval: TimeInterval? = 1.0,
+              driftCorrection: Bool = false, driftCorrectionConfig: DriftCorrector.Config = .init(), pointerTrack: PointerTrackOptions? = nil) {
     self.video = video; self.fps = fps; self.systemAudioSampleRate = systemAudioSampleRate; self.micSampleRate = micSampleRate
     self.fragmentInterval = fragmentInterval
+    self.driftCorrection = driftCorrection
+    self.driftCorrectionConfig = driftCorrectionConfig
+    self.pointerTrack = pointerTrack
   }
 }
 
@@ -53,6 +62,9 @@ public final class RecordSession: @unchecked Sendable {
   private var movie: MovieWriter?
   private var sysAudioFile: AudioFileWriter?
   private var mic: AudioFileWriter?
+  private var sysDriftCorrector: DriftCorrector?
+  private var micDriftCorrector: DriftCorrector?
+  private var pointerWriter: PointerTrackWriter?
   private var lastVideoMediaNs: UInt64 = 0
   private var result: SessionResult?
   private var createdAt = ""
@@ -67,6 +79,8 @@ public final class RecordSession: @unchecked Sendable {
   public var events: [SessionEvent] { lock.lock(); defer { lock.unlock() }; return _events }
   public var droppedVideo: Int { lock.lock(); defer { lock.unlock() }; return movie?.droppedVideo ?? 0 }
   public var droppedAudio: Int { lock.lock(); defer { lock.unlock() }; return (movie?.droppedAudio ?? 0) + (sysAudioFile?.dropped ?? 0) + (mic?.dropped ?? 0) }
+  public var pointerSampleCount: Int { lock.lock(); defer { lock.unlock() }; return pointerWriter?.sampleCount ?? 0 }
+  public var droppedPointerSamples: Int { lock.lock(); defer { lock.unlock() }; return pointerWriter?.droppedSamples ?? 0 }
   /// Test seam: the movie writer, once the first frame created it.
   public var movieWriter: MovieWriter? { lock.lock(); defer { lock.unlock() }; return movie }
 
@@ -84,15 +98,25 @@ public final class RecordSession: @unchecked Sendable {
     do { try FileManager.default.createDirectory(at: partialURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
     catch { lock.unlock(); throw RecordSessionError.cannotCreateDirectory }
     createdAt = ISO8601DateFormatter().string(from: Date())
+    if let sr = options.systemAudioSampleRate, options.driftCorrection {
+      sysDriftCorrector = DriftCorrector(sampleRate: sr, channels: 2, config: options.driftCorrectionConfig)
+    }
     if options.video {
       movie = MovieWriter(url: partialURL.appendingPathComponent("video.mp4"),
                           config: MovieWriterConfig(fps: options.fps, fragmentInterval: options.fragmentInterval,
-                                                    audioSampleRate: options.systemAudioSampleRate, audioChannels: 2))
+                                                    audioSampleRate: options.systemAudioSampleRate, audioChannels: 2),
+                          audioDriftCorrector: sysDriftCorrector)
     } else if let sr = options.systemAudioSampleRate {
-      sysAudioFile = AudioFileWriter(url: partialURL.appendingPathComponent("system-audio.m4a"), container: .m4a(fragmentInterval: options.fragmentInterval), sampleRate: sr, channels: 2)
+      sysAudioFile = AudioFileWriter(url: partialURL.appendingPathComponent("system-audio.m4a"), container: .m4a(fragmentInterval: options.fragmentInterval), sampleRate: sr, channels: 2, driftCorrector: sysDriftCorrector)
     }
     if let sr = options.micSampleRate {
-      mic = AudioFileWriter(url: partialURL.appendingPathComponent("mic.m4a"), container: .m4a(fragmentInterval: options.fragmentInterval), sampleRate: sr, channels: 1)
+      if options.driftCorrection {
+        micDriftCorrector = DriftCorrector(sampleRate: sr, channels: 1, config: options.driftCorrectionConfig)
+      }
+      mic = AudioFileWriter(url: partialURL.appendingPathComponent("mic.m4a"), container: .m4a(fragmentInterval: options.fragmentInterval), sampleRate: sr, channels: 1, driftCorrector: micDriftCorrector)
+    }
+    if let ptrOpts = options.pointerTrack {
+      pointerWriter = PointerTrackWriter(url: partialURL.appendingPathComponent("pointer.json"), options: ptrOpts)
     }
     let cbs = transition(.starting)
     lock.unlock()
@@ -116,9 +140,11 @@ public final class RecordSession: @unchecked Sendable {
   @discardableResult
   public func appendSystemAudio(_ chunk: AudioChunk, hostNs: UInt64? = nil) -> Bool {
     lock.lock()
-    guard _state == .starting || _state == .recording, let ms = clockOfferAudio(hostNs) else { lock.unlock(); return false }
+    let resolvedHost = hostNs ?? now()
+    guard _state == .starting || _state == .recording, let ms = clockOfferMediaNs(resolvedHost) else { lock.unlock(); return false }
+    let driftHostNs = (clock.t0HostNs ?? resolvedHost) &+ ms
     var ok = false
-    if let movie { ok = movie.appendAudio(chunk, mediaNs: ms) } else if let f = sysAudioFile { ok = f.append(chunk) }
+    if let movie { ok = movie.appendAudio(chunk, mediaNs: ms, driftHostNs: driftHostNs) } else if let f = sysAudioFile { ok = f.append(chunk, hostNs: driftHostNs) }
     if ok && !options.video { noteAudioEndLocked(chunk, ms) }
     let cbs = (ok && !options.video) ? firstSampleLocked() : []
     lock.unlock(); cbs.forEach { $0() }
@@ -128,11 +154,31 @@ public final class RecordSession: @unchecked Sendable {
   @discardableResult
   public func appendMic(_ chunk: AudioChunk, hostNs: UInt64? = nil) -> Bool {
     lock.lock()
-    guard _state == .starting || _state == .recording, let mic, let ms = clockOfferAudio(hostNs) else { lock.unlock(); return false }
-    let ok = mic.append(chunk)
+    let resolvedHost = hostNs ?? now()
+    guard _state == .starting || _state == .recording, let mic, let ms = clockOfferMediaNs(resolvedHost) else { lock.unlock(); return false }
+    let driftHostNs = (clock.t0HostNs ?? resolvedHost) &+ ms
+    let ok = mic.append(chunk, hostNs: driftHostNs)
     // R5: with no video track the first microphone chunk is the first sample (a mic-only recording used to stay `starting`).
     var cbs: [() -> Void] = []
     if ok && !options.video { noteAudioEndLocked(chunk, ms); cbs = firstSampleLocked() }
+    lock.unlock(); cbs.forEach { $0() }
+    return ok
+  }
+
+  /// Appends an opt-in pointer event sample when `options.pointerTrack` was configured. Returns false when disabled or paused.
+  @discardableResult
+  public func appendPointer(x: Double, y: Double, event: PointerEventKind, button: String? = nil, displayId: String? = nil, hostNs: UInt64? = nil) -> Bool {
+    lock.lock()
+    let resolvedHost = hostNs ?? now()
+    guard _state == .starting || _state == .recording, let pw = pointerWriter, let ms = clockOfferMediaNs(resolvedHost) else {
+      lock.unlock(); return false
+    }
+    let ok = pw.appendSample(mediaNs: ms, x: x, y: y, event: event, button: button, displayId: displayId)
+    var cbs: [() -> Void] = []
+    if ok && !options.video {
+      if ms > lastVideoMediaNs { lastVideoMediaNs = ms }
+      cbs = firstSampleLocked()
+    }
     lock.unlock(); cbs.forEach { $0() }
     return ok
   }
@@ -143,13 +189,12 @@ public final class RecordSession: @unchecked Sendable {
     if end > lastVideoMediaNs { lastVideoMediaNs = end }
   }
 
-  // Audio chunks are offered to the same clock as video, so both pause at the same host instant. A paused chunk is skipped.
-  private func clockOfferAudio(_ hostNs: UInt64?) -> UInt64? {
+  // Secondary streams (audio, pointer) are offered to the same clock as video, so all tracks pause at the same host instant.
+  private func clockOfferMediaNs(_ h: UInt64) -> UInt64? {
     if clock.isPaused { return nil }
-    let h = hostNs ?? now()
-    // With a video track the timeline starts at the first video frame; audio before it is skipped.
+    // With a video track the timeline starts at the first video frame; samples before it are skipped.
     guard let t0 = clock.t0HostNs else { return options.video ? nil : clock.offer(hostNs: h) }
-    // Never let audio start the timeline before video does and never move it backwards.
+    // Never let secondary streams start the timeline before video does and never move it backwards.
     return h >= t0 + clock.pausedTotalNs ? h - t0 - clock.pausedTotalNs : nil
   }
 
@@ -204,7 +249,8 @@ public final class RecordSession: @unchecked Sendable {
         tracks.append(ManifestTrack(id: "video", kind: .video, file: "video.mp4", trackIndex: 0, codec: "h264", width: movie.width, height: movie.height,
                                     fpsNominal: Double(options.fps), framesWritten: frames, framesDropped: dropped))
         if let sr = options.systemAudioSampleRate {
-          tracks.append(ManifestTrack(id: "system-audio", kind: .audio, file: "video.mp4", trackIndex: 1, codec: "aac", sampleRate: sr, channels: 2, chunksDropped: movie.droppedAudio))
+          tracks.append(Self.audioTrack(id: "system-audio", file: "video.mp4", trackIndex: 1, sampleRate: sr, channels: 2,
+                                        chunksDropped: movie.droppedAudio, drift: sysDriftCorrector))
         }
       } else if frames > 0 {
         // Writer failed at finish: the footage may still be readable (fragments), so it is kept, never deleted.
@@ -216,11 +262,18 @@ public final class RecordSession: @unchecked Sendable {
     }
     if let f = sysAudioFile, f.finish() != nil, let sr = options.systemAudioSampleRate {
       anyFile = true
-      tracks.append(ManifestTrack(id: "system-audio", kind: .audio, file: "system-audio.m4a", codec: "aac", sampleRate: sr, channels: 2, chunksDropped: f.dropped))
+      tracks.append(Self.audioTrack(id: "system-audio", file: "system-audio.m4a", trackIndex: nil, sampleRate: sr, channels: 2,
+                                    chunksDropped: f.dropped, drift: sysDriftCorrector))
     }
     if let m = mic, m.finish() != nil, let sr = options.micSampleRate {
       anyFile = true
-      tracks.append(ManifestTrack(id: "mic", kind: .audio, file: "mic.m4a", codec: "aac", sampleRate: sr, channels: 1, chunksDropped: m.dropped))
+      tracks.append(Self.audioTrack(id: "mic", file: "mic.m4a", trackIndex: nil, sampleRate: sr, channels: 1,
+                                    chunksDropped: m.dropped, drift: micDriftCorrector))
+    }
+    if let pw = pointerWriter, pw.finish() != nil {
+      anyFile = true
+      tracks.append(ManifestTrack(id: "pointer", kind: .pointer, file: "pointer.json", sampleCount: pw.sampleCount,
+                                  coordinateSpace: pw.coordinateSpace, includeClicks: pw.includeClicks, includeKeys: pw.includeKeys))
     }
     if !ok {
       // Keep `.partial` as a recoverable recording with the failure reason in the manifest. It is never renamed to `.rec`.
@@ -264,6 +317,35 @@ public final class RecordSession: @unchecked Sendable {
       return SessionResult(state: .failed, recURL: nil, manifest: nil)
     }
     return SessionResult(state: .done, recURL: recURL, manifest: manifest)
+  }
+
+  private static func audioTrack(
+    id: String,
+    file: String,
+    trackIndex: Int?,
+    sampleRate: Int,
+    channels: Int,
+    chunksDropped: Int,
+    drift: DriftCorrector?
+  ) -> ManifestTrack {
+    let stats = drift?.stats
+    let hasStats = (stats?.inputFrames ?? 0) > 0
+    return ManifestTrack(
+      id: id,
+      kind: .audio,
+      file: file,
+      trackIndex: trackIndex,
+      codec: "aac",
+      sampleRate: sampleRate,
+      channels: channels,
+      chunksDropped: chunksDropped,
+      firstHostNs: hasStats ? stats?.firstHostNs.map(String.init) : nil,
+      lastHostNs: hasStats ? stats?.lastHostNs.map(String.init) : nil,
+      lastHostFrame: hasStats ? stats?.outputFrames : nil,
+      driftPpm: hasStats ? stats?.lastMeasuredDriftPpm : nil,
+      driftCorrectedFrames: hasStats ? stats.map { Int($0.correctedFrames) } : nil,
+      driftCorrectionApplied: hasStats ? stats?.correctionApplied : nil
+    )
   }
 }
 

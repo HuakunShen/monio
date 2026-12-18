@@ -166,6 +166,104 @@ final class SessionTests: XCTestCase {
     XCTAssertEqual(m.tracks[0].framesDropped, 6)
     XCTAssertEqual(s.droppedVideo, 6)
   }
+
+  func testPointerTrackIsOffByDefault() throws {
+    let (s, now) = make()
+    try s.start()
+    drive(s, now: now, seconds: 0.3, system: 48_000)
+    XCTAssertFalse(s.appendPointer(x: 10, y: 20, event: .move))
+    let r = s.stop()
+    let rec = try XCTUnwrap(r.recURL)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: rec.appendingPathComponent("pointer.json").path))
+    XCTAssertFalse(r.manifest?.tracks.contains(where: { $0.kind == .pointer }) ?? true)
+  }
+
+  func testOptInPointerTrackWritesSidecarAndRespectsPause() throws {
+    let opts = RecordOptions(
+      systemAudioSampleRate: 48_000,
+      pointerTrack: PointerTrackOptions(coordinateSpace: "display", includeClicks: true, includeKeys: false)
+    )
+    let (s, now) = make(options: opts)
+    try s.start()
+    drive(s, now: now, seconds: 0.5, system: 48_000)
+    XCTAssertTrue(s.appendPointer(x: 100, y: 200, event: .move, displayId: "1"))
+    now.advance(sec: 0.1)
+    XCTAssertTrue(s.appendPointer(x: 105, y: 205, event: .down, button: "left", displayId: "1"))
+
+    s.pause()
+    now.advance(sec: 1.0)
+    XCTAssertFalse(s.appendPointer(x: 500, y: 500, event: .move, displayId: "1"))
+    s.resume()
+
+    now.advance(sec: 0.1)
+    XCTAssertTrue(s.appendPointer(x: 120, y: 220, event: .up, button: "left", displayId: "1"))
+    drive(s, now: now, seconds: 0.5, system: 48_000, startIndex: 15)
+
+    let r = s.stop()
+    XCTAssertEqual(r.state, .done)
+    let rec = try XCTUnwrap(r.recURL)
+    let pointerURL = rec.appendingPathComponent("pointer.json")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: pointerURL.path))
+
+    let sidecar = try PointerTrackCodec.decode(Data(contentsOf: pointerURL))
+    XCTAssertEqual(sidecar.coordinateSpace, "display")
+    XCTAssertTrue(sidecar.includeClicks)
+    XCTAssertFalse(sidecar.includeKeys)
+    XCTAssertEqual(sidecar.samples.count, 3)
+    XCTAssertEqual(sidecar.samples.map(\.event), [.move, .down, .up])
+    // Sample 2 must reflect ~0.7s media time (0.5s + 0.1s + 0.1s), never the 1.0s pause
+    let t2 = try XCTUnwrap(UInt64(sidecar.samples[2].tNs))
+    XCTAssertEqual(Double(t2) / 1e9, 0.7, accuracy: 0.01)
+
+    let m = try XCTUnwrap(r.manifest)
+    let ptrTrack = try XCTUnwrap(m.tracks.first(where: { $0.kind == .pointer }))
+    XCTAssertEqual(ptrTrack.file, "pointer.json")
+    XCTAssertEqual(ptrTrack.sampleCount, 3)
+    XCTAssertEqual(ptrTrack.coordinateSpace, "display")
+    XCTAssertEqual(ptrTrack.includeClicks, true)
+    XCTAssertEqual(ptrTrack.includeKeys, false)
+  }
+
+  func testDriftCorrectionIntegrationRecordsStatsInManifest() throws {
+    let opts = RecordOptions(
+      video: true,
+      fps: 30,
+      systemAudioSampleRate: 48_000,
+      micSampleRate: 48_000,
+      driftCorrection: true
+    )
+    let (s, now) = make(options: opts)
+    try s.start()
+
+    // Drive 2.0s: system audio runs on nominal clock (0 ppm), mic arrives +2000 ppm fast
+    let frames = 60
+    let videoStartNs = now.value
+    for i in 0..<frames {
+      let hostNs = videoStartNs + UInt64(Double(i) / 30.0 * 1e9)
+      if let pb = SyntheticFrames.gradient(width: 320, height: 180, index: i) {
+        XCTAssertTrue(s.appendVideo(pb, hostNs: hostNs))
+      }
+      XCTAssertTrue(s.appendSystemAudio(AudioChunk.tone(sampleRate: 48_000, channels: 2, frames: 1600, startFrame: i * 1600), hostNs: hostNs))
+      let driftedMicHostNs = videoStartNs + UInt64((Double(i) / 30.0 / 1.002 * 1e9).rounded())
+      XCTAssertTrue(s.appendMic(AudioChunk.tone(sampleRate: 48_000, channels: 1, frames: 1600, startFrame: i * 1600), hostNs: driftedMicHostNs))
+      now.advance(sec: 1.0 / 30.0)
+    }
+
+    let r = s.stop()
+    XCTAssertEqual(r.state, .done)
+    let m = try XCTUnwrap(r.manifest)
+    let sysTrack = try XCTUnwrap(m.tracks.first(where: { $0.id == "system-audio" }))
+    XCTAssertEqual(sysTrack.driftCorrectionApplied, false)
+    XCTAssertEqual(sysTrack.driftCorrectedFrames, 0)
+
+    let micTrack = try XCTUnwrap(m.tracks.first(where: { $0.id == "mic" }))
+    XCTAssertEqual(micTrack.driftCorrectionApplied, true)
+    XCTAssertGreaterThan(micTrack.driftCorrectedFrames ?? 0, 0)
+    XCTAssertEqual(micTrack.driftPpm ?? 0, 2000.0, accuracy: 25.0)
+    XCTAssertNotNil(micTrack.firstHostNs)
+    XCTAssertNotNil(micTrack.lastHostNs)
+    XCTAssertGreaterThan(micTrack.lastHostFrame ?? 0, 0)
+  }
 }
 
 final class WriterFailureTests: XCTestCase {

@@ -10,6 +10,7 @@ public final class AudioFileWriter: @unchecked Sendable {
   private let sampleRate: Int
   private let channels: Int
   private let lock = NSLock()
+  public let driftCorrector: DriftCorrector?
   private var writer: AVAssetWriter?
   private var input: AVAssetWriterInput?
   private var format: CMAudioFormatDescription?
@@ -18,8 +19,9 @@ public final class AudioFileWriter: @unchecked Sendable {
   public private(set) var dropped = 0
   public var readyOverride: (@Sendable () -> Bool)?
 
-  public init(url: URL, container: Container, sampleRate: Int = 48_000, channels: Int = 1) {
+  public init(url: URL, container: Container, sampleRate: Int = 48_000, channels: Int = 1, driftCorrector: DriftCorrector? = nil) {
     self.url = url; self.container = container; self.sampleRate = sampleRate; self.channels = channels
+    self.driftCorrector = driftCorrector
   }
 
   public var frames: Int64 { lock.lock(); defer { lock.unlock() }; return framesWritten }
@@ -48,22 +50,26 @@ public final class AudioFileWriter: @unchecked Sendable {
   }
 
   @discardableResult
-  public func append(_ chunk: AudioChunk) -> Bool {
+  public func append(_ chunk: AudioChunk, hostNs: UInt64? = nil) -> Bool {
     lock.lock(); defer { lock.unlock() }
     guard chunk.sampleRate == sampleRate, chunk.channels == channels, chunk.frameCount > 0 else { dropped += 1; return false }
     if writer == nil && cafFile == nil { guard startLocked() else { dropped += 1; return false } }
     if let f = cafFile {
-      guard let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(chunk.frameCount)) else { dropped += 1; return false }
-      buf.frameLength = AVAudioFrameCount(chunk.frameCount)
-      chunk.samples.withUnsafeBufferPointer { src in
-        buf.floatChannelData![0].update(from: src.baseAddress!, count: chunk.samples.count)
+      let effective = driftCorrector?.process(chunk, hostNs: hostNs ?? hostNowNs()) ?? chunk
+      guard effective.frameCount > 0 else { return true }
+      guard let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(effective.frameCount)) else { dropped += 1; return false }
+      buf.frameLength = AVAudioFrameCount(effective.frameCount)
+      effective.samples.withUnsafeBufferPointer { src in
+        buf.floatChannelData![0].update(from: src.baseAddress!, count: effective.samples.count)
       }
       do { try f.write(from: buf) } catch { dropped += 1; return false }
-      framesWritten += Int64(chunk.frameCount); return true
+      framesWritten += Int64(effective.frameCount); return true
     }
-    guard let ai = input, let fmt = format, writer?.status == .writing, readyOverride?() ?? ai.isReadyForMoreMediaData,
-          let sb = chunk.sampleBuffer(format: fmt, ptsFrames: framesWritten), ai.append(sb) else { dropped += 1; return false }
-    framesWritten += Int64(chunk.frameCount)
+    guard let ai = input, let fmt = format, writer?.status == .writing, readyOverride?() ?? ai.isReadyForMoreMediaData else { dropped += 1; return false }
+    let effective = driftCorrector?.process(chunk, hostNs: hostNs ?? hostNowNs()) ?? chunk
+    guard effective.frameCount > 0 else { return true }
+    guard let sb = effective.sampleBuffer(format: fmt, ptsFrames: framesWritten), ai.append(sb) else { dropped += 1; return false }
+    framesWritten += Int64(effective.frameCount)
     return true
   }
 

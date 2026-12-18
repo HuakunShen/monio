@@ -45,6 +45,30 @@ final class SharedFixturesTests: XCTestCase {
   /// Checks one document against the expectation file. `label` names the source in failures.
   private func check(_ label: String, _ data: Data, _ expect: [String: Any]) {
     let shouldDecode = expect["decodes"] as? Bool ?? true
+    if (expect["schema"] as? String) == PointerTrackSidecar.schemaName {
+      XCTAssertThrowsError(try ManifestCodec.decode(data), "\(label): pointer sidecar must not decode as recording manifest") {
+        XCTAssertEqual($0 as? ManifestError, .notAManifest)
+      }
+      do {
+        let s = try PointerTrackCodec.decode(data)
+        XCTAssertTrue(shouldDecode, "\(label): expected a pointer sidecar refusal, but it decoded")
+        XCTAssertEqual(s.coordinateSpace, expect["coordinateSpace"] as? String, "\(label): coordinateSpace")
+        XCTAssertEqual(s.includeClicks, expect["includeClicks"] as? Bool, "\(label): includeClicks")
+        XCTAssertEqual(s.includeKeys, expect["includeKeys"] as? Bool, "\(label): includeKeys")
+        XCTAssertEqual(s.samples.count, expect["sampleCount"] as? Int, "\(label): sampleCount")
+        XCTAssertEqual(s.problemCodes, ((expect["problemCodes"] as? [String]) ?? []).sorted(), "\(label): problemCodes")
+      } catch {
+        XCTAssertFalse(shouldDecode, "\(label): expected pointer sidecar to decode, got \(error)")
+        let refusal: String
+        switch error as? ManifestError {
+        case .notAManifest?: refusal = "notAManifest"
+        case .unsupportedManifestVersion?: refusal = "unsupportedManifestVersion"
+        case nil: refusal = "other"
+        }
+        XCTAssertEqual(refusal, expect["refusal"] as? String, "\(label): refusal")
+      }
+      return
+    }
     do {
       let m = try ManifestCodec.decode(data)
       XCTAssertTrue(shouldDecode, "\(label): expected a refusal, but it decoded")
@@ -76,12 +100,35 @@ final class SharedFixturesTests: XCTestCase {
 
   func testEveryDecodableFixtureRoundTrips() throws {
     for name in try SharedFixtureLocation.names() where try SharedFixtureLocation.decodes(name) {
+      let expect = try SharedFixtureLocation.expectation(name)
+      if (expect["schema"] as? String) == PointerTrackSidecar.schemaName {
+        let a = try PointerTrackCodec.decode(try SharedFixtureLocation.data(name))
+        let encoded = try PointerTrackCodec.encode(a)
+        let b = try PointerTrackCodec.decode(encoded)
+        XCTAssertEqual(a, b, "\(name): decode(encode(x)) != x")
+        XCTAssertEqual(encoded, try PointerTrackCodec.encode(b), "\(name): encoding is not stable")
+        check("\(name) re-encoded", encoded, expect)
+        continue
+      }
       let a = try ManifestCodec.decode(try SharedFixtureLocation.data(name))
       let encoded = try ManifestCodec.encode(a)
       let b = try ManifestCodec.decode(encoded)
       XCTAssertEqual(a, b, "\(name): decode(encode(x)) != x")
       XCTAssertEqual(encoded, try ManifestCodec.encode(b), "\(name): encoding is not stable")
-      check("\(name) re-encoded", encoded, try SharedFixtureLocation.expectation(name))
+      check("\(name) re-encoded", encoded, expect)
+    }
+  }
+
+  func testLocalFixturesBundleCopiesMatchSharedFixtures() throws {
+    for file in [
+      "pointer-and-drift.json",
+      "pointer-and-drift.expect.json",
+      "pointer-sidecar.json",
+      "pointer-sidecar.expect.json",
+    ] {
+      let bundled = try XCTUnwrap(Bundle.module.url(forResource: file, withExtension: nil, subdirectory: "Fixtures"), "missing bundled \(file)")
+      let shared = SharedFixtureLocation.directory.appendingPathComponent(file)
+      XCTAssertEqual(try Data(contentsOf: bundled), try Data(contentsOf: shared), "\(file) differs between Fixtures/ and shared-fixtures/")
     }
   }
 
@@ -97,10 +144,16 @@ final class SharedFixturesTests: XCTestCase {
     let swiftDir = root.appendingPathComponent("swift", isDirectory: true)
     try FileManager.default.createDirectory(at: swiftDir, withIntermediateDirectories: true)
     for name in try SharedFixtureLocation.names() where try SharedFixtureLocation.decodes(name) {
+      let expect = try SharedFixtureLocation.expectation(name)
       let rustFile = rustDir.appendingPathComponent("\(name).json")
       let rustData = try XCTUnwrap(try? Data(contentsOf: rustFile), "Rust-encoded file missing: \(rustFile.path)")
-      check("rust-encoded \(name)", rustData, try SharedFixtureLocation.expectation(name))
-      let swiftEncoded = try ManifestCodec.encode(try ManifestCodec.decode(rustData))
+      check("rust-encoded \(name)", rustData, expect)
+      let swiftEncoded: Data
+      if (expect["schema"] as? String) == PointerTrackSidecar.schemaName {
+        swiftEncoded = try PointerTrackCodec.encode(try PointerTrackCodec.decode(rustData))
+      } else {
+        swiftEncoded = try ManifestCodec.encode(try ManifestCodec.decode(rustData))
+      }
       try swiftEncoded.write(to: swiftDir.appendingPathComponent("\(name).json"))
     }
   }

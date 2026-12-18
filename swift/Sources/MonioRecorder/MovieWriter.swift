@@ -24,6 +24,7 @@ public struct MovieWriterConfig: Sendable {
 public final class MovieWriter: @unchecked Sendable {
   public let url: URL
   private let config: MovieWriterConfig
+  public let audioDriftCorrector: DriftCorrector?
   private let lock = NSLock()
   private var writer: AVAssetWriter?
   private var videoInput: AVAssetWriterInput?
@@ -50,8 +51,8 @@ public final class MovieWriter: @unchecked Sendable {
   public var videoReadyOverride: (@Sendable () -> Bool)?
   public var audioReadyOverride: (@Sendable () -> Bool)?
 
-  public init(url: URL, config: MovieWriterConfig = MovieWriterConfig()) {
-    self.url = url; self.config = config
+  public init(url: URL, config: MovieWriterConfig = MovieWriterConfig(), audioDriftCorrector: DriftCorrector? = nil) {
+    self.url = url; self.config = config; self.audioDriftCorrector = audioDriftCorrector
   }
 
   public var hasStarted: Bool { lock.lock(); defer { lock.unlock() }; return started }
@@ -112,14 +113,16 @@ public final class MovieWriter: @unchecked Sendable {
   /// Appends audio. Chunks before the first video frame, or while the input is not ready, are dropped and counted.
   /// Audio time advances by frames written (gapless), starting at the first chunk's media time.
   @discardableResult
-  public func appendAudio(_ chunk: AudioChunk, mediaNs: UInt64) -> Bool {
+  public func appendAudio(_ chunk: AudioChunk, mediaNs: UInt64, driftHostNs: UInt64? = nil) -> Bool {
     lock.lock(); defer { lock.unlock() }
     guard started, !failed, let ai = audioInput, let fmt = audioFormat, chunk.sampleRate == config.audioSampleRate else { droppedAudio += 1; return false }
     let ready = audioReadyOverride?() ?? ai.isReadyForMoreMediaData
     guard ready, writer?.status == .writing else { droppedAudio += 1; return false }
-    if audioBaseFrames == nil { audioBaseFrames = Int64(Double(mediaNs) / 1e9 * Double(chunk.sampleRate)) }
-    guard let sb = chunk.sampleBuffer(format: fmt, ptsFrames: audioBaseFrames! + audioFramesWritten), ai.append(sb) else { droppedAudio += 1; return false }
-    audioFramesWritten += Int64(chunk.frameCount)
+    let effective = audioDriftCorrector?.process(chunk, hostNs: driftHostNs ?? mediaNs) ?? chunk
+    guard effective.frameCount > 0 else { return true }
+    if audioBaseFrames == nil { audioBaseFrames = Int64(Double(mediaNs) / 1e9 * Double(effective.sampleRate)) }
+    guard let sb = effective.sampleBuffer(format: fmt, ptsFrames: audioBaseFrames! + audioFramesWritten), ai.append(sb) else { droppedAudio += 1; return false }
+    audioFramesWritten += Int64(effective.frameCount)
     return true
   }
 
