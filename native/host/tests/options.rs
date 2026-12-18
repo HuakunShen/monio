@@ -112,7 +112,7 @@ fn concurrent_starts_share_no_state_and_one_wins_per_directory() {
 #[cfg(not(unix))]
 #[test]
 fn windows_entry_points_follow_transport_mode() {
-    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[cfg(windows)]
     {
         let observe = |tag: &str, f: Start| {
             let d = dir(tag);
@@ -155,7 +155,7 @@ fn windows_entry_points_follow_transport_mode() {
     }
 }
 
-#[cfg(all(windows, feature = "win-test-transport"))]
+#[cfg(windows)]
 #[test]
 fn windows_concurrent_starts_share_no_state_and_one_wins_per_directory() {
     let (same, gate) = (dir("same"), Arc::new(std::sync::Barrier::new(8)));
@@ -184,7 +184,7 @@ fn windows_concurrent_starts_share_no_state_and_one_wins_per_directory() {
     let _ = std::fs::remove_dir_all(&same);
 }
 
-#[cfg(all(windows, feature = "win-test-transport"))]
+#[cfg(windows)]
 #[test]
 fn windows_start_with_preserves_g1_data_channel_and_attach_refusal() {
     use monio_native_client::{Client, ClientError, DataChannel};

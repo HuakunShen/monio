@@ -1,10 +1,10 @@
-#[cfg(not(unix))]
+#[cfg(any(all(not(unix), not(windows)), test))]
 mod stub;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
-#[cfg(all(windows, feature = "win-test-transport"))]
+#[cfg(windows)]
 pub(crate) mod windows_wire;
 
 #[cfg(all(unix, test))]
@@ -17,15 +17,17 @@ pub use unix::{
 
 #[cfg(not(unix))]
 mod non_unix {
+    #[cfg(not(windows))]
     use super::stub;
-    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[cfg(windows)]
     use super::windows_wire;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     enum StreamKind {
+        #[cfg(not(windows))]
         Stub(stub::Stream),
-        #[cfg(all(windows, feature = "win-test-transport"))]
+        #[cfg(windows)]
         Win(windows_wire::Stream),
     }
 
@@ -34,32 +36,36 @@ mod non_unix {
     impl Stream {
         pub fn try_clone(&self) -> std::io::Result<Self> {
             match &self.0 {
+                #[cfg(not(windows))]
                 StreamKind::Stub(s) => s.try_clone().map(|x| Self(StreamKind::Stub(x))),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 StreamKind::Win(s) => s.try_clone().map(|x| Self(StreamKind::Win(x))),
             }
         }
 
         pub fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
             match &self.0 {
+                #[cfg(not(windows))]
                 StreamKind::Stub(s) => s.shutdown(how),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 StreamKind::Win(s) => s.shutdown(how),
             }
         }
 
         pub fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
             match &self.0 {
+                #[cfg(not(windows))]
                 StreamKind::Stub(s) => s.set_write_timeout(dur),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 StreamKind::Win(s) => s.set_write_timeout(dur),
             }
         }
 
         pub fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
             match &self.0 {
+                #[cfg(not(windows))]
                 StreamKind::Stub(s) => s.set_read_timeout(dur),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 StreamKind::Win(s) => s.set_read_timeout(dur),
             }
         }
@@ -68,8 +74,9 @@ mod non_unix {
     impl std::io::Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             match &mut self.0 {
+                #[cfg(not(windows))]
                 StreamKind::Stub(s) => s.read(buf),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 StreamKind::Win(s) => s.read(buf),
             }
         }
@@ -78,35 +85,39 @@ mod non_unix {
     impl std::io::Write for Stream {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             match &mut self.0 {
+                #[cfg(not(windows))]
                 StreamKind::Stub(s) => s.write(buf),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 StreamKind::Win(s) => s.write(buf),
             }
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
             match &mut self.0 {
+                #[cfg(not(windows))]
                 StreamKind::Stub(s) => s.flush(),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 StreamKind::Win(s) => s.flush(),
             }
         }
     }
 
     enum ListenerKind {
+        #[cfg(not(windows))]
         Stub(stub::Listener),
-        #[cfg(all(windows, feature = "win-test-transport"))]
+        #[cfg(windows)]
         Win(windows_wire::Listener),
     }
 
     pub struct Listener(ListenerKind);
 
     enum IncomingKind<'a> {
+        #[cfg(not(windows))]
         Stub(
             std::iter::Empty<std::io::Result<Stream>>,
             std::marker::PhantomData<&'a ()>,
         ),
-        #[cfg(all(windows, feature = "win-test-transport"))]
+        #[cfg(windows)]
         Win(windows_wire::Incoming<'a>),
     }
 
@@ -117,8 +128,9 @@ mod non_unix {
 
         fn next(&mut self) -> Option<Self::Item> {
             match &mut self.0 {
+                #[cfg(not(windows))]
                 IncomingKind::Stub(it, _) => it.next(),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 IncomingKind::Win(it) => it.next().map(|r| r.map(|x| Stream(StreamKind::Win(x)))),
             }
         }
@@ -127,40 +139,43 @@ mod non_unix {
     impl Listener {
         pub fn incoming(&self) -> Incoming<'_> {
             match &self.0 {
+                #[cfg(not(windows))]
                 ListenerKind::Stub(_) => Incoming(IncomingKind::Stub(
                     std::iter::empty(),
                     std::marker::PhantomData,
                 )),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 ListenerKind::Win(l) => Incoming(IncomingKind::Win(l.incoming())),
             }
         }
     }
 
     pub(crate) enum LockKind {
+        #[cfg(not(windows))]
         Stub(stub::Lock),
-        #[cfg(all(windows, feature = "win-test-transport"))]
+        #[cfg(windows)]
         Win(windows_wire::Lock),
     }
 
     pub struct Lock(pub(crate) LockKind);
 
     pub fn prepare_endpoint(runtime_dir: &Path) -> std::io::Result<(PathBuf, Lock)> {
-        #[cfg(all(windows, feature = "win-test-transport"))]
+        #[cfg(windows)]
         {
-            return windows_wire::prepare_endpoint(runtime_dir)
-                .map(|(p, l)| (p, Lock(LockKind::Win(l))));
+            windows_wire::prepare_endpoint(runtime_dir)
+                .map(|(p, l)| (p, Lock(LockKind::Win(l))))
         }
-        #[allow(unreachable_code)]
+        #[cfg(not(windows))]
         stub::prepare_endpoint(runtime_dir).map(|(p, l)| (p, Lock(LockKind::Stub(l))))
     }
 
     pub fn bind_listener(lock: &mut Lock, socket: &Path) -> std::io::Result<Listener> {
         match &mut lock.0 {
+            #[cfg(not(windows))]
             LockKind::Stub(l) => {
                 stub::bind_listener(l, socket).map(|x| Listener(ListenerKind::Stub(x)))
             }
-            #[cfg(all(windows, feature = "win-test-transport"))]
+            #[cfg(windows)]
             LockKind::Win(l) => {
                 windows_wire::bind_listener(l, socket).map(|x| Listener(ListenerKind::Win(x)))
             }
@@ -172,52 +187,54 @@ mod non_unix {
         token_path: &Path,
         token: &str,
     ) -> std::io::Result<()> {
-        #[cfg(all(windows, feature = "win-test-transport"))]
+        #[cfg(windows)]
         {
-            return windows_wire::write_token_file(runtime_dir, token_path, token);
+            windows_wire::write_token_file(runtime_dir, token_path, token)
         }
-        #[allow(unreachable_code)]
+        #[cfg(not(windows))]
         stub::write_token_file(runtime_dir, token_path, token)
     }
 
     pub fn wake_listener(lock: &Lock, socket: &Path) {
         match &lock.0 {
+            #[cfg(not(windows))]
             LockKind::Stub(l) => stub::wake_listener(l, socket),
-            #[cfg(all(windows, feature = "win-test-transport"))]
+            #[cfg(windows)]
             LockKind::Win(l) => windows_wire::wake_listener(l, socket),
         }
     }
 
     pub fn admit(s: &mut Stream, due: std::time::Instant) -> bool {
         match &mut s.0 {
+            #[cfg(not(windows))]
             StreamKind::Stub(inner) => stub::admit(inner, due),
-            #[cfg(all(windows, feature = "win-test-transport"))]
+            #[cfg(windows)]
             StreamKind::Win(inner) => windows_wire::admit(inner, due),
         }
     }
 
     pub fn connect_raw(runtime_dir: &Path) -> std::io::Result<Stream> {
-        #[cfg(all(windows, feature = "win-test-transport"))]
+        #[cfg(windows)]
         {
-            return windows_wire::connect_raw(runtime_dir).map(|x| Stream(StreamKind::Win(x)));
+            windows_wire::connect_raw(runtime_dir).map(|x| Stream(StreamKind::Win(x)))
         }
-        #[allow(unreachable_code)]
+        #[cfg(not(windows))]
         stub::connect_raw(runtime_dir).map(|x| Stream(StreamKind::Stub(x)))
     }
 
     #[cfg(test)]
     pub fn test_pair() -> std::io::Result<(Stream, Stream)> {
-        #[cfg(all(windows, feature = "win-test-transport"))]
+        #[cfg(windows)]
         {
-            return windows_wire::test_pair()
-                .map(|(a, b)| (Stream(StreamKind::Win(a)), Stream(StreamKind::Win(b))));
+            windows_wire::test_pair()
+                .map(|(a, b)| (Stream(StreamKind::Win(a)), Stream(StreamKind::Win(b))))
         }
-        #[allow(unreachable_code)]
+        #[cfg(not(windows))]
         stub::test_pair().map(|(a, b)| (Stream(StreamKind::Stub(a)), Stream(StreamKind::Stub(b))))
     }
 }
 
-#[cfg(all(windows, feature = "win-test-transport", test))]
+#[cfg(all(windows, test))]
 pub(crate) use non_unix::LockKind;
 #[cfg(all(not(unix), test))]
 pub use non_unix::test_pair;

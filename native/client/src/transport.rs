@@ -68,7 +68,7 @@ mod imp {
     }
 }
 
-#[cfg(all(windows, feature = "win-test-transport"))]
+#[cfg(windows)]
 mod win_imp {
     #![allow(unsafe_op_in_unsafe_fn)]
     use crate::ClientError;
@@ -630,6 +630,7 @@ mod win_imp {
 }
 
 #[cfg(not(unix))]
+#[cfg_attr(windows, allow(dead_code))]
 mod stub_imp {
     use crate::ClientError;
     use std::path::Path;
@@ -666,23 +667,26 @@ mod stub_imp {
 
 #[cfg(not(unix))]
 mod imp {
+    #[cfg(not(windows))]
     use super::stub_imp;
-    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[cfg(windows)]
     use super::win_imp;
     use crate::ClientError;
     use std::path::Path;
 
     pub enum Stream {
+        #[cfg(not(windows))]
         Stub(stub_imp::Stream),
-        #[cfg(all(windows, feature = "win-test-transport"))]
+        #[cfg(windows)]
         Win(win_imp::Stream),
     }
 
     impl std::io::Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             match self {
+                #[cfg(not(windows))]
                 Self::Stub(s) => s.read(buf),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 Self::Win(s) => s.read(buf),
             }
         }
@@ -691,27 +695,29 @@ mod imp {
     impl std::io::Write for Stream {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             match self {
+                #[cfg(not(windows))]
                 Self::Stub(s) => s.write(buf),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 Self::Win(s) => s.write(buf),
             }
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
             match self {
+                #[cfg(not(windows))]
                 Self::Stub(s) => s.flush(),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 Self::Win(s) => s.flush(),
             }
         }
     }
 
     pub fn connect(sock: &Path) -> Result<Stream, ClientError> {
-        #[cfg(all(windows, feature = "win-test-transport"))]
+        #[cfg(windows)]
         {
-            return win_imp::connect(sock).map(Stream::Win);
+            win_imp::connect(sock).map(Stream::Win)
         }
-        #[allow(unreachable_code)]
+        #[cfg(not(windows))]
         stub_imp::connect(sock).map(Stream::Stub)
     }
 }
@@ -742,7 +748,8 @@ mod tests {
         assert_eq!(s.write(&[1u8]).unwrap_err().kind(), ErrorKind::Unsupported);
         assert_eq!(s.flush().unwrap_err().kind(), ErrorKind::Unsupported);
 
-        if !cfg!(feature = "win-test-transport") {
+        #[cfg(not(windows))]
+        {
             let err = Client::connect_with(Path::new("unused.sock"), &"t".repeat(32), "test", 0)
                 .err()
                 .expect("stub connect_with must fail");
@@ -759,9 +766,10 @@ mod tests {
                 "unexpected error: {err:?}"
             );
         }
+        let _ = (Client::connect_with, DataChannel::attach);
     }
 
-    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[cfg(windows)]
     #[test]
     fn windows_client_c03_verifies_user_session_and_logon_sid() {
         use super::win_imp::{TokenIdentityFacts, token_identity_facts, verify_server_identity};
@@ -815,7 +823,7 @@ mod tests {
         assert!(matches!(e4, ClientError::Protocol(ref m) if m.contains("user SID")));
     }
 
-    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[cfg(windows)]
     mod c03_acceptance {
         #![allow(unsafe_op_in_unsafe_fn)]
         use super::super::win_imp::{
@@ -1416,6 +1424,9 @@ mod tests {
                     max_subscriptions_per_session: 4,
                     max_in_flight_reads: 4,
                 },
+                host_id: None,
+                protocol_version: None,
+                min_client_version: None,
             };
             let resp2 = serde_json::to_vec(&json!({
                 "jsonrpc": "2.0",

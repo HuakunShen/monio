@@ -1,4 +1,4 @@
-#![cfg(all(windows, feature = "win-test-transport"))]
+#![cfg(windows)]
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use monio_native_client::{Client, ClientError, DataChannel};
@@ -463,8 +463,7 @@ fn ws1b_host_binary_stays_fail_closed_and_rejects_unapproved_flags() {
         );
     }
 
-    // Even under win-test-transport, monio-host binary stays fail-closed (exit 1, no artifacts)
-    // without spawning --helper.
+    // Missing --helper binary fails closed (exit 3, no artifacts).
     let out = Command::new(bin)
         .args([
             "--runtime-dir",
@@ -474,8 +473,8 @@ fn ws1b_host_binary_stays_fail_closed_and_rejects_unapproved_flags() {
         ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("start failed"));
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot start capture helper"));
     assert!(!rt.join("host.endpoint").exists());
     assert!(!rt.join("host.token").exists());
 }

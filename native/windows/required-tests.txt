@@ -8,3 +8,6 @@ approver all run lib approver::tests::feature_is_built
 cursor all run lib cursor::tests::feature_is_built
 media-probe all run lib media_probe::tests::feature_is_built
 test-bins all run lib test_bins::tests::feature_is_built
+desktop windows run lib desktop::tests::win32_window_provider_lists_windows_without_prompt
+desktop windows run lib desktop::tests::win32_display_provider_lists_displays_and_captures_png
+desktop windows run lib desktop::tests::win32_input_provider_refuses_without_foreground_allowed

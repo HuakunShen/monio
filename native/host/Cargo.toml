@@ -40,8 +40,7 @@ cursor = ["monio-native-core/cursor"]
 encode = ["monio-native-core/encode"]
 scroll-capture = ["monio-native-core/scroll-capture"]
 obs = ["monio-native-core/obs", "dep:monio-native-obs"]
-# Test-only opt-in Windows named-pipe transport wiring for W-S1b verification.
-# Default builds and shipped `monio-host` keep Windows transport fail-closed (`Unsupported`).
+# Deprecated compatibility no-op: Windows named-pipe transport is now wired by default.
 win-test-transport = ["monio-native-client/win-test-transport"]
 
 [dependencies]
@@ -57,12 +56,14 @@ monio-native-obs = { path = "../obs", optional = true }
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+monio-native-windows = { path = "../windows", features = ["desktop"] }
 sha2.workspace = true
 windows = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",

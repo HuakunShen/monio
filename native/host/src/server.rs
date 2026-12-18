@@ -3010,7 +3010,7 @@ mod tests {
         assert_eq!(v["id"], "1");
     }
 
-    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[cfg(windows)]
     #[test]
     fn windows_running_host_stops_when_accept_returns_connection_aborted() {
         let rt = std::env::temp_dir().join(format!("monio-srv-ca-{}", std::process::id()));
@@ -3036,10 +3036,8 @@ mod tests {
         assert!(rt.join("host.endpoint").exists());
         assert!(rt.join("host.token").exists());
 
-        let core_ref = match &h._lock.0 {
-            transport::LockKind::Win(w) => w.pool_lock.as_ref().unwrap().core().clone(),
-            _ => unreachable!(),
-        };
+        let transport::LockKind::Win(w) = &h._lock.0;
+        let core_ref = w.pool_lock.as_ref().unwrap().core().clone();
         // Trigger ConnectionAborted in accept() while RunningHost is still held.
         core_ref.set_test_panic_while_running(true);
 
@@ -3065,7 +3063,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&rt);
     }
 
-    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[cfg(windows)]
     #[test]
     fn windows_running_host_shutdown_is_bounded_when_pool_thread_stalls() {
         let rt = std::env::temp_dir().join(format!("monio-srv-stall-{}", std::process::id()));
@@ -3087,15 +3085,11 @@ mod tests {
         .unwrap();
 
         let (stall_tx, stall_rx) = std::sync::mpsc::channel();
-        let core_ref = match &mut h._lock.0 {
-            transport::LockKind::Win(w) => {
-                let pl = w.pool_lock.as_mut().unwrap();
-                pl.set_join_timeout(Duration::from_millis(150));
-                pl.core().set_test_stall_before_park_rx(stall_rx);
-                pl.core().clone()
-            }
-            _ => unreachable!(),
-        };
+        let transport::LockKind::Win(w) = &mut h._lock.0;
+        let pl = w.pool_lock.as_mut().unwrap();
+        pl.set_join_timeout(Duration::from_millis(150));
+        pl.core().set_test_stall_before_park_rx(stall_rx);
+        let core_ref = pl.core().clone();
 
         let t0 = std::time::Instant::now();
         h.shutdown();
@@ -3131,7 +3125,7 @@ mod tests {
         let _ = stall_tx.send(());
     }
 
-    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[cfg(windows)]
     #[ignore = "child-process helper invoked by windows_t_shut_5_real_start_token_fail_and_second_process_race"]
     #[test]
     fn windows_t_shut_5_squatter_helper() {
@@ -3206,7 +3200,7 @@ mod tests {
         std::fs::write(&out, format!("{attempts} {violations}")).unwrap();
     }
 
-    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[cfg(windows)]
     #[test]
     fn windows_t_shut_5_real_start_token_fail_and_second_process_race() {
         let w = std::env::temp_dir().join(format!("monio-srv-tshut5-{}", std::process::id()));
@@ -3305,7 +3299,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&w);
     }
 
-    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[cfg(windows)]
     #[test]
     fn windows_g1_data_channel_refused_and_tickets_stay_empty_and_nc() {
         let rt = std::env::temp_dir().join(format!("monio-srv-g1-{}", std::process::id()));

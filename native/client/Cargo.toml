@@ -29,8 +29,7 @@ cursor = []
 encode = []
 scroll-capture = []
 obs = []
-# Test-only opt-in Windows named-pipe client transport for W-S1b verification.
-# Default builds keep Windows client transport fail-closed (`Unsupported`).
+# Deprecated compatibility no-op: Windows named-pipe client transport is now wired by default.
 win-test-transport = []
 
 [dependencies]

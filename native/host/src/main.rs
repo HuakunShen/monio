@@ -46,8 +46,25 @@ fn install_stop_handlers() {
     }
 }
 
-/// Windows: the host binary never reaches a serving loop (see the `cfg!(windows)` exit in `main`).
-#[cfg(not(unix))]
+#[cfg(windows)]
+unsafe extern "system" fn on_console_ctrl(ctrl_type: u32) -> windows::Win32::Foundation::BOOL {
+    use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT};
+    if matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT) {
+        STOP_SIGNAL.store(true, Ordering::SeqCst);
+        return windows::Win32::Foundation::BOOL(1);
+    }
+    windows::Win32::Foundation::BOOL(0)
+}
+
+#[cfg(windows)]
+fn install_stop_handlers() {
+    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(Some(on_console_ctrl)), true);
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn install_stop_handlers() {}
 
 fn main() {
@@ -324,18 +341,11 @@ fn main() {
         eprintln!("--runtime-dir is required");
         std::process::exit(2)
     };
-    // Windows (merge I-1, from the native-windows branch): the host binary stays disabled until W-S5b and review.
-    // The privilege checks (C-04) still run first. `cfg!` (not `#[cfg]`) keeps the rest of `main` compiled and checked.
+    // Windows: enforce C-04 unprivileged session check before serving over the named pipe.
     #[cfg(windows)]
     if let Err(reason) = win_priv::check_unprivileged_session() {
         eprintln!("{reason}");
         std::process::exit(2);
-    }
-    if cfg!(windows) {
-        eprintln!(
-            "start failed: Windows monio-host binary remains disabled until W-S5b and Fable review (Unsupported)"
-        );
-        std::process::exit(1);
     }
     let runtime_dir = std::path::PathBuf::from(&dir);
     // Parent watch only for an embedder-owned host (--token-fd); a launchd or hand-started host is unchanged.
@@ -384,7 +394,16 @@ fn main() {
                 }
             }
         } else {
-            None
+            #[cfg(windows)]
+            {
+                Some(std::sync::Arc::new(
+                    monio_native_windows::desktop::Win32WindowProvider,
+                ) as std::sync::Arc<dyn WindowProvider>)
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
         };
     }
     #[cfg(feature = "ui-tree")]
@@ -418,7 +437,16 @@ fn main() {
                 }
             }
         } else {
-            None
+            #[cfg(windows)]
+            {
+                Some(std::sync::Arc::new(
+                    monio_native_windows::desktop::Win32InputProvider,
+                ) as std::sync::Arc<dyn InputProvider>)
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
         };
     }
     #[cfg(feature = "display")]
@@ -436,7 +464,16 @@ fn main() {
                 }
             }
         } else {
-            None
+            #[cfg(windows)]
+            {
+                Some(std::sync::Arc::new(
+                    monio_native_windows::desktop::Win32DisplayProvider,
+                ) as std::sync::Arc<dyn DisplayProvider>)
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
         };
     }
     #[cfg(feature = "record")]
