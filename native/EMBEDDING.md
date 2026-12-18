@@ -115,5 +115,23 @@ runtime dir after its parent is SIGKILLed and must be stopped explicitly (or, on
 Proven: those markers are absent from the cua artifacts and present in the studio artifacts, for the build tested on 2026-12-18.
 NOT proven: RPC method-name strings of uncompiled groups (for example `record.start` in the host registry table) remain in the cua host by design (`host.describe` reports them as `notCompiledIn`); the marker list is a sample of the record, display and editor code, not a full symbol inventory; the cua check is only as strong as the names it lists; a missing `MonioDemo.app` makes the Info.plist check pass vacuously (it reads nothing); the cua and studio hosts are not run, only inspected; and no Windows or Linux artifact is covered.
 
+## First run: permissions (G12)
+macOS grants Screen Recording, Accessibility, Input Monitoring, Microphone and Camera to the RESPONSIBLE app of a
+process chain (your app bundle when it launches the host, the terminal when a shell does). monio never asks the OS
+for a permission and never opens a dialog: your app shows the guide, a person flips the switch.
+- Ask the running host: `permissions.check` with params `{}` returns `monio.permissions.v1`: per group `status`
+  (`granted`, `denied`, `notDetermined`, `notGranted`, `unknown`, `unsupported`, `notApplicable`, `notRequired`) and
+  `needs[]` with `permission`, `state`, `evidence` (`osQuery` or `simulated`), `heldBy` (`binary`, `path`,
+  `responsibleBundleId`, inferred), `howToGrant` text and `settingsUrl` (an `x-apple.systempreferences:` string you
+  may open from a user's click in YOUR app), plus ordered `steps`. `permissions.check {"capability": ...}` is unchanged.
+- Terminal: `monio --runtime-dir DIR permissions guide [--json]` (host answers), `monio permissions guide` (this
+  terminal's own grants), `--simulate "screenRecording=granted,camera=denied"` for a SIMULATED report.
+  `monio permissions open accessibility` opens the pane only for a person at a TTY; it refuses under MCP, a host, or
+  piped stdin. Set `MONIO_VIA_HOST=1` when your app spawns `monio`.
+- After a person enables a switch, the app usually has to quit and reopen before the grant applies.
+- Windows/Linux: groups report `notApplicable` or `unsupported` with a reason; nothing is reported granted.
+- Not proven: that macOS attributes a helper's grant to your bundle on every machine (M02); mic/camera state in the
+  CLI-only path (`unknown`). Details: `G12-DESIGN.md`.
+
 ## Not verified
 Whether macOS attributes a spawned child's permission to the embedder or to the helper (design 19 test T1, must be run first); embedding in Xross itself (round 1 does not touch Xross); Windows and Linux hosts.

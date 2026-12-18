@@ -48,6 +48,7 @@ UI, input and coordinates
 
 Contributors
 - [T. Host tests fail spuriously (build-order pitfall)](#t-host-tests-fail-spuriously-build-order-pitfall)
+- [U. `permissions open` refused: "stdin is not a terminal"](#u-permissions-open-refused-stdin-is-not-a-terminal)
 
 Also: [What is REAL and what is SIMULATED today](#what-is-real-and-what-is-simulated-today)
 
@@ -123,7 +124,13 @@ Each denied capability has one reason. The reason tells you who must act.
 
 - **Symptom.** Capture returns black or no frames, recording refuses with `screenRecordingNotGranted` or `microphoneNotGranted`, input returns `accessibilityNotGranted`, or the hook reports missing Input Monitoring.
 - **Cause.** macOS has not granted that permission to the process responsible for the host or helper (macOS attributes it to the launching app, e.g. Terminal, an IDE, or the embedding app).
-- **Confirm (read-only, never prompts).** Use the Swift permissions CLI built from this repo:
+- **Confirm (read-only, never prompts).** First ask the host which process holds which grant (G12 report; `heldBy.responsibleBundleId` is the app to enable, inferred):
+  ```sh
+  <build-dir>/debug/monio --runtime-dir <runtime-dir> permissions guide
+  # without --runtime-dir it reads the terminal's own grants (preflight only); mic/camera show "unknown" there.
+  # ran 2026-12-18 (local, REAL preflight on a Mac): screenRecording granted, accessibility granted, inputMonitoring granted (osQuery)
+  ```
+  Or use the Swift permissions CLI built from this repo:
   ```sh
   cd <repo>/swift && swift build -c debug --product monio-permissions --scratch-path <swift-build-dir>
   <swift-build-dir>/debug/monio-permissions status --json
@@ -326,6 +333,20 @@ Each denied capability has one reason. The reason tells you who must act.
   ```
 - **Fix.** Give each feature set its own `CARGO_TARGET_DIR` (for example `<build-dir>-default` and `<build-dir>-featured`), and rebuild both with `cargo build --workspace --bins`. Keep target dirs off the system disk, as the repo's rules require.
 - **Marker.** None.
+
+---
+
+## U. `permissions open` refused: "stdin is not a terminal"
+
+- **Symptom.** `monio permissions open screenRecording` exits 2 with `permissions open: refused: stdin is not a terminal` or `MONIO_VIA_MCP or MONIO_VIA_HOST is set`.
+- **Cause.** By design: the command only opens a System Settings pane for a person typing in a terminal. An AI assistant's shell, an MCP server, a host-spawned process or a pipe has no TTY on stdin, and embedders set `MONIO_VIA_HOST`.
+- **Confirm (read-only).**
+  ```sh
+  <build-dir>/debug/monio permissions open screenRecording </dev/null; echo "exit=$?"
+  # ran 2026-12-18: permissions open: refused: stdin is not a terminal; a person must run this command themselves / exit=2
+  ```
+- **Fix.** `[NEVER AUTOMATE]` Do not work around it (no `script`, `expect`, unsetting the variable on the user's behalf). Give the user the pane name from `monio permissions guide` and let them run `monio permissions open <pane>` in their own terminal, or open System Settings > Privacy & Security themselves.
+- **Marker.** `[NEVER AUTOMATE]`
 
 ---
 

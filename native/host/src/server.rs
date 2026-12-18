@@ -1144,6 +1144,53 @@ fn need_session(s: &Option<Arc<Session>>) -> Result<Arc<Session>, RpcError> {
             .next("session.open")
     })
 }
+/// G12 report from the host's own read-only probes (helper preflight or the configured probe). Never prompts.
+fn permissions_report(sh: &Shared) -> monio_native_core::permissions_guide::PermissionsReport {
+    use monio_native_core::permissions::State;
+    use monio_native_core::permissions_guide::{
+        AttributionContext, GrantState, OsPermission, OsPermissionReader, Platform, Reading,
+        build_report,
+    };
+    struct HostReader<'a>(&'a Shared);
+    impl OsPermissionReader for HostReader<'_> {
+        fn read(&self, group: &str, _p: OsPermission) -> Reading {
+            let cap = monio_native_core::registry::GROUPS
+                .iter()
+                .find(|g| g.id == group)
+                .and_then(|g| g.capabilities.first())
+                .copied()
+                .unwrap_or("");
+            let st = self
+                .0
+                .hub
+                .provider_permission(cap)
+                .unwrap_or_else(|| self.0.probe.check(cap));
+            Reading {
+                state: match st.state {
+                    State::Granted => GrantState::Granted,
+                    State::Denied => GrantState::Denied,
+                    State::NotDetermined => GrantState::NotDetermined,
+                    State::Unknown => GrantState::Unknown,
+                    State::Unsupported => GrantState::Unsupported,
+                },
+                evidence: st.evidence,
+                source: format!("monio-host permissions.check({cap})"),
+            }
+        }
+    }
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "monio-host".into());
+    let ctx = AttributionContext {
+        measured_by: format!("monio-host {exe}"),
+        paths: [("monio-host".to_string(), exe)].into_iter().collect(),
+        responsible_bundle_id: std::env::var("__CFBundleIdentifier")
+            .ok()
+            .filter(|b| !b.is_empty() && b.len() <= 255),
+    };
+    build_report(Platform::current(), &HostReader(sh), &ctx)
+}
+
 fn param<'a>(p: &'a Value, k: &str) -> Result<&'a str, RpcError> {
     p.get(k).and_then(Value::as_str).ok_or_else(|| {
         RpcError::new(
@@ -1375,6 +1422,11 @@ fn dispatch(
             Ok(json!({"closed": true}))
         }
         "permissions.check" => {
+            // G12: without `capability` the answer is the whole first-run report (every group, which OS permission,
+            // which process holds it, how a person grants it). Read-only: the same probes as the per-capability form.
+            if p.get("capability").is_none() {
+                return Ok(serde_json::to_value(permissions_report(sh)).unwrap());
+            }
             let cap = param(&p, "capability")?;
             let st = sh
                 .hub

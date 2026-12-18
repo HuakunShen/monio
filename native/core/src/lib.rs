@@ -19,6 +19,7 @@ pub mod input;
 #[cfg(any(feature = "input-hook", feature = "input-inject"))]
 pub mod inputhook;
 pub mod permissions;
+pub mod permissions_guide;
 pub mod protocol;
 pub mod queue;
 #[cfg(feature = "record")]
