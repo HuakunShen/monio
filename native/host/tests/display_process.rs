@@ -40,8 +40,7 @@ fn capture_writes_nothing_and_kill9_leaves_nothing() {
         // Nothing but the host's own files exists while the images are in the caller's hands.
         assert_eq!(files(&h.base), before, "capture created a file");
     }
-    let pid = h.child.id() as i32;
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let _ = h.child.kill();
     let _ = h.child.wait();
     let after = files(&h.base);
     assert_eq!(
@@ -60,11 +59,13 @@ fn capture_writes_nothing_and_kill9_leaves_nothing() {
 fn host_child_is_gone_after_the_test_hygiene_guard() {
     // HostChild reaps on drop; this asserts the pid really is gone (no leaked monio-host of ours).
     let h = host();
+    #[cfg(unix)]
     let pid = h.child.id() as i32;
     let mut c = session(&h);
     c.call("display.list", json!({})).unwrap();
     drop(c);
     drop(h);
+    #[cfg(unix)]
     assert!(
         unsafe { libc::kill(pid, 0) } != 0,
         "monio-host {pid} still alive"

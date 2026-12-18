@@ -19,7 +19,8 @@ struct Mcp {
 }
 
 async fn stdio_mcp(h: &Host, tools: Option<&str>) -> Mcp {
-    let cli = PathBuf::from(env!("CARGO_BIN_EXE_monio-host")).with_file_name("monio");
+    let cli_name = if cfg!(windows) { "monio.exe" } else { "monio" };
+    let cli = PathBuf::from(env!("CARGO_BIN_EXE_monio-host")).with_file_name(cli_name);
     assert!(cli.exists(), "monio not built next to monio-host: {cli:?}");
     let mut cmd = tokio::process::Command::new(cli);
     cmd.args(["--runtime-dir", h.rt.to_str().unwrap(), "mcp"]);

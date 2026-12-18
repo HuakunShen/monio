@@ -1,4 +1,3 @@
-#![cfg(unix)]
 #![allow(clippy::result_large_err)]
 #[path = "s04_support/mod.rs"]
 mod support;
@@ -45,6 +44,7 @@ mod with_display {
     };
     use monio_native_core::error::{ErrorCode, RpcError};
     use serde_json::json;
+    #[cfg(unix)]
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -504,6 +504,7 @@ mod with_display {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn helper_v2_binary_fd_pipe_delivers_over_32mib_and_recovers_on_eof() {
         let dir = PathBuf::from(format!(
@@ -606,6 +607,97 @@ for line in sys.stdin:
             }),
         ));
         assert_eq!(crash.code, ErrorCode::Unsupported);
+
+        drop(c);
+        h.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_display_provider_full_snapshot_through_display_host_and_snapshot_channel() {
+        let dir = scratch("dsnap-win32");
+        let rt = dir.join("rt");
+        let prov: Arc<dyn DisplayProvider> =
+            Arc::new(monio_native_windows::desktop::Win32DisplayProvider);
+        let h = monio_native_host::start_with(
+            monio_native_host::HostConfig {
+                runtime_dir: rt.clone(),
+                approve: monio_native_host::Approve::All,
+                granted_capabilities: vec!["screen.display.read".into()],
+                token: None,
+                preauth_ms: 0,
+                lease_ms: 0,
+                session_policy: None,
+                require_challenge: true,
+                peer_requirement: None,
+            },
+            SyntheticProvider::lab(Duration::from_millis(5)),
+            monio_native_host::DesktopBackends {
+                display: Some(prov),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut c = Client::connect(&rt, "win32-snap").unwrap();
+        c.open_session_with(&["metadata.list", "screen.display.read"])
+            .unwrap();
+        let list = c.call("display.list", json!({})).unwrap();
+        assert_eq!(list["provider"], "win32-gdi");
+        assert_eq!(list["simulated"], false);
+        let layout_gen = list["layoutGeneration"].as_u64().unwrap();
+        let d0 = &list["displays"].as_array().unwrap()[0];
+        let display_id = d0["displayId"].as_str().unwrap().to_string();
+        let pw = d0["pixelSize"]["w"].as_u64().unwrap() as u32;
+        let ph = d0["pixelSize"]["h"].as_u64().unwrap() as u32;
+        c.call("display.pick", json!({ "displayId": display_id }))
+            .unwrap();
+
+        // 1) Full-resolution BGRA8 premul snapshot over named-pipe SnapshotChannel.
+        let full = c
+            .snapshot(json!({
+                "displayId": display_id,
+                "layoutGeneration": layout_gen,
+                "encoding": "bgra8-premul"
+            }))
+            .expect("full-res Win32 BGRA8 snapshot must succeed");
+        assert_eq!((full.width, full.height), (pw, ph));
+        assert_eq!(full.stride, pw * 4);
+        assert_eq!(full.bytes.len(), (pw as usize) * (ph as usize) * 4);
+        assert_eq!(full.encoding, "bgra8-premul");
+        assert_eq!(full.color_space, "sRGB");
+        assert!(full.captured_at_monotonic_ns > 0);
+        assert_eq!(sha256_hex(&full.bytes), full.sha256);
+        let (chunks, _) = full.bytes.as_chunks::<4>();
+        assert!(chunks.iter().all(|px| px[3] == 255));
+
+        // 2) Lossless PNG region snapshot (> INLINE_MAX_BYTES) over SnapshotChannel.
+        let rw = 300.min(pw);
+        let rh = 300.min(ph);
+        let png = c
+            .snapshot(json!({
+                "displayId": display_id,
+                "layoutGeneration": layout_gen,
+                "region": { "x": 0, "y": 0, "w": rw, "h": rh },
+                "encoding": "png"
+            }))
+            .expect("lossless Win32 PNG snapshot must succeed");
+        let (dw, dh, rgb) = decode_stored_png(&png.bytes).expect("stored PNG must decode");
+        assert_eq!((dw, dh), (rw, rh));
+        assert_eq!(rgb.len(), (rw as usize) * (rh as usize) * 3);
+
+        // 3) Exact un-clamped region outside display is refused.
+        let oob = refused(c.call(
+            "display.snapshot",
+            json!({
+                "displayId": display_id,
+                "region": { "x": pw - 2, "y": 0, "w": 10, "h": 10 },
+                "encoding": "bgra8-premul"
+            }),
+        ));
+        assert_eq!(oob.code, ErrorCode::BadRequest);
+        assert_eq!(oob.reason.as_deref(), Some("regionOutsideDisplay"));
 
         drop(c);
         h.shutdown();

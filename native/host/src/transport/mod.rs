@@ -69,6 +69,13 @@ mod non_unix {
                 StreamKind::Win(s) => s.set_read_timeout(dur),
             }
         }
+
+        #[cfg(windows)]
+        pub(crate) fn raw_handle(&self) -> ::windows::Win32::Foundation::HANDLE {
+            match &self.0 {
+                StreamKind::Win(s) => s.handle(),
+            }
+        }
     }
 
     impl std::io::Read for Stream {
@@ -162,8 +169,7 @@ mod non_unix {
     pub fn prepare_endpoint(runtime_dir: &Path) -> std::io::Result<(PathBuf, Lock)> {
         #[cfg(windows)]
         {
-            windows_wire::prepare_endpoint(runtime_dir)
-                .map(|(p, l)| (p, Lock(LockKind::Win(l))))
+            windows_wire::prepare_endpoint(runtime_dir).map(|(p, l)| (p, Lock(LockKind::Win(l))))
         }
         #[cfg(not(windows))]
         stub::prepare_endpoint(runtime_dir).map(|(p, l)| (p, Lock(LockKind::Stub(l))))

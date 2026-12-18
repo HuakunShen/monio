@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! H1 RuntimeManager unit/process-level tests: single-host 32-way concurrency, half cancelled
 //! mid-start, bounded launch retry + cleanup, idle-boundary re-acquire, owner draining, and
 //! stale-generation lease drop safety.

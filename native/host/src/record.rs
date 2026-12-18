@@ -242,14 +242,34 @@ fn hash_params(
 
 /// Free bytes for unprivileged writers on the filesystem holding `dir`.
 fn free_bytes(dir: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
-        return None;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
     }
-    #[allow(clippy::unnecessary_cast)]
-    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        use windows::core::PCWSTR;
+        let w: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut avail = 0u64;
+        unsafe {
+            GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut avail), None, None).ok()?;
+        }
+        Some(avail)
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = dir;
+        None
+    }
 }
 
 fn utc_now() -> String {
@@ -351,13 +371,17 @@ impl RecordHost {
             ));
         }
         if !self.dir.exists() {
-            use std::os::unix::fs::DirBuilderExt;
-            if std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&self.dir)
-                .is_err()
-            {
+            #[cfg(unix)]
+            let created = {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&self.dir)
+            };
+            #[cfg(not(unix))]
+            let created = std::fs::create_dir_all(&self.dir);
+            if created.is_err() {
                 return Some((
                     "storageUnavailable",
                     "cannot create the recordings directory".into(),
@@ -407,20 +431,44 @@ impl RecordHost {
     }
 
     fn take_dir_lock(&self) -> Result<std::fs::File, ()> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.dir.join("owner.lock"))
-            .map_err(|_| ())?;
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(());
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::OpenOptionsExt;
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(self.dir.join("owner.lock"))
+                .map_err(|_| ())?;
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(());
+            }
+            Ok(f)
         }
-        Ok(f)
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock_path = self.dir.join("owner.lock");
+            if let Ok(md) = std::fs::symlink_metadata(&lock_path)
+                && !md.file_type().is_file()
+            {
+                return Err(());
+            }
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .share_mode(0)
+                .open(lock_path)
+                .map_err(|_| ())
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            Err(())
+        }
     }
 
     pub(crate) fn available(&self) -> bool {

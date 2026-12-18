@@ -1,4 +1,4 @@
-#![cfg(feature = "record")]
+#![cfg(all(unix, feature = "record"))]
 //! Group `record` lifecycle in the host (design 05 section 2, slice R2). SIMULATED provider only
 //! (`SyntheticRecorder`: placeholder bytes, valid manifest); the REAL helper recorder is NOT RUN here (slice R4).
 #[path = "record_support/mod.rs"]

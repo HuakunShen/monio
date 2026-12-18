@@ -1,4 +1,9 @@
-#![cfg(all(feature = "trajectory", feature = "input-control", feature = "window"))]
+#![cfg(all(
+    unix,
+    feature = "trajectory",
+    feature = "input-control",
+    feature = "window"
+))]
 //! Group `trajectory` with the real `monio-host` binary (SIMULATED providers via `--synthetic`): SIGKILL leaves a
 //! `.partial` the next host lists as recoverable and never deletes, renames or exports; no flag starts a trajectory;
 //! bad flags exit 2; the MCP trajectory tools are absent unless named.

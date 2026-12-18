@@ -1,4 +1,4 @@
-#![cfg(feature = "display")]
+#![cfg(all(unix, feature = "display"))]
 #![allow(clippy::result_large_err)]
 //! `HelperDisplay` (the Rust side of `monio-display-helper`) against a FAKE helper (python3) speaking the helper's line
 //! protocol, behind a real in-process host: SIMULATED helper, REAL Rust code. The REAL ScreenCaptureKit helper is NOT RUN.

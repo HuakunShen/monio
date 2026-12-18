@@ -29,7 +29,10 @@ pub const DEFAULT_FEATURES_ON: bool = cfg!(all(
 pub fn scratch(tag: &str) -> PathBuf {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(unix)]
     let base = PathBuf::from(std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into()));
+    #[cfg(not(unix))]
+    let base = std::env::temp_dir();
     let d = base.join(format!("s04-{}-{n}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -128,7 +131,8 @@ pub fn strings(v: &Value) -> Vec<String> {
 
 /// The `monio` CLI, built next to `monio-host` by `cargo build --workspace --bins`.
 pub fn monio_cli() -> PathBuf {
-    let p = PathBuf::from(env!("CARGO_BIN_EXE_monio-host")).with_file_name("monio");
+    let bin_name = if cfg!(windows) { "monio.exe" } else { "monio" };
+    let p = PathBuf::from(env!("CARGO_BIN_EXE_monio-host")).with_file_name(bin_name);
     assert!(
         p.exists(),
         "monio not built next to monio-host (run cargo build --workspace --bins): {p:?}"

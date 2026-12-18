@@ -508,12 +508,12 @@ enum TicketKind {
     #[cfg(feature = "display")]
     Snapshot {
         snapshot_id: String,
-        owner_pid: Option<i32>,
     },
 }
 
 struct TicketEntry {
     session_id: String,
+    owner_pid: Option<i32>,
     kind: TicketKind,
     expires_at: std::time::Instant,
 }
@@ -535,8 +535,6 @@ struct Shared {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// One-time data-channel tickets: ticket -> TicketEntry.
     tickets: Mutex<HashMap<String, TicketEntry>>,
-    #[cfg(all(windows, test))]
-    test_bypass_data_gate_nc: AtomicBool,
     probe: Box<dyn PermissionProbe>,
     conns: AtomicU64,
     counters: Mutex<HashMap<(String, String), u64>>, // simulated fixture state
@@ -579,22 +577,6 @@ struct Shared {
     scroll_capture: crate::scroll_capture::ScrollCaptureHost,
     #[cfg(feature = "obs")]
     obs: crate::obs::ObsHost,
-}
-
-#[cfg(not(windows))]
-const fn data_channel_disabled_on_windows(_sh: &Shared) -> bool {
-    false
-}
-
-#[cfg(all(windows, not(test)))]
-#[allow(dead_code)]
-const fn data_channel_disabled_on_windows(_sh: &Shared) -> bool {
-    true
-}
-
-#[cfg(all(windows, test))]
-fn data_channel_disabled_on_windows(sh: &Shared) -> bool {
-    !sh.test_bypass_data_gate_nc.load(Ordering::SeqCst)
 }
 
 /// Starts a host with default settings.
@@ -665,8 +647,6 @@ pub fn start_with(
         policy: cfg.session_policy,
         deadlines: Mutex::new(Vec::new()),
         tickets: Mutex::new(HashMap::new()),
-        #[cfg(all(windows, test))]
-        test_bypass_data_gate_nc: AtomicBool::new(false),
         require_challenge: cfg.require_challenge,
         peer_requirement: cfg.peer_requirement,
         lease: Duration::from_millis(if cfg.lease_ms == 0 {
@@ -1192,16 +1172,6 @@ fn serve_data(
             &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"error":e.to_json()})).unwrap(),
         );
     };
-    if data_channel_disabled_on_windows(sh) {
-        return fail(
-            c,
-            RpcError::new(
-                ErrorCode::Unsupported,
-                "data.attach",
-                "data channel requires W-S5b process-bound tickets on Windows",
-            ),
-        );
-    }
     let bad = || RpcError::new(ErrorCode::NotAuthorized, "data.attach", "bad ticket");
     let Some(ticket) = p.get("ticket").and_then(Value::as_str) else {
         return fail(c, bad());
@@ -1210,8 +1180,8 @@ fn serve_data(
     if let Some(e) = stale_host_ref(sh, "data.attach", p) {
         return fail(c, e);
     }
-    // Validate snapshot binding & peer identity BEFORE atomically consuming a valid ticket so an unauthorized
-    // caller cannot burn or hijack another session's snapshot ticket.
+    // Validate peer PID binding & snapshot proof BEFORE atomically consuming a valid ticket so an
+    // unauthorized caller cannot burn or hijack another process's ticket.
     let (entry, s) = {
         let mut tickets = sh.tickets.lock().unwrap();
         let now = std::time::Instant::now();
@@ -1227,27 +1197,31 @@ fn serve_data(
                 RpcError::new(ErrorCode::Stopped, "data.attach", "session stopped"),
             );
         }
+        #[cfg(windows)]
+        let pid_ok = match (peek.owner_pid, peer_info.pid) {
+            (Some(op), Some(cp)) => op == cp,
+            _ => false,
+        };
+        #[cfg(not(windows))]
+        let pid_ok = match (peek.owner_pid, peer_info.pid) {
+            (Some(op), Some(cp)) => op == cp,
+            _ => true,
+        };
+        if !pid_ok {
+            return fail(
+                c,
+                RpcError::new(
+                    ErrorCode::NotAuthorized,
+                    "data.attach",
+                    "ticket belongs to a different peer process",
+                )
+                .reason("peerMismatch"),
+            );
+        }
         #[cfg(feature = "display")]
-        if let TicketKind::Snapshot {
-            snapshot_id,
-            owner_pid,
-        } = &peek.kind
-        {
+        if let TicketKind::Snapshot { snapshot_id } = &peek.kind {
             if p.get("snapshotId").and_then(Value::as_str) != Some(snapshot_id.as_str()) {
                 return fail(c, bad());
-            }
-            if let (Some(op), Some(cp)) = (*owner_pid, peer_info.pid)
-                && op != cp
-            {
-                return fail(
-                    c,
-                    RpcError::new(
-                        ErrorCode::NotAuthorized,
-                        "data.attach",
-                        "snapshot ticket belongs to a different peer process",
-                    )
-                    .reason("peerMismatch"),
-                );
             }
             let want_proof = monio_native_core::protocol::proof(
                 &sh.token,
@@ -1266,7 +1240,6 @@ fn serve_data(
                 );
             }
         }
-        let _ = peer_info;
         let consumed = tickets.remove(ticket).unwrap();
         (consumed, sess)
     };
@@ -2058,12 +2031,14 @@ fn dispatch(
         "capture.dataChannel" => {
             let s = need_session(session)?;
             require(&s, "screen.read", "capture.dataChannel")?;
-            if data_channel_disabled_on_windows(sh) {
+            #[cfg(windows)]
+            if peer_info.pid.is_none() {
                 return Err(RpcError::new(
-                    ErrorCode::Unsupported,
+                    ErrorCode::NotAuthorized,
                     "capture.dataChannel",
-                    "data channel requires W-S5b process-bound tickets on Windows",
-                ));
+                    "unable to verify peer process id for data channel ticket",
+                )
+                .reason("peerIdentityUnavailable"));
             }
             let sid = param(&p, "subscription")?;
             if sh.hub.session_of(sid).as_deref() != Some(&s.id)
@@ -2090,6 +2065,7 @@ fn dispatch(
                 ticket.clone(),
                 TicketEntry {
                     session_id: s.id.clone(),
+                    owner_pid: peer_info.pid,
                     kind: TicketKind::Subscription(sid.to_string()),
                     expires_at: now + Duration::from_secs(10),
                 },
@@ -2136,12 +2112,14 @@ fn dispatch(
         "audio.dataChannel" => {
             let s = need_session(session)?;
             require(&s, "audio.system", "audio.dataChannel")?;
-            if data_channel_disabled_on_windows(sh) {
+            #[cfg(windows)]
+            if peer_info.pid.is_none() {
                 return Err(RpcError::new(
-                    ErrorCode::Unsupported,
+                    ErrorCode::NotAuthorized,
                     "audio.dataChannel",
-                    "data channel requires W-S5b process-bound tickets on Windows",
-                ));
+                    "unable to verify peer process id for data channel ticket",
+                )
+                .reason("peerIdentityUnavailable"));
             }
             let sid = param(&p, "subscription")?;
             if sh.hub.audio.session_of(sid).as_deref() != Some(&s.id)
@@ -2170,6 +2148,7 @@ fn dispatch(
                 ticket.clone(),
                 TicketEntry {
                     session_id: s.id.clone(),
+                    owner_pid: peer_info.pid,
                     kind: TicketKind::Subscription(sid.to_string()),
                     expires_at: now + Duration::from_secs(10),
                 },
@@ -2993,12 +2972,14 @@ fn display_call(
         return Err(stopped());
     }
     if method == "display.snapshot" {
-        if data_channel_disabled_on_windows(sh) {
+        #[cfg(windows)]
+        if peer_info.pid.is_none() {
             return Err(RpcError::new(
-                ErrorCode::Unsupported,
+                ErrorCode::NotAuthorized,
                 method,
-                "snapshot binary channel requires W-S5b process-bound tickets on Windows",
-            ));
+                "unable to verify peer process id for snapshot ticket",
+            )
+            .reason("peerIdentityUnavailable"));
         }
         let meta = sh.display.stage_snapshot(&sh.hub.host_epoch, &s.id, p)?;
         if !s.writable.load(Ordering::SeqCst) {
@@ -3023,9 +3004,9 @@ fn display_call(
                 ticket.clone(),
                 TicketEntry {
                     session_id: s.id.clone(),
+                    owner_pid: peer_info.pid,
                     kind: TicketKind::Snapshot {
                         snapshot_id: meta.snapshot_id.clone(),
-                        owner_pid: peer_info.pid,
                     },
                     expires_at: now + Duration::from_millis(meta.attach_within_ms),
                 },
@@ -3943,8 +3924,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_g1_data_channel_refused_and_tickets_stay_empty_and_nc() {
-        let rt = std::env::temp_dir().join(format!("monio-srv-g1-{}", std::process::id()));
+    fn windows_ws5b_data_channel_tickets_bind_peer_pid_and_enforce_single_use() {
+        let rt = std::env::temp_dir().join(format!("monio-srv-ws5b-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&rt);
         let h = start(
             HostConfig {
@@ -3962,7 +3943,8 @@ mod tests {
         )
         .unwrap();
 
-        let mut c = monio_native_client::Client::connect(&rt, "g1-check").unwrap();
+        let my_pid = std::process::id() as i32;
+        let mut c = monio_native_client::Client::connect(&rt, "ws5b-check").unwrap();
         c.open_session_with(&[
             "metadata.list",
             "target.select",
@@ -3973,61 +3955,110 @@ mod tests {
         let t = c.targets().unwrap().remove(0).target;
         c.pick(&t).unwrap();
         let sub = c.subscribe(&t, 30).unwrap();
-        let asub = c.call("audio.subscribe", json!({})).unwrap()["subscription"]
-            .as_str()
-            .unwrap()
-            .to_string();
 
-        // 1) G-1 positive: both ticket issuance methods & attach fail Unsupported, tickets table empty.
-        let e_cap = c
-            .call("capture.dataChannel", json!({"subscription": sub}))
-            .unwrap_err();
+        // 1) Forged ticket is refused as NotAuthorized.
+        let e_forged =
+            monio_native_client::DataChannel::attach(&rt.join("host.sock"), "forged", 1024)
+                .err()
+                .unwrap();
         assert!(matches!(
-            e_cap,
-            monio_native_client::ClientError::Rpc(ref r) if r.code == ErrorCode::Unsupported
-        ));
-        let e_aud = c
-            .call("audio.dataChannel", json!({"subscription": asub}))
-            .unwrap_err();
-        assert!(matches!(
-            e_aud,
-            monio_native_client::ClientError::Rpc(ref r) if r.code == ErrorCode::Unsupported
-        ));
-        assert!(
-            h.shared.tickets.lock().unwrap().is_empty(),
-            "tickets table must remain empty when G-1 refuses data channels"
-        );
-        let e_att = monio_native_client::DataChannel::attach(&rt.join("host.sock"), "forged", 1024)
-            .err()
-            .unwrap();
-        assert!(matches!(
-            e_att,
-            monio_native_client::ClientError::Rpc(ref r) if r.code == ErrorCode::Unsupported
+            e_forged,
+            monio_native_client::ClientError::Rpc(ref r) if r.code == ErrorCode::NotAuthorized
         ));
 
-        // 2) Negative control (G-1c): bypassing the refusal gate mints tickets and attaches.
-        h.shared
-            .test_bypass_data_gate_nc
-            .store(true, Ordering::SeqCst);
+        // 2) Ticket minted over Windows named pipe records kernel-observed client PID.
         let t1 = c
             .call("capture.dataChannel", json!({"subscription": sub}))
             .unwrap()["ticket"]
             .as_str()
             .unwrap()
             .to_string();
-        assert_eq!(h.shared.tickets.lock().unwrap().len(), 1);
-        let _t2 = c
-            .call("audio.dataChannel", json!({"subscription": asub}))
+        {
+            let guard = h.shared.tickets.lock().unwrap();
+            let entry = guard.get(&t1).expect("ticket stored");
+            assert_eq!(entry.owner_pid, Some(my_pid));
+        }
+
+        // 3) Negative control: wrong owner_pid returns peerMismatch and does NOT burn the ticket.
+        {
+            let mut guard = h.shared.tickets.lock().unwrap();
+            guard.get_mut(&t1).unwrap().owner_pid = Some(my_pid.wrapping_add(1));
+        }
+        let e_pid =
+            monio_native_client::DataChannel::attach(&rt.join("host.sock"), &t1, 64 * 1024 * 1024)
+                .err()
+                .unwrap();
+        assert!(matches!(
+            e_pid,
+            monio_native_client::ClientError::Rpc(ref r)
+                if r.code == ErrorCode::NotAuthorized && r.reason.as_deref() == Some("peerMismatch")
+        ));
+        assert!(
+            h.shared.tickets.lock().unwrap().contains_key(&t1),
+            "peerMismatch must not consume the legitimate client's ticket"
+        );
+
+        // 4) Negative control: expired ticket is refused as NotAuthorized.
+        let t_exp = c
+            .call("capture.dataChannel", json!({"subscription": sub}))
             .unwrap()["ticket"]
             .as_str()
             .unwrap()
             .to_string();
-        assert_eq!(h.shared.tickets.lock().unwrap().len(), 2);
-        assert!(
+        {
+            let mut guard = h.shared.tickets.lock().unwrap();
+            guard.get_mut(&t_exp).unwrap().expires_at =
+                std::time::Instant::now() - Duration::from_secs(1);
+        }
+        let e_exp = monio_native_client::DataChannel::attach(
+            &rt.join("host.sock"),
+            &t_exp,
+            64 * 1024 * 1024,
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            e_exp,
+            monio_native_client::ClientError::Rpc(ref r) if r.code == ErrorCode::NotAuthorized
+        ));
+
+        // 5) Restore real owner_pid: attach succeeds, streams a frame, and double-attach fails.
+        {
+            let mut guard = h.shared.tickets.lock().unwrap();
+            guard.get_mut(&t1).unwrap().owner_pid = Some(my_pid);
+        }
+        let mut ch =
             monio_native_client::DataChannel::attach(&rt.join("host.sock"), &t1, 64 * 1024 * 1024)
-                .is_ok(),
-            "G-1c negative control must observe attach succeeding when gate is bypassed"
-        );
+                .expect("matching PID attaches cleanly");
+        let (meta, bytes) = ch.next(2000, None, false).unwrap();
+        assert!(meta.seq >= 1 && !bytes.is_empty());
+
+        let e_dup =
+            monio_native_client::DataChannel::attach(&rt.join("host.sock"), &t1, 64 * 1024 * 1024)
+                .err()
+                .unwrap();
+        assert!(matches!(
+            e_dup,
+            monio_native_client::ClientError::Rpc(ref r) if r.code == ErrorCode::NotAuthorized
+        ));
+
+        #[cfg(feature = "audio")]
+        {
+            let asub = c.call("audio.subscribe", json!({})).unwrap()["subscription"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let t2 = c
+                .call("audio.dataChannel", json!({"subscription": asub}))
+                .unwrap()["ticket"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                h.shared.tickets.lock().unwrap().get(&t2).unwrap().owner_pid,
+                Some(my_pid)
+            );
+        }
 
         h.shutdown();
         let _ = std::fs::remove_dir_all(&rt);

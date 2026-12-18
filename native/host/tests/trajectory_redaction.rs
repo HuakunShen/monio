@@ -1,4 +1,9 @@
-#![cfg(all(feature = "trajectory", feature = "input-control", feature = "window"))]
+#![cfg(all(
+    unix,
+    feature = "trajectory",
+    feature = "input-control",
+    feature = "window"
+))]
 //! Group `trajectory` redaction (SIMULATED providers). Redaction runs before any byte reaches the writer, so these
 //! tests grep the WHOLE exported folder: typed text, set values, secure-field content, the fixture password, window
 //! titles and frame payloads must never appear; lengths do (except for secure fields).

@@ -49,8 +49,11 @@ fn install_stop_handlers() {
 
 #[cfg(windows)]
 unsafe extern "system" fn on_console_ctrl(ctrl_type: u32) -> windows::Win32::Foundation::BOOL {
-    use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT};
-    if matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT) {
+    use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT};
+    if matches!(
+        ctrl_type,
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT
+    ) {
         STOP_SIGNAL.store(true, Ordering::SeqCst);
         return windows::Win32::Foundation::BOOL(1);
     }
@@ -435,9 +438,10 @@ fn main() {
             } else {
                 #[cfg(windows)]
                 {
-                    Some(std::sync::Arc::new(
-                        monio_native_windows::desktop::Win32WindowProvider,
-                    ) as std::sync::Arc<dyn WindowProvider>)
+                    Some(
+                        std::sync::Arc::new(monio_native_windows::desktop::Win32WindowProvider)
+                            as std::sync::Arc<dyn WindowProvider>,
+                    )
                 }
                 #[cfg(not(windows))]
                 {
@@ -499,9 +503,10 @@ fn main() {
         } else {
             #[cfg(windows)]
             {
-                Some(std::sync::Arc::new(
-                    monio_native_windows::desktop::Win32InputProvider,
-                ) as std::sync::Arc<dyn InputProvider>)
+                Some(
+                    std::sync::Arc::new(monio_native_windows::desktop::Win32InputProvider)
+                        as std::sync::Arc<dyn InputProvider>,
+                )
             }
             #[cfg(not(windows))]
             {
@@ -526,9 +531,10 @@ fn main() {
         } else {
             #[cfg(windows)]
             {
-                Some(std::sync::Arc::new(
-                    monio_native_windows::desktop::Win32DisplayProvider,
-                ) as std::sync::Arc<dyn DisplayProvider>)
+                Some(
+                    std::sync::Arc::new(monio_native_windows::desktop::Win32DisplayProvider)
+                        as std::sync::Arc<dyn DisplayProvider>,
+                )
             }
             #[cfg(not(windows))]
             {
@@ -617,15 +623,25 @@ fn main() {
         } else if synthetic {
             desktop.annotation = Some(std::sync::Arc::new(SyntheticAnnotation::new())
                 as std::sync::Arc<dyn AnnotationProvider>);
-        } else if let Some(p) = discover_sibling_helper(
-            "monio-cursor-helper",
-            cursor_helper.as_deref().or(input_helper.as_deref()),
-        ) {
-            desktop.annotation = Some(std::sync::Arc::new(
-                monio_native_host::annotation::HelperAnnotation::new(p),
-            ) as std::sync::Arc<dyn AnnotationProvider>);
         } else {
-            desktop.annotation = None;
+            #[cfg(windows)]
+            {
+                desktop.annotation = Some(std::sync::Arc::new(
+                    monio_native_windows::annotation::Win32AnnotationProvider::new(),
+                )
+                    as std::sync::Arc<dyn AnnotationProvider>);
+            }
+            #[cfg(not(windows))]
+            {
+                desktop.annotation = discover_sibling_helper(
+                    "monio-cursor-helper",
+                    cursor_helper.as_deref().or(input_helper.as_deref()),
+                )
+                .map(|p| {
+                    std::sync::Arc::new(monio_native_host::annotation::HelperAnnotation::new(p))
+                        as std::sync::Arc<dyn AnnotationProvider>
+                });
+            }
         }
     }
     #[cfg(feature = "encode")]

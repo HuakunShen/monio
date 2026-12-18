@@ -3,7 +3,8 @@
 #![allow(unsafe_op_in_unsafe_fn, clippy::result_large_err)]
 
 use monio_native_core::display::{
-    DisplayInfo, DisplayProvider, Format, Region, Shot, png_rgb_stored,
+    DisplayInfo, DisplayProvider, Format, MAX_SNAPSHOT_BYTES, Region, Shot, SnapshotBuffer,
+    SnapshotEncoding, png_rgb_stored, resolve_region,
 };
 use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_core::input::{
@@ -12,6 +13,8 @@ use monio_native_core::input::{
 use monio_native_core::window::{WindowInfo, WindowProvider};
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -28,9 +31,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_UP,
+    MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
@@ -228,6 +231,106 @@ impl DisplayProvider for Win32DisplayProvider {
             format,
         })
     }
+
+    fn snapshot(
+        &self,
+        display: &DisplayInfo,
+        region: Region,
+        encoding: SnapshotEncoding,
+    ) -> Result<SnapshotBuffer, RpcError> {
+        const STAGE: &str = "display.snapshot";
+        let r = resolve_region(
+            display,
+            Some((
+                region.x as i64,
+                region.y as i64,
+                region.w as i64,
+                region.h as i64,
+            )),
+        )
+        .map_err(|mut e| {
+            e.stage = STAGE.into();
+            e
+        })?;
+        let raw_bytes = (r.w as u64)
+            .checked_mul(r.h as u64)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::ResourceLimit,
+                    STAGE,
+                    "snapshot dimensions overflow size limit",
+                )
+                .reason("maxBytesExceeded")
+            })?;
+        if raw_bytes > MAX_SNAPSHOT_BYTES {
+            return Err(RpcError::new(
+                ErrorCode::ResourceLimit,
+                STAGE,
+                format!("snapshot requires {raw_bytes} bytes; max is {MAX_SNAPSHOT_BYTES}"),
+            )
+            .reason("maxBytesExceeded"));
+        }
+
+        let src_x = display.frame[0] as i32 + r.x as i32;
+        let src_y = display.frame[1] as i32 + r.y as i32;
+        let bgra = unsafe { capture_gdi_bgra(src_x, src_y, r.w, r.h) }.map_err(|e| {
+            RpcError::new(
+                ErrorCode::Internal,
+                STAGE,
+                format!("GDI BitBlt failed: {e}"),
+            )
+        })?;
+        let captured_at_monotonic_ns = monotonic_now_ns();
+        let stride = r.w.saturating_mul(4);
+
+        let payload: Vec<u8> = match encoding {
+            SnapshotEncoding::Bgra8Premul => bgra,
+            SnapshotEncoding::Png => {
+                let rgb = bgra_to_rgb(&bgra);
+                png_rgb_stored(r.w, r.h, &rgb)
+            }
+        };
+        if payload.len() as u64 > MAX_SNAPSHOT_BYTES {
+            return Err(RpcError::new(
+                ErrorCode::ResourceLimit,
+                STAGE,
+                format!(
+                    "snapshot is {} bytes; max is {MAX_SNAPSHOT_BYTES}",
+                    payload.len()
+                ),
+            )
+            .reason("maxBytesExceeded"));
+        }
+
+        Ok(SnapshotBuffer {
+            width: r.w,
+            height: r.h,
+            stride,
+            encoding,
+            color_space: "sRGB".into(),
+            captured_at_monotonic_ns,
+            bytes: Arc::from(payload.into_boxed_slice()),
+        })
+    }
+}
+
+fn monotonic_now_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let origin = EPOCH.get_or_init(Instant::now);
+    let ns = Instant::now().saturating_duration_since(*origin).as_nanos();
+    u64::try_from(ns).unwrap_or(u64::MAX).max(1)
+}
+
+fn bgra_to_rgb(bgra: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((bgra.len() / 4) * 3);
+    let (chunks, _) = bgra.as_chunks::<4>();
+    for chunk in chunks {
+        rgb.push(chunk[2]);
+        rgb.push(chunk[1]);
+        rgb.push(chunk[0]);
+    }
+    rgb
 }
 
 unsafe extern "system" fn enum_monitor_proc(
@@ -258,7 +361,7 @@ unsafe extern "system" fn enum_monitor_proc(
     BOOL(1)
 }
 
-unsafe fn capture_gdi_rgb(src_x: i32, src_y: i32, w: u32, h: u32) -> Result<Vec<u8>, String> {
+unsafe fn capture_gdi_bgra(src_x: i32, src_y: i32, w: u32, h: u32) -> Result<Vec<u8>, String> {
     let screen_dc = GetDC(None);
     if screen_dc.is_invalid() {
         return Err("GetDC(None) failed".into());
@@ -282,8 +385,14 @@ unsafe fn capture_gdi_rgb(src_x: i32, src_y: i32, w: u32, h: u32) -> Result<Vec<
         ..Default::default()
     };
     let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-    let hbmp = match CreateDIBSection(Some(screen_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-    {
+    let hbmp = match CreateDIBSection(
+        Some(screen_dc),
+        &bmi,
+        DIB_RGB_COLORS,
+        &mut bits_ptr,
+        None,
+        0,
+    ) {
         Ok(b) if !b.is_invalid() && !bits_ptr.is_null() => b,
         _ => {
             let _ = DeleteDC(mem_dc);
@@ -307,15 +416,15 @@ unsafe fn capture_gdi_rgb(src_x: i32, src_y: i32, w: u32, h: u32) -> Result<Vec<
 
     let result = if blt_res.is_ok() {
         let px_count = (w as usize) * (h as usize);
-        let bgra = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), px_count * 4);
-        let mut rgb = Vec::with_capacity(px_count * 3);
-        let (chunks, _) = bgra.as_chunks::<4>();
-        for chunk in chunks {
-            rgb.push(chunk[2]);
-            rgb.push(chunk[1]);
-            rgb.push(chunk[0]);
+        let src = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), px_count * 4);
+        let mut bgra = src.to_vec();
+        // GDI BitBlt from an opaque desktop DC leaves the high byte as 0; normalize to opaque
+        // premultiplied alpha (0xFF) so consumers see valid bgra8-premul pixels.
+        let (chunks, _) = bgra.as_chunks_mut::<4>();
+        for px in chunks {
+            px[3] = 255;
         }
-        Ok(rgb)
+        Ok(bgra)
     } else {
         Err("BitBlt failed".into())
     };
@@ -325,6 +434,11 @@ unsafe fn capture_gdi_rgb(src_x: i32, src_y: i32, w: u32, h: u32) -> Result<Vec<
     let _ = DeleteDC(mem_dc);
     let _ = ReleaseDC(None, screen_dc);
     result
+}
+
+unsafe fn capture_gdi_rgb(src_x: i32, src_y: i32, w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let bgra = capture_gdi_bgra(src_x, src_y, w, h)?;
+    Ok(bgra_to_rgb(&bgra))
 }
 
 /// Real Win32 [`InputProvider`] using `SendInput` (requires `foreground_allowed`).
@@ -347,15 +461,18 @@ impl InputProvider for Win32InputProvider {
         if !a.foreground_allowed {
             return Err(foreground_required());
         }
-        let hwnd_raw = a.window_id.parse::<usize>().map_err(|_| {
-            RpcError::new(ErrorCode::BadRequest, "input.act", "invalid window id")
-        })?;
+        let hwnd_raw = a
+            .window_id
+            .parse::<usize>()
+            .map_err(|_| RpcError::new(ErrorCode::BadRequest, "input.act", "invalid window id"))?;
         let hwnd = HWND(hwnd_raw as *mut c_void);
         if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
-            return Err(
-                RpcError::new(ErrorCode::StaleTarget, "input.act", "window no longer exists")
-                    .reason("windowClosed"),
-            );
+            return Err(RpcError::new(
+                ErrorCode::StaleTarget,
+                "input.act",
+                "window no longer exists",
+            )
+            .reason("windowClosed"));
         }
         let mut rect = RECT::default();
         unsafe {
@@ -491,7 +608,9 @@ fn send_mouse_move(sx: i32, sy: i32) -> Result<(), RpcError> {
     dispatch_inputs(&[inp])
 }
 
-fn send_mouse_flags(flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) -> Result<(), RpcError> {
+fn send_mouse_flags(
+    flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+) -> Result<(), RpcError> {
     let inp = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -657,8 +776,16 @@ mod tests {
         let disps = p.displays().expect("EnumDisplayMonitors should succeed");
         assert!(!disps.is_empty(), "expected at least one display");
         let d = &disps[0];
-        let region = resolve_region(d, Some((0, 0, 16.min(d.pixel_size[0] as i64), 16.min(d.pixel_size[1] as i64))))
-            .expect("small top-left region must resolve");
+        let region = resolve_region(
+            d,
+            Some((
+                0,
+                0,
+                16.min(d.pixel_size[0] as i64),
+                16.min(d.pixel_size[1] as i64),
+            )),
+        )
+        .expect("small top-left region must resolve");
         let shot = p
             .capture(d, region, Format::Png, 1 << 20)
             .expect("GDI BitBlt PNG capture should succeed");
@@ -666,9 +793,98 @@ mod tests {
         assert_eq!((w, h), (region.w, region.h));
         assert_eq!(rgb.len(), (w as usize) * (h as usize) * 3);
         let err = p
-            .capture(d, Region { x: 0, y: 0, w: 4, h: 4 }, Format::Jpeg, 1 << 20)
+            .capture(
+                d,
+                Region {
+                    x: 0,
+                    y: 0,
+                    w: 4,
+                    h: 4,
+                },
+                Format::Jpeg,
+                1 << 20,
+            )
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn win32_display_provider_snapshots_bgra8_and_png_and_enforces_bounds() {
+        let p = Win32DisplayProvider;
+        let disps = p.displays().expect("EnumDisplayMonitors should succeed");
+        let d = &disps[0];
+        let region = resolve_region(
+            d,
+            Some((
+                0,
+                0,
+                64.min(d.pixel_size[0] as i64),
+                48.min(d.pixel_size[1] as i64),
+            )),
+        )
+        .expect("small region must resolve");
+
+        // 1) Raw 32-bit premultiplied BGRA8 capture
+        let bgra = p
+            .snapshot(d, region, SnapshotEncoding::Bgra8Premul)
+            .expect("bgra8-premul snapshot should succeed");
+        assert_eq!((bgra.width, bgra.height), (region.w, region.h));
+        assert_eq!(bgra.stride, region.w * 4);
+        assert_eq!(bgra.bytes.len(), (region.w * region.h * 4) as usize);
+        assert_eq!(bgra.color_space, "sRGB");
+        assert!(bgra.captured_at_monotonic_ns > 0);
+        let (chunks, _) = bgra.bytes.as_chunks::<4>();
+        assert!(
+            chunks.iter().all(|px| px[3] == 255),
+            "all BGRA pixels must carry opaque alpha=255"
+        );
+
+        // 2) Lossless PNG snapshot capture
+        let png = p
+            .snapshot(d, region, SnapshotEncoding::Png)
+            .expect("png snapshot should succeed");
+        let (w, h, rgb) = decode_stored_png(&png.bytes).expect("snapshot PNG must decode");
+        assert_eq!((w, h), (region.w, region.h));
+        assert_eq!(rgb.len(), (w as usize) * (h as usize) * 3);
+
+        // 3) Exact un-clamped region bounds refusal
+        let oob = p
+            .snapshot(
+                d,
+                Region {
+                    x: d.pixel_size[0].saturating_sub(4),
+                    y: 0,
+                    w: 8,
+                    h: 4,
+                },
+                SnapshotEncoding::Bgra8Premul,
+            )
+            .unwrap_err();
+        assert_eq!(oob.code, ErrorCode::BadRequest);
+        assert_eq!(oob.reason.as_deref(), Some("regionOutsideDisplay"));
+
+        // 4) MAX_SNAPSHOT_BYTES refusal before DIB allocation
+        let huge_disp = DisplayInfo {
+            id: "huge".into(),
+            frame: [0.0, 0.0, 8192.0, 6000.0],
+            pixel_size: [8192, 6000],
+            scale: 1.0,
+            primary: false,
+        };
+        let over = p
+            .snapshot(
+                &huge_disp,
+                Region {
+                    x: 0,
+                    y: 0,
+                    w: 8192,
+                    h: 6000,
+                },
+                SnapshotEncoding::Bgra8Premul,
+            )
+            .unwrap_err();
+        assert_eq!(over.code, ErrorCode::ResourceLimit);
+        assert_eq!(over.reason.as_deref(), Some("maxBytesExceeded"));
     }
 
     #[test]

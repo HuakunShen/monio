@@ -1,4 +1,4 @@
-#![cfg(feature = "record")]
+#![cfg(all(unix, feature = "record"))]
 //! Group `record` across a host restart (goal item C): a `recordingId` host #1 returned is refused by host #2 on
 //! the same runtime and recordings dirs with `stopped` + `hostRestarted`; an id no host ever returned stays
 //! `notFound`; host #2 never mints host #1's id again. REAL host binary, SIMULATED recorder (`--record-provider

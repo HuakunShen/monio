@@ -1,4 +1,9 @@
-#![cfg(all(feature = "trajectory", feature = "input-control", feature = "window"))]
+#![cfg(all(
+    unix,
+    feature = "trajectory",
+    feature = "input-control",
+    feature = "window"
+))]
 //! Group `trajectory` retention limits (SIMULATED providers): screenshots are dropped first (from 80 % of maxBytes),
 //! a turn that does not fit is degraded, and once the folder is full the owner's turn calls are REFUSED before
 //! dispatch with `busy` + `limitReached` (nothing happens unrecorded). The byte total never exceeds maxBytes.

@@ -235,14 +235,18 @@ impl TrajHost {
             ));
         }
         if std::fs::symlink_metadata(&self.dir).is_err() {
-            use std::os::unix::fs::DirBuilderExt;
-            // Created private; an EXISTING directory is never re-moded (an insecure one is refused instead).
-            if std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&self.dir)
-                .is_err()
-            {
+            #[cfg(unix)]
+            let created = {
+                use std::os::unix::fs::DirBuilderExt;
+                // Created private; an EXISTING directory is never re-moded (an insecure one is refused instead).
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&self.dir)
+            };
+            #[cfg(not(unix))]
+            let created = std::fs::create_dir_all(&self.dir);
+            if created.is_err() {
                 return Some((
                     "storageUnavailable",
                     "cannot create the trajectory directory".into(),
@@ -274,21 +278,45 @@ impl TrajHost {
     }
 
     fn take_dir_lock(&self) -> Result<std::fs::File, ()> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.dir.join("owner.lock"))
-            .map_err(|_| ())?;
-        // SAFETY: valid fd owned by `f`.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(());
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::OpenOptionsExt;
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(self.dir.join("owner.lock"))
+                .map_err(|_| ())?;
+            // SAFETY: valid fd owned by `f`.
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(());
+            }
+            Ok(f)
         }
-        Ok(f)
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock_path = self.dir.join("owner.lock");
+            if let Ok(md) = std::fs::symlink_metadata(&lock_path)
+                && !md.file_type().is_file()
+            {
+                return Err(());
+            }
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .share_mode(0)
+                .open(lock_path)
+                .map_err(|_| ())
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            Err(())
+        }
     }
 
     pub(crate) fn available(&self) -> bool {

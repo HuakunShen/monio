@@ -1,4 +1,4 @@
-#![cfg(feature = "trajectory")]
+#![cfg(all(unix, feature = "trajectory"))]
 //! MCP trajectory tools (group `trajectory`, slice R8) over a real `monio-host` child (SIMULATED providers, `--synthetic`)
 //! and the `monio` CLI, on stdio and on Streamable HTTP. The tools only forward to the host's `trajectory.*` RPCs.
 //! `trajectory.export` and `trajectory.discard` are not MCP tools, and no tool takes a path.

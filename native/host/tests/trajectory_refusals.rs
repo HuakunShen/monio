@@ -1,4 +1,9 @@
-#![cfg(all(feature = "trajectory", feature = "input-control", feature = "window"))]
+#![cfg(all(
+    unix,
+    feature = "trajectory",
+    feature = "input-control",
+    feature = "window"
+))]
 //! Group `trajectory` refusal matrix (SIMULATED providers). Every refusal is a typed code + reason; none changes the
 //! trajectory directory.
 #[path = "trajectory_support/mod.rs"]

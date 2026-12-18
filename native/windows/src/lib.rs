@@ -4,6 +4,9 @@
 #[cfg(all(windows, feature = "desktop"))]
 pub mod desktop;
 
+#[cfg(feature = "annotation")]
+pub mod annotation;
+
 #[cfg(feature = "wgc")]
 pub mod wgc {
     #[cfg(test)]
