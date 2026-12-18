@@ -64,6 +64,42 @@ public struct HostTarget: Sendable, Equatable {
   public let geometryRevision: Int
 }
 
+/// One step in a `batch.run` request (G11).
+public struct HostBatchStep {
+  public let method: String
+  public let params: [String: Any]
+  public init(method: String, params: [String: Any] = [:]) {
+    self.method = method
+    self.params = params
+  }
+}
+
+/// Result of a single step returned by `batch.run`.
+public enum HostBatchStepResult {
+  case ok(Any)
+  case error(MonioHostError)
+
+  public var isOk: Bool {
+    if case .ok = self { return true }
+    return false
+  }
+  public var value: Any? {
+    if case .ok(let v) = self { return v }
+    return nil
+  }
+  public var hostError: MonioHostError? {
+    if case .error(let e) = self { return e }
+    return nil
+  }
+}
+
+/// Reply of `batch.run`: ordered step results plus whether execution stopped early on a failure.
+public struct HostBatchResult {
+  public let steps: [HostBatchStepResult]
+  public let stoppedAt: Int?
+  public let stopOnError: Bool
+}
+
 public struct HostFrameMeta: Sendable {
   public let seq: UInt64
   public let captureMonotonicNs: UInt64
@@ -341,6 +377,53 @@ public final class MonioHostClient: @unchecked Sendable {
   }
   public func unsubscribe(_ subscription: String) { _ = try? call("capture.unsubscribe", ["subscription": subscription]) }
   public func stopSession() { _ = try? call("session.stop") }
+
+  /// Runs up to 32 RPC steps in order on this session through the host's single-call dispatch (`batch.run`, G11).
+  public func batch(_ steps: [HostBatchStep], stopOnError: Bool = true, maxSteps: Int? = nil) throws -> HostBatchResult {
+    var params: [String: Any] = [
+      "steps": steps.map { ["method": $0.method, "params": $0.params] },
+      "stopOnError": stopOnError,
+    ]
+    if let maxSteps { params["maxSteps"] = maxSteps }
+    guard let reply = try call("batch.run", params) as? [String: Any],
+          let rawSteps = reply["steps"] as? [[String: Any]],
+          let stopVal = reply["stopOnError"] as? Bool else {
+      throw MonioHostClientError.protocolViolation("bad batch.run reply")
+    }
+    let stoppedAt: Int?
+    if let rawStopped = reply["stoppedAt"], !(rawStopped is NSNull) {
+      guard let n = rawStopped as? NSNumber,
+            CFGetTypeID(n) != CFBooleanGetTypeID(),
+            n.intValue >= 0 else {
+        throw MonioHostClientError.protocolViolation("bad batch.run stoppedAt")
+      }
+      stoppedAt = n.intValue
+    } else {
+      stoppedAt = nil
+    }
+    var parsed: [HostBatchStepResult] = []
+    parsed.reserveCapacity(rawSteps.count)
+    for entry in rawSteps {
+      guard let ok = entry["ok"] as? Bool else {
+        throw MonioHostClientError.protocolViolation("bad batch.run step ok")
+      }
+      if ok {
+        parsed.append(.ok(entry["result"] ?? NSNull()))
+      } else {
+        guard let e = entry["error"] as? [String: Any],
+              let code = e["code"] as? String,
+              let stage = e["stage"] as? String,
+              let message = e["message"] as? String,
+              let retryable = e["retryable"] as? Bool else {
+          throw MonioHostClientError.protocolViolation("bad batch.run step error")
+        }
+        parsed.append(.error(MonioHostError(
+          code: code, stage: stage, message: message, retryable: retryable, reason: e["reason"] as? String)))
+      }
+    }
+    return HostBatchResult(steps: parsed, stoppedAt: stoppedAt, stopOnError: stopVal)
+  }
+
   public func openDataChannel(subscription: String) throws -> HostDataChannel {
     guard let t = try call("capture.dataChannel", ["subscription": subscription]) as? [String: Any],
           let ticket = t["ticket"] as? String else { throw MonioHostClientError.protocolViolation("no ticket") }

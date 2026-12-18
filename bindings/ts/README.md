@@ -57,6 +57,11 @@ Protocol 0.2 (host restart and versions):
 - A host that needs a newer client (`minClientVersion`) is refused before any session with `code: "unsupported"`,
   `reason: "versionMismatch"`. An unknown capability a newer client asked for is `reason: "unknownCapability"`.
 
+Batching (`batch.run`, G11):
+- `client.batch(steps, { stopOnError, maxSteps, signal })` runs up to 32 `{ method, params }` steps in order on the
+  current session through the host's single-call dispatch and returns `{ steps, stoppedAt, stopOnError }`, where each
+  step entry is `{ ok: true, result }` or `{ ok: false, error: MonioError }`.
+
 Lifecycle: a child you started keeps the Node event loop alive until it is stopped. Call `stop()` or use
 `await using host = ...` (`Symbol.asyncDispose`). If the wrapper is dropped without a stop, a finalizer kills the
 child once it is garbage collected, but do not rely on the timing of that.

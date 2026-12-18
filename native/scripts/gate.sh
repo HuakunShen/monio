@@ -3,18 +3,22 @@
 #   default   CARGO_TARGET_DIR=${MONIO_GATE_DIR}-default   (--workspace, no extra features)
 #   featured  CARGO_TARGET_DIR=${MONIO_GATE_DIR}-feat      (--features record,trajectory,display,input-hook,input-inject)
 # Before each test run it builds `monio` (client bin) and `monio-host` with the SAME feature set, so no test
-# runs against a stale binary. Exits non-zero on any failure or on a monio-host process left over by this run.
+# runs against a stale binary. After the default build it runs the TypeScript client tests and (on macOS) builds
+# `monio-record-helper` into $MONIO_SWIFT_BUILD and runs Swift MonioHostClientTests + MonioHostHandleTests against
+# the freshly built default `monio-host`. Exits non-zero on any failure or on a monio-host process left over.
 # Env: MONIO_GATE_DIR (default /Volumes/Portable2TB/build/monio-gate), MONIO_GATE_TMPDIR (default /Users/hk/.xross-tmp),
-#      MONIO_BUILD_DIR (default /Volumes/Portable2TB/build; used to find the Swift record helper).
+#      MONIO_BUILD_DIR (default /Volumes/Portable2TB/build; used for Swift scratch path),
+#      MONIO_SWIFT_BUILD (default ${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-swift).
 set -o pipefail   # no -u: macOS bash 3.2 rejects empty array expansion under -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"   # native/
+REPO="$(cd "$ROOT/.." && pwd)"             # repo root
 GATE="${MONIO_GATE_DIR:-/Volumes/Portable2TB/build/monio-gate}"
 FEAT="record,trajectory,display,input-hook,input-inject"
 export TMPDIR="${MONIO_GATE_TMPDIR:-/Users/hk/.xross-tmp}"
 mkdir -p "$TMPDIR" || { echo "GATE FAIL: cannot create TMPDIR $TMPDIR"; exit 1; }
-HELPER="${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-swift/debug/monio-record-helper"
-if [ -z "${MONIO_RECORD_HELPER:-}" ] && [ -f "$HELPER" ]; then export MONIO_RECORD_HELPER="$HELPER"; fi
-echo "gate: TMPDIR=$TMPDIR MONIO_RECORD_HELPER=${MONIO_RECORD_HELPER:-unset}"
+SWIFT_BUILD="${MONIO_SWIFT_BUILD:-${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-swift}"
+HELPER="$SWIFT_BUILD/debug/monio-record-helper"
+echo "gate: TMPDIR=$TMPDIR SWIFT_BUILD=$SWIFT_BUILD"
 
 fail=0
 pre_hosts=$(pgrep -x monio-host || true)
@@ -36,6 +40,20 @@ run_profile() { # $1 = profile name, $2 = feature list ("" = default), $3.. = pa
 }
 
 run_profile default "" --workspace
+DEFAULT_HOST="${GATE}-default/debug/monio-host"
+if command -v node >/dev/null 2>&1; then
+  step "ts test" bash -c 'cd "$1/bindings/ts" && MONIO_HOST_BIN="$2" TMPDIR="$3" node --test test/*.test.ts' _ "$REPO" "$DEFAULT_HOST" "$TMPDIR"
+fi
+if [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>&1; then
+  step "swift host tests" env MONIO_HOST_BIN="$DEFAULT_HOST" TMPDIR="$TMPDIR" \
+    swift test --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" --filter "MonioHostClientTests|MonioHostHandleTests"
+  if [ -z "${MONIO_RECORD_HELPER:-}" ]; then
+    step "swift build record helper" swift build --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" --product monio-record-helper
+    if [ -f "$HELPER" ]; then export MONIO_RECORD_HELPER="$HELPER"; fi
+  fi
+fi
+echo "gate: MONIO_RECORD_HELPER=${MONIO_RECORD_HELPER:-unset}"
+
 run_profile feat "$FEAT" -p monio-native-core -p monio-native-host -p monio-native-client
 
 # Only ORPHANS (parent pid 1) that were not there before count as leaks: hosts that another session or lane

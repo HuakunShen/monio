@@ -36,6 +36,8 @@ export const ERROR_REASONS = [
   // Protocol 0.2: `stopped` + `hostRestarted` (a host process was replaced), `unsupported` + `versionMismatch`
   // (client too old or wrong major), and a denied capability this host does not know (`unknownCapability`).
   "hostRestarted", "versionMismatch", "unknownCapability",
+  // Batch (G11): `batch.run` step and whole-batch refusals.
+  "tooManySteps", "nestedBatch", "notBatchable", "batchResultTooLarge",
 ] as const;
 export type ErrorReason = (typeof ERROR_REASONS)[number] | (string & {});
 
@@ -76,6 +78,38 @@ function parseVersion(s: string): { major: number; minor: number } | null {
 }
 
 export interface TargetInfo { target: string; kind: string; app: string; geometryRevision: number; title: string | null }
+export interface BatchStep { method: string; params?: Record<string, unknown> }
+export interface BatchOptions { stopOnError?: boolean; maxSteps?: number; signal?: AbortSignal }
+export type BatchStepResult = { ok: true; result: unknown } | { ok: false; error: MonioError };
+export interface BatchResult { steps: BatchStepResult[]; stoppedAt: number | null; stopOnError: boolean }
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function parseBatchResult(raw: unknown): BatchResult {
+  const bad = () => new Error("malformed batch.run reply");
+  if (!isRecord(raw) || !Array.isArray(raw.steps) || typeof raw.stopOnError !== "boolean") throw bad();
+  const stoppedAt = raw.stoppedAt;
+  if (stoppedAt !== null && (typeof stoppedAt !== "number" || !Number.isSafeInteger(stoppedAt) || stoppedAt < 0)) {
+    throw bad();
+  }
+  const steps: BatchStepResult[] = [];
+  for (const entry of raw.steps) {
+    if (!isRecord(entry) || typeof entry.ok !== "boolean") throw bad();
+    if (entry.ok) {
+      steps.push({ ok: true, result: entry.result });
+    } else {
+      const err = entry.error;
+      if (!isRecord(err) || typeof err.code !== "string" || typeof err.stage !== "string" ||
+          typeof err.message !== "string" || typeof err.retryable !== "boolean") {
+        throw bad();
+      }
+      steps.push({ ok: false, error: monioErrorFromData(err) });
+    }
+  }
+  return { steps, stoppedAt, stopOnError: raw.stopOnError };
+}
 export interface FrameMeta {
   hostEpoch: string; target: string; streamEpoch: number; seq: number; captureMonotonicNs: string;
   droppedBefore: number; ageMs: number; geometryRevision: number; pixelSize: [number, number]; format: string; status: string;
@@ -242,6 +276,16 @@ export class MonioClient implements AsyncDisposable {
   }
   stop(): Promise<{ stopped: boolean; generation: number; releasedSubscriptions: number }> { return this.call("session.stop"); }
   permission(capability: string) { return this.call("permissions.check", { capability }); }
+  /** Runs up to 32 RPC steps in order on this session through the host's single-call dispatch (`batch.run`, G11). */
+  async batch(steps: readonly BatchStep[], opts: BatchOptions = {}): Promise<BatchResult> {
+    const params: { steps: { method: string; params: Record<string, unknown> }[]; stopOnError?: boolean; maxSteps?: number } = {
+      steps: steps.map((s) => ({ method: s.method, params: s.params ?? {} })),
+    };
+    if (opts.stopOnError !== undefined) params.stopOnError = opts.stopOnError;
+    if (opts.maxSteps !== undefined) params.maxSteps = opts.maxSteps;
+    const raw = await this.call<unknown>("batch.run", params, opts.signal);
+    return parseBatchResult(raw);
+  }
 
   dispose() { this.#closed = true; this.#sock.destroy(); }
   async [Symbol.asyncDispose]() { this.dispose(); }
