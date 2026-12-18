@@ -1,3 +1,4 @@
+#![cfg(feature = "audio")]
 //! System audio through the host (SIMULATED: the synthetic provider makes a 440 Hz tone).
 use monio_native_client::{Client, ClientError};
 use monio_native_core::capture::SyntheticProvider;

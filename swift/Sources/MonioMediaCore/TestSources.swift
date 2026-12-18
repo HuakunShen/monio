@@ -5,6 +5,13 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 
+/// The sync probe lives on the SHARED capture clock, not on per-source counters: video flashes and audio clicks both
+/// occupy the first 100 ms of each wall-clock second of `MediaClock`, so a perfect pipeline shows ~0 offset between them.
+public enum SyncProbe {
+  public static let windowNs: UInt64 = 100_000_000
+  public static func isOn(ptsNs: UInt64) -> Bool { ptsNs % 1_000_000_000 < windowNs }
+}
+
 public final class TestPatternVideo: MediaSource, @unchecked Sendable {
   public let info: TrackInfo
   private let fps: Int
@@ -21,8 +28,9 @@ public final class TestPatternVideo: MediaSource, @unchecked Sendable {
     t.setEventHandler { [weak self] in
       guard let self else { return }
       self.seq += 1
-      if let d = Self.jpeg(width: self.info.width, height: self.info.height, seq: self.seq, fps: self.fps) {
-        video(VideoFrame(seq: self.seq, ptsNs: MediaClock.nowNs(), width: self.info.width, height: self.info.height, format: "image/jpeg", data: d))
+      let pts = MediaClock.nowNs()
+      if let d = Self.jpeg(width: self.info.width, height: self.info.height, seq: self.seq, flash: SyncProbe.isOn(ptsNs: pts)) {
+        video(VideoFrame(seq: self.seq, ptsNs: pts, width: self.info.width, height: self.info.height, format: "image/jpeg", data: d))
       }
     }
     timer = t; t.resume()
@@ -30,7 +38,7 @@ public final class TestPatternVideo: MediaSource, @unchecked Sendable {
   public func stop() { timer?.cancel(); timer = nil }
 
   /// Colour bars, a moving white bar and a flash on every whole second (sync probe), plus the frame number.
-  static func jpeg(width: Int, height: Int, seq: UInt64, fps: Int) -> Data? {
+  static func jpeg(width: Int, height: Int, seq: UInt64, flash: Bool) -> Data? {
     guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
     let bars: [(CGFloat, CGFloat, CGFloat)] = [(1, 1, 1), (1, 1, 0), (0, 1, 1), (0, 1, 0), (1, 0, 1), (1, 0, 0), (0, 0, 1), (0, 0, 0)]
@@ -41,7 +49,7 @@ public final class TestPatternVideo: MediaSource, @unchecked Sendable {
     }
     let x = CGFloat(Int(seq) * 12 % width)
     ctx.setFillColor(CGColor(gray: 1, alpha: 1)); ctx.fill(CGRect(x: x, y: CGFloat(height) * 0.35, width: 28, height: CGFloat(height) * 0.3))
-    if Int(seq) % fps < 3 {  // flash on the second boundary
+    if flash {  // flash during the first 100 ms of each second of the shared clock
       ctx.setFillColor(CGColor(gray: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: width, height: 40))
     }
     // frame number as a binary strip (decodable without OCR): 24 cells along the bottom
@@ -75,10 +83,10 @@ public final class TestToneAudio: MediaSource, @unchecked Sendable {
     t.setEventHandler { [weak self] in
       guard let self else { return }
       var buf = [Float](repeating: 0, count: frames * 2)
+      let blockPts = MediaClock.nowNs()
       for i in 0..<frames {
-        // 1 kHz click for the first 100 ms of every second (matches the video flash), 440 Hz hum otherwise at low level
-        let inSec = self.sampleIndex % rate
-        let click = inSec < rate / 10
+        // 1 kHz click while the shared clock is in the first 100 ms of a second (same window as the video flash), 440 Hz hum otherwise
+        let click = SyncProbe.isOn(ptsNs: blockPts &+ UInt64(i) * 1_000_000_000 / UInt64(rate))
         let f = click ? 1000.0 : 440.0, amp: Float = click ? 0.6 : 0.08
         let v = Float(sin(self.phase)) * amp
         self.phase += 2 * .pi * f / Double(rate)
@@ -88,7 +96,7 @@ public final class TestToneAudio: MediaSource, @unchecked Sendable {
       }
       self.seq += 1
       let data = buf.withUnsafeBufferPointer { Data(buffer: $0) }
-      audio(AudioChunk(seq: self.seq, ptsNs: MediaClock.nowNs(), sampleRate: rate, channels: 2, frames: frames, data: data))
+      audio(AudioChunk(seq: self.seq, ptsNs: blockPts, sampleRate: rate, channels: 2, frames: frames, data: data))
     }
     timer = t; t.resume()
   }

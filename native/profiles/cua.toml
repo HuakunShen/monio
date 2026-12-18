@@ -1,0 +1,22 @@
+# One source of truth for a distribution profile (doc 16). scripts/profile-check.sh reads it and fails when a built artifact contradicts it.
+id = "cua"
+cargo_features = []                # monio-native-host --no-default-features
+swift_products = ["monio-capture-helper", "monio-demo-app", "monio-approver"]
+app_bundle = "MonioDemo.app"
+usage_NSScreenCaptureUsageDescription = "Monio Demo shows the content of the windows you choose."
+deny = ["camera", "audio-mic", "audio-system", "recorder", "obs", "listener"]
+# Markers that must be absent from every product above (nm + strings), and Info.plist keys that must be absent.
+deny_markers = ["MonioMediaCore", "MonioMic", "MonioCamera", "MonioSystemAudio", "MonioOBSBridge", "MonioScreenTrack", "AVCaptureDeviceInput", "AVCaptureVideoDataOutput", "AVAudioEngine", "NWListener"]
+deny_plist_keys = ["NSCameraUsageDescription", "NSMicrophoneUsageDescription", "NSAudioCaptureUsageDescription"]
+# A host built with these features must refuse these capabilities even when --grant passes them.
+refused_capabilities = ["audio.system"]
+# R6 trim proof (profile-check.sh): no record, display or editor code in the shipped Swift products or the cua release host.
+trim_absent = ["AVAssetWriter", "MovieWriter", "MonioRecordHelper", "MonioRecorder", "MonioRecordManifest", "SCScreenshotManager", "MonioDisplayHelper", "DisplayCore", "MonioEditorCore", "MonioEditorRender", "MonioMenuHelper", "MonioEncodeHelper", "MonioCursorHelper", "MonioScrollHelper"]
+# Swift-only binary names excluded from shipped CUA Swift products (G12 permissions_guide static metadata keeps helper names in monio-host alongside RPC method names).
+trim_swift_absent = ["monio-record-helper", "monio-display-helper", "monio-menu-helper", "monio-encode-helper", "monio-cursor-helper", "monio-scroll-helper"]
+# Host only (release monio-host without features): recorder/display/new-group providers and the input hook/inject library.
+trim_host_absent = ["HelperRecorder", "SyntheticRecorder", "HelperDisplay", "SyntheticDisplays", "InputHookHost", "SyntheticInputHook", "SyntheticInputInject", "MacInputHook", "MacInputInject", "CGEventTapCreate", "CGPreflightListenEventAccess", "IsSecureEventInputEnabled", "HelperMenu", "SyntheticMenu", "CursorHost", "HelperCursor", "SyntheticCursor", "EncodeHost", "HelperEncoder", "SyntheticEncoder", "ScrollCaptureHost", "HelperScrollCapture", "SyntheticScrollCapture", "ObsHost", "ObsBridge"]
+# Built but not shipped in cua: they carry their own record/display code, but never editor code.
+trim_helpers = ["monio-record-helper", "monio-display-helper"]
+trim_helpers_absent = ["MonioEditorCore", "MonioEditorRender"]
+trim_require = []

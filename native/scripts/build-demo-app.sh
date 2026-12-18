@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Build the Monio demo app bundle (permission guide with the drag-to-authorize panel).
-# Output: ${OUT:-/Volumes/Portable2TB/build/MonioDemo.app}, ad-hoc signed unless SIGN_ID is set.
+# Output: ${OUT:-${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/MonioDemo.app}, ad-hoc signed unless SIGN_ID is set.
 # The bundle id and signature are the TCC identity: a stable SIGN_ID keeps a grant across rebuilds.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-OUT="${OUT:-/Volumes/Portable2TB/build/MonioDemo.app}"
+OUT="${OUT:-${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/MonioDemo.app}"
 case "$OUT" in *.app) ;; *) echo "OUT must end in .app"; exit 2;; esac
-SB=/Volumes/Portable2TB/build/monio-swift
+SB=${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-swift
 (cd "$ROOT/swift" && swift build --scratch-path "$SB" --product monio-demo-app 2>&1 | tail -1)
 BIN="$SB/debug/monio-demo-app"
 rm -rf "$OUT"; mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
@@ -32,7 +32,7 @@ cat > "$OUT/Contents/Info.plist" <<PL
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
-<key>NSScreenCaptureUsageDescription</key><string>Monio Demo shows the content of the windows you choose.</string>
+$(python3 "$ROOT/native/scripts/profile-usage-plist.py" cua)
 </dict></plist>
 PL
 codesign --force --sign "${SIGN_ID:--}" "$OUT" 2>&1 | tail -1

@@ -1,6 +1,6 @@
 //! `start_with` with default options must behave exactly like `start` (SIMULATED provider).
 use monio_native_core::capture::{Provider, SyntheticProvider};
-use monio_native_host::{Approve, HostConfig, HostOptions, RunningHost, start, start_with};
+use monio_native_host::{Approve, HostConfig, HostOptions, RunningHost, start, start_with_options};
 use std::io::{ErrorKind, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use std::time::Duration;
 type Start = fn(HostConfig, Arc<dyn Provider>) -> Result<RunningHost>;
 type StartWith = fn(HostConfig, Arc<dyn Provider>, HostOptions) -> Result<RunningHost>;
 const START: Start = start;
-const START_WITH: StartWith = start_with;
+const START_WITH: StartWith = start_with_options;
 
 fn with_defaults(c: HostConfig, p: Arc<dyn Provider>) -> Result<RunningHost> {
     START_WITH(c, p, HostOptions::default())

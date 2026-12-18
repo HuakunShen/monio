@@ -1,0 +1,76 @@
+# G12 evidence, captured 2026-12-18T02:44Z on macOS 27.2.1 (arm64), commit base 9cc459a.
+# 1) SIMULATED provider (states fixed by --simulate; no OS read). __CFBundleIdentifier unset so no responsible app is guessed.
+$ monio permissions guide --simulate "screenRecording=granted,accessibility=denied,inputMonitoring=notDetermined,microphone=granted,camera=denied"
+monio permissions guide (monio.permissions.v1; platform Macos; measured by SIMULATED provider (monio CLI --simulate))
+SIMULATED: these states come from a test provider, not from the OS.
+
+core            notRequired    target.select,metadata.list
+screen          granted        screen.read
+    needs screenRecording  granted       held by monio-capture-helper
+audio-system    granted        audio.system
+    needs screenRecording  granted       held by monio-capture-helper
+audio-mic       granted        audio.mic
+    needs microphone       granted       held by monio-record-helper
+audio-playback  notRequired    audio.playback
+camera          denied         camera.read
+    needs camera           denied        held by embedding-app
+input-observe   denied         input.observe,input.grab
+    needs accessibility    denied        held by monio-host
+input-control   denied         input.control,input.control.foreground
+    needs accessibility    denied        held by monio-input-helper
+ui-tree         denied         ui.read
+    needs accessibility    denied        held by monio-ui-tree-helper
+ui-act          denied         ui.act
+    needs accessibility    denied        held by monio-input-helper
+window          denied         window.list,window.manage
+    needs accessibility    denied        held by monio-window-helper
+trajectory      notRequired    trajectory.record,artifact.export
+record          granted        screen.record
+    needs screenRecording  granted       held by monio-record-helper
+input-hook      denied         input.hook.listen,input.hook.listen.keys,input.hook.grab
+    needs inputMonitoring  notDetermined held by monio-host
+    needs accessibility    denied        held by monio-host
+input-inject    denied         input.inject,input.inject.keys
+    needs accessibility    denied        held by monio-host
+display         granted        screen.display.read
+    needs screenRecording  granted       held by monio-display-helper
+obs             notRequired    
+cursor          notRequired    
+mcp             notRequired    
+
+Steps (a person does these; monio never asks the OS):
+  1. Accessibility (accessibility): Open System Settings > Privacy & Security > Accessibility, turn it on for the app that launches monio-host, monio-input-helper, monio-ui-tree-helper, monio-window-helper (your embedding app, or the terminal when started from a shell), then quit and reopen that app. A person must do this; monio never asks the OS for it.
+  2. Input Monitoring (inputMonitoring): Open System Settings > Privacy & Security > Input Monitoring, turn it on for the app that launches monio-host (your embedding app, or the terminal when started from a shell), then quit and reopen that app. A person must do this; monio never asks the OS for it.
+  3. Camera (camera): Open System Settings > Privacy & Security > Camera, turn it on for your embedding app, then quit and reopen that app. A person must do this; monio never asks the OS for it.
+To open a pane from YOUR terminal: monio permissions open <screenRecording|accessibility|inputMonitoring|microphone|camera>
+
+# 2) SIMULATED, Windows answer (no fake grants):
+$ monio permissions guide --simulate "screenRecording=granted" --platform windows
+monio permissions guide (monio.permissions.v1; platform Windows; measured by SIMULATED provider (monio CLI --simulate))
+
+core            notRequired    target.select,metadata.list
+screen          notApplicable  screen.read
+    Windows has no per-app grant for this API; UIPI still blocks input into higher-integrity windows
+audio-system    notApplicable  audio.system
+    Windows has no per-app grant for this API; UIPI still blocks input into higher-integrity windows
+audio-mic       unsupported    audio.mic
+    Windows has a per-app privacy switch for this device; monio does not read it yet (Settings > Privacy & security)
+audio-playback  notRequired    audio.playback
+camera          unsupported    camera.read
+    Windows has a per-app privacy switch for this device; monio does not read it yet (Settings > Privacy & security)
+...
+
+# 3) REAL read on this Mac (preflight/status APIs only: CGPreflightScreenCaptureAccess, AXIsProcessTrusted, IOHIDCheckAccess).
+# The CLI was launched by an agent session; the grants it sees belong to that launching app, not to an embedder.
+$ monio permissions guide --json | (per-permission states)
+simulated: False
+screenRecording granted osQuery CGPreflightScreenCaptureAccess
+microphone unknown unknown not read by the monio CLI (AVFoundation status; ask the host
+camera unknown unknown not read by the monio CLI (AVFoundation status; ask the host
+accessibility granted osQuery AXIsProcessTrusted
+inputMonitoring granted osQuery IOHIDCheckAccess(ListenEvent)
+
+# 4) open refuses without a terminal (stdin from /dev/null), exit code:
+$ monio permissions open screenRecording </dev/null
+permissions open: refused: stdin is not a terminal; a person must run this command themselves
+exit=2

@@ -2,7 +2,50 @@ use serde::{Deserialize, Serialize};
 
 /// Wire major version. A mismatch is rejected at hello; minor is negotiated.
 pub const PROTOCOL_MAJOR: u32 = 0;
-pub const PROTOCOL_MINOR: u32 = 1;
+/// 0.2: `hostId` (random per host process) in hello/describe/session.open, host-scoped ids refused with
+/// `stopped` + reason `hostRestarted` by a later host process, and `protocolVersion`/`minClientVersion` negotiation.
+pub const PROTOCOL_MINOR: u32 = 2;
+/// Oldest client protocol (major, minor) this host serves at `session.open`; older is `unsupported` +
+/// reason `versionMismatch` before any capability is granted.
+pub const MIN_CLIENT_VERSION: (u32, u32) = (0, 1);
+
+/// `"M.m"` wire form of a protocol version.
+pub fn version_string(v: (u32, u32)) -> String {
+    format!("{}.{}", v.0, v.1)
+}
+
+/// Parses a protocol version `"M.m"` or `"M.m.p"` (patch ignored). Anything else is `None` (callers refuse it).
+pub fn parse_version(s: &str) -> Option<(u32, u32)> {
+    let parts: Vec<&str> = s.split('.').collect();
+    if !(2..=3).contains(&parts.len()) || s.len() > 32 {
+        return None;
+    }
+    let num = |p: &str| -> Option<u32> {
+        (!p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| p.parse().ok())
+            .flatten()
+    };
+    let (ma, mi) = (num(parts[0])?, num(parts[1])?);
+    if parts.len() == 3 {
+        num(parts[2])?;
+    }
+    Some((ma, mi))
+}
+
+/// Length of a host id (`random_hex(8)`, per host process).
+pub const HOST_ID_LEN: usize = 16;
+
+/// The host id an id was minted under, when the id has the host-scoped form `<16 lowercase hex>.<rest>`
+/// (target refs, sessions, subscriptions, data-channel tickets, element tokens). `None` for any other form.
+pub fn host_scope(id: &str) -> Option<&str> {
+    let b = id.as_bytes();
+    (b.len() > HOST_ID_LEN + 1
+        && b[HOST_ID_LEN] == b'.'
+        && b[..HOST_ID_LEN]
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c)))
+    .then(|| &id[..HOST_ID_LEN])
+}
 
 pub fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
@@ -38,6 +81,16 @@ pub struct HelloResult {
     /// Backends and features. "capture.synthetic" is simulated only.
     pub features: Vec<String>,
     pub limits: Limits,
+    /// Random per host process (protocol 0.2+; equals `host_epoch`). A client pins it: a different value later
+    /// means the host restarted and every id it held is void.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    /// The host's own protocol version `"M.m"` (protocol 0.2+). `major`/`minor` above are the negotiated ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    /// Oldest client version this host serves at `session.open` (protocol 0.2+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_client_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,5 +227,41 @@ mod tests {
             assert_eq!(unb64(&b64(&d)).unwrap(), d);
         }
         assert!(unb64("a").is_none());
+    }
+
+    #[test]
+    fn versions_parse_strictly() {
+        assert_eq!(parse_version("0.2"), Some((0, 2)));
+        assert_eq!(parse_version("1.10.3"), Some((1, 10)));
+        for bad in [
+            "",
+            "1",
+            "1.",
+            ".1",
+            "a.b",
+            "1.2.3.4",
+            "-1.0",
+            "1.+2",
+            "1.2.x",
+            "99999999999.0",
+        ] {
+            assert_eq!(parse_version(bad), None, "{bad}");
+        }
+        assert_eq!(version_string((0, 2)), "0.2");
+    }
+
+    #[test]
+    fn host_scope_needs_sixteen_lowercase_hex_and_a_dot() {
+        assert_eq!(host_scope("0123456789abcdef.x"), Some("0123456789abcdef"));
+        for id in [
+            "0123456789abcdef.",
+            "0123456789ABCDEF.x",
+            "0123456789abcde.x",
+            "u12345",
+            "nope",
+            "0123456789abcdefx.y",
+        ] {
+            assert_eq!(host_scope(id), None, "{id}");
+        }
     }
 }

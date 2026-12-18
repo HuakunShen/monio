@@ -26,7 +26,8 @@ pub struct RawFrame {
     pub captured_at: Instant,
     pub pixel_size: [u32; 2],
     pub geometry_revision: u64,
-    pub payload: Vec<u8>,
+    /// Shared, immutable bytes: every subscriber of the capture holds a clone of this `Arc`, not a copy of the pixels.
+    pub payload: Arc<[u8]>,
 }
 
 pub type Sink = Arc<dyn Fn(RawFrame) + Send + Sync>;
@@ -43,11 +44,13 @@ pub trait Provider: Send + Sync {
         None
     }
     /// Whether `start_audio` can work (advertised as the `audio.system` feature).
+    #[cfg(feature = "audio")]
     fn supports_audio(&self) -> bool {
         false
     }
     /// Start the ONE shared system-audio capture; dropping the guard stops it. Must refuse (never
     /// prompt) when the OS permission is missing.
+    #[cfg(feature = "audio")]
     fn start_audio(&self, _sink: crate::audio::AudioSink) -> Result<Box<dyn Any + Send>, RpcError> {
         Err(RpcError::new(
             ErrorCode::Unsupported,
@@ -72,7 +75,7 @@ struct SubInner {
     session: String,
     min_interval: Duration,
     last: Mutex<Option<Instant>>,
-    queue: LatestQueue<(FrameMeta, Vec<u8>)>,
+    queue: LatestQueue<(FrameMeta, Arc<[u8]>)>,
 }
 
 #[derive(Default)]
@@ -104,6 +107,7 @@ pub struct Hub {
     next_entry: AtomicU64,
     pub physical_captures_started: AtomicU64,
     /// System audio: one shared capture, a bounded FIFO per subscriber.
+    #[cfg(feature = "audio")]
     pub audio: crate::audio::AudioHub,
 }
 
@@ -120,10 +124,10 @@ impl Subscription {
     pub fn stream_epoch(&self) -> u64 {
         self.0.stream_epoch
     }
-    pub fn take(&self, t: Duration) -> Option<(FrameMeta, Vec<u8>, u64)> {
+    pub fn take(&self, t: Duration) -> Option<(FrameMeta, Arc<[u8]>, u64)> {
         self.0.queue.take(t).map(|((m, p), d)| (m, p, d))
     }
-    pub fn latest(&self) -> Option<(FrameMeta, Vec<u8>)> {
+    pub fn latest(&self) -> Option<(FrameMeta, Arc<[u8]>)> {
         self.0.queue.peek().0
     }
 }
@@ -134,8 +138,12 @@ fn key(id: &str, inc: u64) -> String {
 
 impl Hub {
     pub fn new(provider: Arc<dyn Provider>) -> Arc<Self> {
+        // The host id: random per process, the prefix of every host-scoped id (see `protocol::host_scope`).
+        let host_epoch = random_hex(8);
         Arc::new(Self {
-            host_epoch: random_hex(8),
+            #[cfg(feature = "audio")]
+            audio: crate::audio::AudioHub::with_prefix(&host_epoch),
+            host_epoch,
             provider,
             st: Mutex::new(HubState {
                 refs: HashMap::new(),
@@ -146,15 +154,16 @@ impl Hub {
             start_cv: std::sync::Condvar::new(),
             next_entry: AtomicU64::new(1),
             physical_captures_started: AtomicU64::new(0),
-            audio: Default::default(),
         })
     }
     pub fn provider_permission(&self, capability: &str) -> Option<crate::permissions::Status> {
         self.provider.check_permission(capability)
     }
+    #[cfg(feature = "audio")]
     pub fn provider_supports_audio(&self) -> bool {
         self.provider.supports_audio()
     }
+    #[cfg(feature = "audio")]
     pub fn audio_subscribe(
         &self,
         session: &str,
@@ -286,7 +295,7 @@ impl Hub {
             ));
         }
         let sub = Arc::new(SubInner {
-            id: format!("u{}", random_hex(5)),
+            id: format!("{}.u{}", self.host_epoch, random_hex(5)),
             stream_epoch: d.incarnation,
             target: r.clone(),
             session: session.into(),
@@ -344,7 +353,7 @@ impl Hub {
                         format: fmt.clone(),
                         status: "live".into(),
                     };
-                    s.queue.push((meta, f.payload.clone()));
+                    s.queue.push((meta, Arc::clone(&f.payload)));
                 }
             });
             let started = self.provider.start(&d.id, d.incarnation, sink);
@@ -433,7 +442,10 @@ impl Hub {
         for i in &ids {
             self.unsubscribe(i);
         }
+        #[cfg(feature = "audio")]
         let n_audio = self.audio.release_session(session);
+        #[cfg(not(feature = "audio"))]
+        let n_audio = 0;
         let mut st = self.st.lock().unwrap();
         st.refs.retain(|_, i| i.session != session);
         st.ref_index.retain(|(s, _, _), _| s != session);
@@ -564,9 +576,11 @@ impl Provider for SyntheticProvider {
     fn is_simulated(&self) -> bool {
         true
     }
+    #[cfg(feature = "audio")]
     fn supports_audio(&self) -> bool {
         true
     }
+    #[cfg(feature = "audio")]
     fn start_audio(&self, sink: crate::audio::AudioSink) -> Result<Box<dyn Any + Send>, RpcError> {
         Ok(crate::audio::synthetic_tone(sink))
     }
@@ -599,7 +613,7 @@ impl Provider for SyntheticProvider {
                     captured_at: Instant::now(),
                     pixel_size: d.size,
                     geometry_revision: d.geometry_revision,
-                    payload,
+                    payload: payload.into(),
                 });
                 std::thread::sleep(tick);
             }
@@ -615,4 +629,32 @@ pub fn parse_synthetic(p: &[u8]) -> Option<(String, u64)> {
     }
     let seq = u64::from_be_bytes(p[p.len() - 8..].try_into().ok()?);
     Some((String::from_utf8(p[4..p.len() - 8].to_vec()).ok()?, seq))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fan-out must share one allocation per frame (IO04): two subscribers of the same source see the same bytes
+    /// through the same `Arc`, so the pixel cost does not grow with the subscriber count.
+    #[test]
+    fn subscribers_share_one_payload_allocation() {
+        let p = SyntheticProvider::lab(Duration::from_millis(40));
+        let hub = Hub::new(p);
+        let (r, _) = hub.list("s").into_iter().next().expect("a lab window");
+        let a = hub.subscribe("s", &r, 60).unwrap();
+        let b = hub.subscribe("s", &r, 60).unwrap();
+        let mut shared = false;
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(10));
+            if let (Some((ma, pa)), Some((mb, pb))) = (a.latest(), b.latest())
+                && ma.seq == mb.seq
+            {
+                assert!(Arc::ptr_eq(&pa, &pb), "same frame must be one allocation");
+                shared = true;
+                break;
+            }
+        }
+        assert!(shared, "never observed both subscribers on the same frame");
+    }
 }

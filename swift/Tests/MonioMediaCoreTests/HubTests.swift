@@ -23,14 +23,14 @@ final class HubTests: XCTestCase {
     let hub = MediaHub(); hub.register(TestToneAudio())
     let got = Counter(); let pk = PeakBox()
     let s = try hub.subscribe("test-audio", audio: { c in pk.add(c.levels().peak); got.inc() })
-    Thread.sleep(forTimeInterval: 0.35)
+    Thread.sleep(forTimeInterval: 1.1)
     s.cancel()
     XCTAssertGreaterThan(got.n, 10)
-    XCTAssertGreaterThan(pk.v, 0.3); XCTAssertLessThanOrEqual(pk.v, 1)  // the click at the start of the second
+    XCTAssertGreaterThan(pk.v, 0.3); XCTAssertLessThanOrEqual(pk.v, 1)  // the click falls in the first 100 ms of a wall-clock second; listening 1.1 s always covers one
     XCTAssertThrowsError(try hub.subscribe("nope")) { XCTAssertEqual($0 as? MediaError, .unknownTrack("nope")) }
   }
   func testJPEGIsDecodableAndFrameNumberEncoded() throws {
-    let d = try XCTUnwrap(TestPatternVideo.jpeg(width: 320, height: 180, seq: 5, fps: 30))
+    let d = try XCTUnwrap(TestPatternVideo.jpeg(width: 320, height: 180, seq: 5, flash: true))
     XCTAssertEqual(d.prefix(2), Data([0xFF, 0xD8]))
     XCTAssertNotNil(CGImageSourceCreateWithData(d as CFData, nil))
   }
@@ -40,4 +40,11 @@ final class Counter: @unchecked Sendable { private let l = NSLock(); private var
   var n: Int { l.lock(); defer { l.unlock() }; return c } }
 final class PeakBox: @unchecked Sendable { private let l = NSLock(); private var p: Float = 0
   func add(_ x: Float) { l.lock(); p = max(p, x); l.unlock() }
-  var v: Float { l.lock(); defer { l.unlock() }; return p } }
+  var v: Float { l.lock(); defer { l.unlock() }; return p } 
+  func testSyncProbeUsesTheSharedClockForVideoAndAudio() {
+    XCTAssertTrue(SyncProbe.isOn(ptsNs: 5_050_000_000))
+    XCTAssertFalse(SyncProbe.isOn(ptsNs: 5_100_000_000))
+    XCTAssertFalse(SyncProbe.isOn(ptsNs: 5_500_000_000))
+    XCTAssertTrue(SyncProbe.isOn(ptsNs: 6_000_000_000))
+  }
+}

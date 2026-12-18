@@ -1,0 +1,10 @@
+{
+  "request": ["metadata.list", "target.select", "window.list"],
+  "steps": [
+    {"method": "window.list"},
+    {"method": "targets.list"},
+    {"method": "permissions.check", "params": {"capability": "window.list"}},
+    {"method": "host.describe"}
+  ],
+  "stopOnError": true
+}

@@ -1,0 +1,20 @@
+S01 profile build evidence (2026-12-18, branch feat/studio-s01, base bdbc0c5)
+Build root used: MONIO_BUILD_DIR=/Volumes/Portable2TB/build/monio-s01 (deleted after this commit)
+
+cua           built release/monio-host 1405744 bytes   audio symbols: 0
+studio        built release/monio-host 1472528 bytes   audio symbols: 77
+control-fail  built release/monio-host 1405744 bytes   audio symbols: 0
+
+Dependency trees (cargo tree -p monio-native-host --no-default-features [--features audio] -e features --prefix none | sort -u):
+  cua-deps.txt and studio-deps.txt are byte-identical (599 lines, md5 7460ca7ddabafb5395a9f4ba1ba8a5d3).
+  Crates only in studio: none. Crates only in cua: none. Audio-related lines in cua: none.
+  Reason: monio-native-core feature audio = [] adds no external crate, so the audio code is in-tree.
+
+profile-check.sh (MONIO_BUILD_DIR=/Volumes/Portable2TB/build, existing Swift products, read-only):
+  cua      PASS 3/3 products, PASS 3/3 plist keys absent (exit 0)
+  studio   PASS 2/2 products (exit 0)
+  control-fail  FAIL monio-sample-app 2858 denied markers; FAIL NSCameraUsageDescription and
+                NSMicrophoneUsageDescription declared (exit 1). Negative control works.
+
+No-override default (MONIO_BUILD_DIR and CARGO_TARGET_ROOT unset): prints
+  build dir: <worktree>/native/.build-profiles/monio-profile-<id>

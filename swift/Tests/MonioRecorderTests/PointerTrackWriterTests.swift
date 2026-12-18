@@ -1,0 +1,92 @@
+import XCTest
+@testable import MonioRecorder
+import MonioRecordManifest
+
+final class PointerTrackWriterTests: XCTestCase {
+  var dir: URL!
+  override func setUpWithError() throws { dir = try makeTempDir() }
+  override func tearDownWithError() throws { try? FileManager.default.removeItem(at: dir) }
+
+  func testDefaultsKeepKeysOffAndClicksOn() {
+    let opts = PointerTrackOptions()
+    XCTAssertEqual(opts.coordinateSpace, "display")
+    XCTAssertTrue(opts.includeClicks)
+    XCTAssertFalse(opts.includeKeys, "keyboard capture must default to false (D5)")
+
+    let w = PointerTrackWriter(url: dir.appendingPathComponent("pointer.json"))
+    XCTAssertTrue(w.includeClicks)
+    XCTAssertFalse(w.includeKeys)
+  }
+
+  func testPauseAndResumeNeverAdvanceTimestampAndWriteAtomically() throws {
+    let url = dir.appendingPathComponent("pointer.json")
+    let w = PointerTrackWriter(url: url, coordinateSpace: "display", includeClicks: true, includeKeys: false)
+    let s: UInt64 = 1_000_000_000
+
+    XCTAssertTrue(w.append(x: 10, y: 20, event: .move, displayId: "1", hostNs: 10 * s))
+    XCTAssertTrue(w.append(x: 12, y: 24, event: .down, button: "left", displayId: "1", hostNs: 10 * s + s / 2))
+
+    w.pause(atHostNs: 11 * s)
+    XCTAssertTrue(w.isPaused)
+    XCTAssertFalse(w.append(x: 99, y: 99, event: .move, hostNs: 12 * s))
+    XCTAssertFalse(w.append(x: 100, y: 100, event: .up, button: "left", hostNs: 15 * s))
+    XCTAssertEqual(w.sampleCount, 2)
+
+    w.resume(atHostNs: 16 * s) // paused 5s
+    XCTAssertFalse(w.isPaused)
+    XCTAssertTrue(w.append(x: 14, y: 28, event: .up, button: "left", displayId: "1", hostNs: 16 * s + 200_000_000))
+
+    XCTAssertEqual(w.finish(), url)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.appendingPathExtension("tmp").path))
+
+    let sidecar = try PointerTrackCodec.decode(Data(contentsOf: url))
+    XCTAssertEqual(sidecar.schema, "monio.pointer")
+    XCTAssertEqual(sidecar.version, 1)
+    XCTAssertEqual(sidecar.coordinateSpace, "display")
+    XCTAssertTrue(sidecar.includeClicks)
+    XCTAssertFalse(sidecar.includeKeys)
+    XCTAssertEqual(sidecar.samples.map(\.tNs), ["0", "500000000", "1200000000"])
+    XCTAssertEqual(sidecar.samples.map(\.event), [.move, .down, .up])
+  }
+
+  func testFiltersClicksAndKeysAccordingToOptions() {
+    let url = dir.appendingPathComponent("filtered.json")
+    let w = PointerTrackWriter(url: url, coordinateSpace: "window", includeClicks: false, includeKeys: false)
+    let s: UInt64 = 1_000_000_000
+
+    XCTAssertTrue(w.append(x: 1, y: 2, event: .move, hostNs: s))
+    XCTAssertFalse(w.append(x: 1, y: 2, event: .down, button: "left", hostNs: s + 10))
+    XCTAssertFalse(w.append(x: 1, y: 2, event: .up, button: "left", hostNs: s + 20))
+    XCTAssertFalse(w.append(x: 1, y: 2, event: .other("keyDown"), hostNs: s + 30))
+    XCTAssertTrue(w.append(x: 3, y: 4, event: .drag, button: "left", hostNs: s + 40))
+    XCTAssertTrue(w.append(x: 3, y: 4, event: .scroll, hostNs: s + 50))
+    XCTAssertEqual(w.sampleCount, 3)
+
+    let optInKeys = PointerTrackWriter(url: dir.appendingPathComponent("keys.json"), coordinateSpace: "window", includeClicks: true, includeKeys: true)
+    XCTAssertTrue(optInKeys.append(x: 0, y: 0, event: .other("keyDown"), hostNs: s))
+    XCTAssertEqual(optInKeys.sampleCount, 1)
+  }
+
+  func testEnforcesBoundedMaxSamples() throws {
+    let url = dir.appendingPathComponent("bounded.json")
+    let w = PointerTrackWriter(url: url, coordinateSpace: "display", maxSamples: 5)
+    for i in 0..<20 {
+      let ok = w.append(x: Double(i), y: Double(i * 2), event: .move, hostNs: UInt64(i + 1) * 10_000_000)
+      XCTAssertEqual(ok, i < 5)
+    }
+    XCTAssertEqual(w.sampleCount, 5)
+    XCTAssertEqual(w.droppedSamples, 15)
+    XCTAssertEqual(w.finish(), url)
+
+    let decoded = try PointerTrackCodec.decode(Data(contentsOf: url))
+    XCTAssertEqual(decoded.samples.count, 5)
+    XCTAssertEqual(decoded.samples.last?.x, 4.0)
+  }
+
+  func testEmptyWriterFinishReturnsNilAndLeavesNoFile() {
+    let url = dir.appendingPathComponent("empty-pointer.json")
+    let w = PointerTrackWriter(url: url)
+    XCTAssertNil(w.finish())
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+  }
+}

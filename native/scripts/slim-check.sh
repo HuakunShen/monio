@@ -2,7 +2,7 @@
 # SLIM proof: the products a CUA-only consumer ships must contain no camera, microphone, system-audio, recorder,
 # OBS-bridge or listener code. Builds them, then scans symbols/strings. Positive control: the Sample must contain them.
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"; SB=/Volumes/Portable2TB/build/monio-swift
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"; SB=${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-swift
 (cd "$ROOT/swift" && swift build --scratch-path "$SB" --product monio-capture-helper --product monio-demo-app --product monio-approver --product monio-sample-app 2>&1 | tail -1)
 BAD='MonioMediaCore|MonioMic|MonioCamera|MonioSystemAudio|MonioOBSBridge|MonioScreenTrack|AVCaptureDeviceInput|AVCaptureVideoDataOutput|AVAudioEngine|NWListener|NSCameraUsageDescription|NSMicrophoneUsageDescription'
 fail=0

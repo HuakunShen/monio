@@ -10,6 +10,7 @@ public final class HostWindowSource: MediaSource, @unchecked Sendable {
   public let info: TrackInfo
   private let runtimeDir: String
   private let targetID: String?
+  private let match: (app: String, title: String?)?
   private let maxFps: Int
   private let lock = NSLock()
   private var client: MonioHostClient?
@@ -17,9 +18,12 @@ public final class HostWindowSource: MediaSource, @unchecked Sendable {
   private let queue = DispatchQueue(label: "monio.hostsource")
 
   /// `targetID` nil picks the first target the host lists.
-  public init(id: String = "host-window", label: String = "Host window", runtimeDir: String, targetID: String? = nil, maxFps: Int = 30) {
+  /// Target refs are minted per host session, so a ref from another session is stale. `match` (app + title) is resolved
+  /// inside this source's own session instead; `targetID` is only for a ref minted by the same session.
+  public init(id: String = "host-window", label: String = "Host window", runtimeDir: String, targetID: String? = nil,
+              match: (app: String, title: String?)? = nil, maxFps: Int = 30) {
     self.info = TrackInfo(id: id, kind: .video, label: label)
-    self.runtimeDir = runtimeDir; self.targetID = targetID; self.maxFps = maxFps
+    self.runtimeDir = runtimeDir; self.targetID = targetID; self.match = match; self.maxFps = maxFps
   }
 
   static func mapDenied(_ e: Error) -> Error {
@@ -35,7 +39,13 @@ public final class HostWindowSource: MediaSource, @unchecked Sendable {
       c = try MonioHostClient.connect(runtimeDir: runtimeDir, name: "monio-host-source")
       _ = try c.openSession()
       let tid: String
-      if let t = targetID { tid = t } else {
+      if let m = match {
+        let all = try c.targets()
+        guard let t = all.first(where: { $0.app == m.app && $0.title == m.title }) ?? all.first(where: { $0.app == m.app }) else {
+          c.close(); throw MediaError.deviceUnavailable("host target \(m.app) is gone")
+        }
+        tid = t.target
+      } else if let t = targetID { tid = t } else {
         guard let first = try c.targets().first else { c.close(); throw MediaError.deviceUnavailable("host lists no targets") }
         tid = first.target
       }

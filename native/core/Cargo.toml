@@ -6,6 +6,29 @@ license.workspace = true
 publish.workspace = true
 description = "Monio native host core: protocol, errors, sessions, capture hub (no OS dependencies)"
 
+[features]
+default = ["audio"]
+audio = []
+# Desktop-control groups (registry ids): compiled only when named.
+window = []
+ui-tree = []
+# Needs element tokens from ui-tree.
+input-control = ["ui-tree"]
+# Recording groups (R0: registry only; nothing implemented, so no code is compiled behind these yet).
+record = []
+# Group `display` (G7): one-shot display and region screenshot. Off by default.
+display = []
+trajectory = []
+# G14 groups (default off): hook/inject types, policy, redaction, SIMULATED providers.
+input-hook = []
+input-inject = []
+# PARITY gaps (default off): menu (G6), cursor (G8), encode (G16), scroll-capture (G17), obs (P7).
+menu = []
+cursor = []
+encode = []
+scroll-capture = []
+obs = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -13,3 +36,6 @@ thiserror.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+toml = "0.8"

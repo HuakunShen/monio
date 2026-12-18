@@ -1,0 +1,32 @@
+R6 trim proof evidence (2026-12-18, release artifacts, MONIO_BUILD_DIR=<tmp root> with monio-swift -> release Swift scratch)
+== negative control
+NEGATIVE CONTROL OK: planted AVAssetWriter in a copy of monio-capture-helper and the trim check FAILED as required
+exit=0
+== cua
+PASS  cua/monio-capture-helper: 0 denied markers
+PASS  cua/monio-demo-app: 0 denied markers
+PASS  cua/monio-approver: 0 denied markers
+PASS  cua: NSCameraUsageDescription absent from MonioDemo.app
+PASS  cua: NSMicrophoneUsageDescription absent from MonioDemo.app
+PASS  cua: NSAudioCaptureUsageDescription absent from MonioDemo.app
+PASS  trim cua/monio-capture-helper: 0 markers
+PASS  trim cua/monio-demo-app: 0 markers
+PASS  trim cua/monio-approver: 0 markers
+PASS  trim cua host (release monio-host): 0 markers
+PASS  trim cua helper monio-record-helper (no editor code): 0 markers
+PASS  trim cua helper monio-display-helper (no editor code): 0 markers
+exit=0
+== studio
+PASS  studio/monio-capture-helper: 0 denied markers
+PASS  studio/monio-sample-app: 0 denied markers
+PASS  studio/monio-studio: 0 denied markers
+PASS  studio/monio-record-helper: 0 denied markers
+PASS  studio/monio-display-helper: 0 denied markers
+PASS  trim studio monio-studio carries MonioEditorCore: 4419 markers
+PASS  trim studio monio-studio carries MonioEditorRender: 329 markers
+PASS  trim studio monio-record-helper carries AVAssetWriter: 14 markers
+PASS  trim studio monio-record-helper carries MovieWriter: 291 markers
+PASS  trim studio monio-record-helper carries MonioRecorder: 1266 markers
+PASS  trim studio monio-display-helper carries SCScreenshotManager: 1 markers
+PASS  trim studio monio-display-helper carries MonioDisplayHelper: 445 markers
+exit=0

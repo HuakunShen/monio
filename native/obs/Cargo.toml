@@ -1,0 +1,10 @@
+[package]
+name = "monio-native-obs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Loopback HTTP + WebSocket OBS browser-source bridge for monio-native"
+
+[dependencies]
+getrandom.workspace = true

@@ -4,7 +4,7 @@
 # host, and print sizes and cold-start timings. Results are SIMULATED (synthetic provider).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/Volumes/Portable2TB/build/monio-native-target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-native-target}"
 WORK="$(mktemp -d "${EMBED_TMP:-${TMPDIR:-/tmp}}/embed.XXXXXX")"   # keep this path short: unix socket limit
 trap 'kill ${HOST_PID:-0} 2>/dev/null || true; rm -rf "$WORK"' EXIT
 

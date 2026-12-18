@@ -9,7 +9,6 @@ import MonioMediaCore
 import MonioHostClient
 import MonioHostSource
 import MonioMic
-import MonioOBSBridge
 import MonioOBSControl
 import Security
 import MonioScreenTrack
@@ -19,38 +18,45 @@ import SwiftUI
 @MainActor
 final class Model: ObservableObject {
   let hub = MediaHub()
-  let server: BridgeServer
   @Published var videoTracks: [TrackInfo] = []
   @Published var audioTracks: [TrackInfo] = []
   @Published var video: String? { didSet { rewire() } }
   @Published var audio: String? { didSet { rewire() } }
   @Published var preview: NSImage?
   @Published var level: Float = 0
-  @Published var publication: Publication?
+  @Published var publication: HostObsPublication?
   @Published var viewers = 0
   @Published var status = ""
   @Published var obsScene = "Scene"
-  @Published var obsPassword = ""
+  /// MONIO_OBS_PASSWORD pre-fills the field (headless/automated runs); the password is still never stored.
+  /// Runtime dir of a running `monio-host --enable-obs --helper-jpeg` (env MONIO_HOST_DIR pre-fills it).
+  @Published var hostDir = ProcessInfo.processInfo.environment["MONIO_HOST_DIR"] ?? ""
+  @Published var obsPassword = ProcessInfo.processInfo.environment["MONIO_OBS_PASSWORD"] ?? ""
   @Published var obsNote = ""
   private var obsInput: String?
   private var obsClient: OBSClient?
+  private var obsHostClient: MonioHostClient?
+  private let obsQueue = DispatchQueue(label: "monio.sample.obspush")
+  private var vSub: Subscription?, aSub: Subscription?
+  private var pushVideoSub: Subscription?, pushAudioSub: Subscription?
+  private var timer: Timer?
+  private let lastPeak = LevelBox()
   @Published var screenGranted = false
   @Published var camAuth = ""
   @Published var micAuth = ""
-  private var vSub: Subscription?, aSub: Subscription?
-  private var timer: Timer?
-  private let lastPeak = LevelBox()
 
   init() {
-    server = BridgeServer(hub: hub)
     hub.register(TestPatternVideo()); hub.register(TestToneAudio())
     hub.register(SystemAudioSource())
     refreshPermissions(); Task { await refreshSources() }
-    timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+    timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
       Task { @MainActor in
         guard let self else { return }
         self.level = self.lastPeak.takeDecayed()
-        self.viewers = self.server.viewerCount
+        if let client = self.obsHostClient, self.publication != nil {
+          let q = self.obsQueue
+          self.viewers = await Task.detached { q.sync { (try? client.obsStatus().viewerCount) ?? 0 } }.value
+        }
       }
     }
   }
@@ -71,14 +77,18 @@ final class Model: ObservableObject {
     }
     // Optional: when MONIO_HOST_DIR points at a running `monio-host --helper-jpeg`, its window targets become tracks and
     // this app consumes the host's capture instead of opening its own SCStream (one capture shared with CUA agents).
-    if let dir = ProcessInfo.processInfo.environment["MONIO_HOST_DIR"],
-       let c = try? MonioHostClient.connect(runtimeDir: dir, name: "sample-list") {
-      _ = try? c.openSession()
-      for t in (try? c.targets()) ?? [] {
-        hub.register(HostWindowSource(id: "host:\(t.target)", label: "Host: \(t.app)", runtimeDir: dir, targetID: t.target))
-      }
-      hub.register(HostAudioSource(runtimeDir: dir))  // appears in the audio picker as "Host system audio"
-      c.close()
+    if !hostDir.isEmpty {
+      let dir = hostDir.trimmingCharacters(in: .whitespacesAndNewlines)
+      do {
+        let c = try MonioHostClient.connect(runtimeDir: dir, name: "sample-list")
+        defer { c.close() }
+        _ = try c.openSession()
+        for t in try c.targets() {
+          hub.register(HostWindowSource(id: "host:\(t.app)|\(t.title ?? "")", label: "Host: \(t.app)", runtimeDir: dir, match: (t.app, t.title)))
+        }
+        hub.register(HostAudioSource(runtimeDir: dir))  // appears in the audio picker as "Host system audio"
+        status = ""
+      } catch { status = "host: \(error)" }
     }
     let all = hub.tracks()
     videoTracks = all.filter { $0.kind == .video }; audioTracks = all.filter { $0.kind == .audio }
@@ -100,17 +110,55 @@ final class Model: ObservableObject {
       }
       if let a = audio { aSub = try hub.subscribe(a, audio: { c in box.update(c.levels().peak) }) }
     } catch { status = "\(error)"; refreshPermissions() }
-    if let p = publication { server.unpublish(p); publication = nil }
-    if server.isListening { server.stop() }
+    if publication != nil { stopPublishing() }
   }
 
   func togglePublish() {
-    if let p = publication { server.unpublish(p); publication = nil; server.stop(); return }
+    if publication != nil { stopPublishing(); return }
     guard video != nil || audio != nil else { status = "Pick a source first"; return }
-    do {
-      if !server.isListening { try server.start() }
-      publication = server.publish(PublicationSpec(video: video, audio: audio))
-    } catch { status = "\(error)" }
+    let dir = hostDir.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !dir.isEmpty else { status = "Set monio-host runtime dir to publish via native/obs"; return }
+    let selectedVideo = video, selectedAudio = audio
+    Task {
+      do {
+        let (client, pub) = try await Task.detached { () -> (MonioHostClient, HostObsPublication) in
+          let c = try MonioHostClient.connect(runtimeDir: dir, name: "sample-obs")
+          let (_, granted) = try c.openSessionGranted(request: ["obs.publish"])
+          guard granted.contains("obs.publish") else {
+            c.close()
+            throw MonioHostError(code: "notAuthorized", stage: "session.open", message: "obs.publish not granted", retryable: false, reason: "notGranted")
+          }
+          return (c, try c.obsPublish(video: selectedVideo, audio: selectedAudio))
+        }.value
+        obsHostClient = client
+        publication = pub
+        let q = obsQueue
+        if let v = selectedVideo {
+          pushVideoSub = try? hub.subscribe(v, video: { f in
+            guard f.format == "image/jpeg", f.data.count <= 170_000 else { return }
+            q.async { _ = try? client.obsPushFrame(id: pub.id, jpeg: f.data, width: f.width, height: f.height, ptsNs: f.ptsNs) }
+          })
+        }
+        if let a = selectedAudio {
+          pushAudioSub = try? hub.subscribe(a, audio: { c in
+            q.async { _ = try? client.obsPushAudio(id: pub.id, pcmF32: c.data, sampleRate: c.sampleRate, channels: c.channels, frames: c.frames, ptsNs: c.ptsNs) }
+          })
+        }
+      } catch { status = "\(error)" }
+    }
+  }
+
+  private func stopPublishing() {
+    pushVideoSub = nil; pushAudioSub = nil
+    let prev = publication; publication = nil; viewers = 0
+    if let client = obsHostClient {
+      obsHostClient = nil
+      obsQueue.async {
+        if let prev { try? client.obsUnpublish(id: prev.id) }
+        try? client.obsStop()
+        client.close()
+      }
+    }
   }
   /// Optional: create (or retarget) a Browser Source in OBS through obs-websocket. The user enabled the server and
   /// typed the password here; nothing is read from OBS's config, and recording/streaming is never started.
@@ -159,6 +207,10 @@ struct ContentView: View {
           }.labelsHidden()
           ProgressView(value: Double(min(1, m.level))).frame(width: 220)
           Button("Refresh sources") { Task { await m.refreshSources() } }
+          HStack {
+            TextField("monio-host runtime dir (optional)", text: $m.hostDir).frame(width: 190)
+            Button("Use host") { Task { await m.refreshSources() } }
+          }
           Divider()
           Text("Permissions").font(.headline)
           HStack { Text("Screen / system audio: \(m.screenGranted ? "granted" : "not granted")") }

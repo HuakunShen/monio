@@ -8,13 +8,13 @@
 #   D  (opt-in, M02_SIGN_ID="<identity>") same .app signed with a real identity
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-OUT="${M02_OUT:-/Volumes/Portable2TB/build/m02}"
+OUT="${M02_OUT:-${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/m02}"
 case "$OUT" in */m02|*/m02/*) ;; *) echo "refusing to rm -rf $OUT (path must end in m02)"; exit 2;; esac
 rm -rf "$OUT"; mkdir -p "$OUT"
 # `open --stdout` fails (-10810) for paths on the external volume; use a small file on the data volume.
 RES="${M02_RES:-${TMPDIR:-/tmp}/m02-result}"; mkdir -p "$RES"
-(cd "$ROOT/swift" && swift build --scratch-path /Volumes/Portable2TB/build/monio-swift 2>&1 | tail -1)
-BIN=/Volumes/Portable2TB/build/monio-swift/debug/monio-consent-probe
+(cd "$ROOT/swift" && swift build --scratch-path ${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-swift 2>&1 | tail -1)
+BIN=${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-swift/debug/monio-consent-probe
 APP="$OUT/MonioProbe.app"; mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/monio-consent-probe"
 cat > "$APP/Contents/Info.plist" <<PL
@@ -45,7 +45,7 @@ if [ -n "${M02_SIGN_ID:-}" ]; then run_app "D: same .app signed with '$M02_SIGN_
 
 # C+: real capture from the signed .app (needs Screen Recording granted to one.monio.m02probe; never prompts).
 run_app "C: re-sign ad-hoc for capture" - >/dev/null
-SB=/Volumes/Portable2TB/build/monio-swift/debug
+SB=${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-swift/debug
 $SB/monio-fixture-window > "$RES/fx.out" & FX=$!
 trap 'kill ${FX:-0} 2>/dev/null || true' EXIT
 sleep 3

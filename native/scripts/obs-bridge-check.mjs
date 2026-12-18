@@ -1,6 +1,6 @@
 // Verifies the bridge from the outside: page, websocket frames, security checks, revoke.
 import { spawn } from "node:child_process";
-const B = "/Volumes/Portable2TB/build/monio-swift/debug/monio-obs-demo";
+const B = `${process.env.MONIO_BUILD_DIR ?? "/Volumes/Portable2TB/build"}/monio-swift/debug/monio-obs-demo`;
 const p = spawn(B, ["--seconds", "12", ...(process.env.DEMO_ARGS ? process.env.DEMO_ARGS.split(" ") : [])]);
 let url = await new Promise(r => p.stdout.once("data", d => r(String(d).trim())));
 const u = new URL(url); const res = {};
