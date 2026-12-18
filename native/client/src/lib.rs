@@ -1,14 +1,20 @@
 //! Rust client for the Monio sidecar host. One `Client` = one authenticated
 //! control connection = one session; dropping it releases everything it owns.
 #![allow(clippy::result_large_err)]
+pub mod handle;
+#[cfg(any(feature = "input-hook", feature = "input-inject"))]
+pub mod inputhook;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+mod transport;
 use monio_native_core::error::RpcError;
 use monio_native_core::protocol::*;
 use monio_native_core::wire;
 use serde_json::{Value, json};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use transport::Stream;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -20,11 +26,46 @@ pub enum ClientError {
     Rpc(#[from] RpcError),
 }
 
+impl ClientError {
+    /// True for `stopped` + reason `hostRestarted`: the host this client (or id) was bound to was replaced by a
+    /// new host process. Nothing is re-bound: connect again and open a new session.
+    pub fn is_host_restarted(&self) -> bool {
+        matches!(self, ClientError::Rpc(e) if e.code == monio_native_core::error::ErrorCode::Stopped
+            && e.reason.as_deref() == Some("hostRestarted"))
+    }
+    /// True for `unsupported` + reason `versionMismatch` (client-side check of `minClientVersion`, or the host's
+    /// refusal at `session.open`) and for the hello-time `versionMismatch` code.
+    pub fn is_version_mismatch(&self) -> bool {
+        use monio_native_core::error::ErrorCode;
+        matches!(self, ClientError::Rpc(e) if e.code == ErrorCode::VersionMismatch
+            || (e.code == ErrorCode::Unsupported && e.reason.as_deref() == Some("versionMismatch")))
+    }
+}
+
+/// The typed `stopped` + `hostRestarted` refusal, raised client side (a `HostHandle` restart, or a pinned host id
+/// that no longer matches).
+pub fn host_restarted_error(stage: &str) -> ClientError {
+    ClientError::Rpc(
+        RpcError::new(
+            monio_native_core::error::ErrorCode::Stopped,
+            stage,
+            "the host restarted; this client's session and ids are void",
+        )
+        .reason("hostRestarted")
+        .next("session.open"),
+    )
+}
+
 pub struct Client {
     sock: std::path::PathBuf,
-    stream: UnixStream,
+    stream: Stream,
     next: u64,
     pub hello: HelloResult,
+    /// The host process this client is pinned to (`hostId`, or `hostEpoch` from a pre-0.2 host).
+    host_id: String,
+    /// Set by `HostHandle::connect`: the handle's restart counter and its value at connect time. A different value
+    /// means the handle restarted the host, so every call fails `hostRestarted` (never a generic I/O error).
+    bound: Option<(Arc<AtomicU64>, u64)>,
 }
 
 impl Client {
@@ -33,15 +74,27 @@ impl Client {
         let token = std::fs::read_to_string(runtime_dir.join("host.token"))?;
         Self::connect_with(&runtime_dir.join("host.sock"), &token, name, PROTOCOL_MAJOR)
     }
+    /// Connect with a token the embedder holds (it passed the token over `--token-fd`, so no token file exists).
+    /// The same endpoint checks as `connect` apply; a wrong token is refused by the host.
+    pub fn connect_with_token(
+        runtime_dir: &Path,
+        name: &str,
+        token: &str,
+    ) -> Result<Self, ClientError> {
+        Self::connect_with(
+            &runtime_dir.join("host.sock"),
+            token.trim(),
+            name,
+            PROTOCOL_MAJOR,
+        )
+    }
     pub fn connect_with(
         sock: &Path,
         token: &str,
         name: &str,
         major: u32,
     ) -> Result<Self, ClientError> {
-        verify_private_path(sock)?;
-        let stream = UnixStream::connect(sock)?;
-        verify_peer(&stream)?;
+        let stream = transport::connect(sock)?;
         let mut c = Client {
             sock: sock.to_path_buf(),
             stream,
@@ -57,7 +110,12 @@ impl Client {
                     max_subscriptions_per_session: 0,
                     max_in_flight_reads: 0,
                 },
+                host_id: None,
+                protocol_version: None,
+                min_client_version: None,
             },
+            host_id: String::new(),
+            bound: None,
         };
         // Challenge handshake: the token never crosses the socket, and the host must prove it has it too.
         let sn = c.call("host.challenge", json!({}))?["serverNonce"]
@@ -89,9 +147,86 @@ impl Client {
                 "host failed to prove it holds the token".into(),
             ));
         }
+        c.host_id = c
+            .hello
+            .host_id
+            .clone()
+            .unwrap_or_else(|| c.hello.host_epoch.clone());
+        // The host says which clients it still serves; refuse here (before any session) when we are too old.
+        if let Some(min) = c.hello.min_client_version.as_deref() {
+            let min = parse_version(min).ok_or_else(|| {
+                ClientError::Protocol("host sent a malformed minClientVersion".into())
+            })?;
+            if (major, PROTOCOL_MINOR) < min || min.0 != major {
+                return Err(ClientError::Rpc(
+                    RpcError::new(
+                        monio_native_core::error::ErrorCode::Unsupported,
+                        "client",
+                        format!(
+                            "host needs client protocol {} or newer",
+                            version_string(min)
+                        ),
+                    )
+                    .reason("versionMismatch")
+                    .next("upgrade"),
+                ));
+            }
+        }
         Ok(c)
     }
+
+    /// Connect and require the host to be the process `expected_host_id` names. A different host id (the host
+    /// restarted) is `stopped` + `hostRestarted`, and the new connection is closed before any session exists.
+    pub fn connect_pinned(
+        runtime_dir: &Path,
+        name: &str,
+        expected_host_id: &str,
+    ) -> Result<Self, ClientError> {
+        let c = Self::connect(runtime_dir, name)?;
+        if c.host_id != expected_host_id {
+            return Err(host_restarted_error("connect"));
+        }
+        Ok(c)
+    }
+
+    /// The host process this client is pinned to (random per host start).
+    pub fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    /// The host's own protocol version (major, minor); a pre-0.2 host reports only the negotiated one.
+    pub fn host_version(&self) -> (u32, u32) {
+        self.hello
+            .protocol_version
+            .as_deref()
+            .and_then(parse_version)
+            .unwrap_or((self.hello.major, self.hello.minor))
+    }
+
+    /// Ties this client to a `HostHandle` restart counter (see `bound`).
+    pub(crate) fn bind_generation(&mut self, counter: Arc<AtomicU64>) {
+        let now = counter.load(Ordering::SeqCst);
+        self.bound = Some((counter, now));
+    }
+
+    fn handle_restarted(&self) -> bool {
+        self.bound
+            .as_ref()
+            .is_some_and(|(c, at)| c.load(Ordering::SeqCst) != *at)
+    }
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, ClientError> {
+        if self.handle_restarted() {
+            return Err(host_restarted_error(method));
+        }
+        match self.call_raw(method, params) {
+            // The connection broke because our handle restarted the host: say so, typed.
+            Err(ClientError::Io(_) | ClientError::Protocol(_)) if self.handle_restarted() => {
+                Err(host_restarted_error(method))
+            }
+            r => r,
+        }
+    }
+    fn call_raw(&mut self, method: &str, params: Value) -> Result<Value, ClientError> {
         let id = self.next.to_string();
         self.next += 1;
         let body =
@@ -117,11 +252,17 @@ impl Client {
         self.open_session_with(&["metadata.list", "target.select", "screen.read"])
     }
     pub fn open_session_with(&mut self, request: &[&str]) -> Result<String, ClientError> {
+        // Pins the host (a replaced host refuses with `hostRestarted`) and declares our protocol version.
         let r = self.call(
             "session.open",
-            json!({"purpose":"preview","request":request}),
+            json!({"purpose":"preview","request":request, "hostId": self.host_id,
+                "protocolVersion": version_string((PROTOCOL_MAJOR, PROTOCOL_MINOR))}),
         )?;
         Ok(r["session"].as_str().unwrap_or_default().into())
+    }
+    /// What this exact host build serves: groups, capabilities, methods (`host.describe`).
+    pub fn describe(&mut self) -> Result<Value, ClientError> {
+        self.call("host.describe", json!({}))
     }
     pub fn targets(&mut self) -> Result<Vec<TargetInfo>, ClientError> {
         serde_json::from_value(self.call("targets.list", json!({}))?["targets"].clone())
@@ -181,72 +322,16 @@ impl Client {
     }
 }
 
-/// Refuse to send credentials to an impostor: the runtime dir must be a plain 0700
-/// directory owned by us, and the socket must be ours and not group/world accessible.
-fn verify_private_path(sock: &Path) -> Result<(), ClientError> {
-    use std::os::unix::fs::MetadataExt;
-    let bad = |m: &str| ClientError::Protocol(format!("untrusted host endpoint: {m}"));
-    let me = unsafe { libc::geteuid() };
-    if let Some(dir) = sock.parent() {
-        let d = std::fs::symlink_metadata(dir)?;
-        if d.file_type().is_symlink() || !d.is_dir() || d.uid() != me || d.mode() & 0o077 != 0 {
-            return Err(bad(
-                "runtime dir must be a private directory owned by the current user",
-            ));
-        }
-    }
-    let s = std::fs::symlink_metadata(sock)?;
-    if s.file_type().is_symlink() || s.uid() != me || s.mode() & 0o077 != 0 {
-        return Err(bad("socket must be owned by the current user and private"));
-    }
-    Ok(())
-}
-
-fn verify_peer(s: &UnixStream) -> Result<(), ClientError> {
-    use std::os::fd::AsRawFd;
-    #[cfg(target_os = "macos")]
-    let uid = unsafe {
-        let (mut u, mut g) = (0, 0);
-        (libc::getpeereid(s.as_raw_fd(), &mut u, &mut g) == 0).then_some(u)
-    };
-    #[cfg(target_os = "linux")]
-    let uid = unsafe {
-        let mut c: libc::ucred = std::mem::zeroed();
-        let mut l = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        (libc::getsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut c as *mut _ as *mut _,
-            &mut l,
-        ) == 0)
-            .then_some(c.uid)
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let uid: Option<u32> = {
-        let _ = s;
-        None
-    };
-    if uid != Some(unsafe { libc::geteuid() }) {
-        return Err(ClientError::Protocol(
-            "untrusted host endpoint: peer is a different user".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// A data connection bound to one session and one subscription by a single-use ticket.
 pub struct DataChannel {
-    stream: UnixStream,
+    stream: Stream,
     next: u64,
     max: usize,
 }
 impl DataChannel {
     /// Attach with a ticket (public so tests can present a wrong or replayed one).
     pub fn attach(sock: &Path, ticket: &str, max: usize) -> Result<Self, ClientError> {
-        verify_private_path(sock)?;
-        let stream = UnixStream::connect(sock)?;
-        verify_peer(&stream)?;
+        let stream = transport::connect(sock)?;
         let mut d = DataChannel {
             stream,
             next: 1,

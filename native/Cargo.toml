@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "host", "client", "cursor-motion", "linux"]
+members = ["core", "host", "client", "cursor-motion", "linux", "record-manifest", "windows", "obs"]
 
 [workspace.package]
 version = "0.0.1"
@@ -18,3 +18,14 @@ sha2 = "0.10"
 getrandom = "0.3"
 monio-native-core = { path = "core", default-features = false }
 monio-native-client = { path = "client" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.minsize]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"

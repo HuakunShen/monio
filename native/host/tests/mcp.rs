@@ -1,12 +1,17 @@
 //! Native MCP server (`monio mcp`, built on the official rmcp SDK) against a synthetic host (SIMULATED provider).
 //! Happy paths are driven by the official rmcp *client*; rejections before the SDK (token, Origin, Host) use raw TCP.
+#![cfg(unix)] // merge I-1: macOS/Linux integration test (Unix sockets, libc); Windows has its own tests
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use rmcp::{ServiceExt, model::CallToolRequestParams};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
-fn start_host() -> (Child, std::path::PathBuf, std::path::PathBuf) {
+fn start_host() -> (HostChild, std::path::PathBuf, std::path::PathBuf) {
     let host_bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_monio-host"));
     let cli = host_bin.with_file_name("monio");
     assert!(cli.exists(), "monio not built next to monio-host: {cli:?}");
@@ -27,7 +32,7 @@ fn start_host() -> (Child, std::path::PathBuf, std::path::PathBuf) {
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut r = BufReader::new(host.stderr.take().unwrap());
     let mut line = String::new();
@@ -41,11 +46,16 @@ fn start_host() -> (Child, std::path::PathBuf, std::path::PathBuf) {
     std::mem::forget(r);
     (host, cli, rt)
 }
-fn rand_suffix() -> u128 {
-    std::time::SystemTime::now()
+/// Unique per call. SystemTime on macOS has microsecond resolution, so a clock-only suffix let parallel tests
+/// share (and wipe) one runtime dir.
+fn rand_suffix() -> String {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_nanos()
+        .as_micros();
+    format!("{t}-{n}")
 }
 
 const T: std::time::Duration = std::time::Duration::from_secs(30);
@@ -85,8 +95,14 @@ async fn mcp_stdio_lists_reads_and_refuses() {
         .collect();
     assert_eq!(
         names,
-        ["monio_list_targets", "monio_read_frame"],
-        "no write/camera/mic/OBS tools exist"
+        [
+            "monio_describe",
+            "monio_get_window_state",
+            "monio_list_targets",
+            "monio_list_windows",
+            "monio_read_frame"
+        ],
+        "no write/camera/mic/OBS tools exist (default build: groups core, screen, window, ui-tree)"
     );
     let t = c
         .call_tool(params("monio_list_targets", json!({})))
@@ -152,7 +168,7 @@ async fn mcp_http_needs_token_and_refuses_browsers() {
         .args(["--runtime-dir", rt.to_str().unwrap(), "mcp", "--http"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     let mut e = BufReader::new(mcp.stderr.take().unwrap());
     let mut ready = String::new();
@@ -240,7 +256,16 @@ async fn mcp_http_needs_token_and_refuses_browsers() {
         .iter()
         .map(|t| t.name.to_string())
         .collect();
-    assert_eq!(names, ["monio_list_targets", "monio_read_frame"]);
+    assert_eq!(
+        names,
+        [
+            "monio_describe",
+            "monio_get_window_state",
+            "monio_list_targets",
+            "monio_list_windows",
+            "monio_read_frame"
+        ]
+    );
     let t = c
         .call_tool(params("monio_list_targets", json!({})))
         .await
@@ -251,6 +276,66 @@ async fn mcp_http_needs_token_and_refuses_browsers() {
     let _ = c.cancel().await;
     let _ = mcp.kill();
     let _ = mcp.wait();
+    let _ = host.kill();
+    let _ = host.wait();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mcp_tool_selection_narrows_and_rejects_typos() {
+    let (mut host, cli, rt) = start_host();
+    // A typo must fail at startup, not silently expose or hide a tool.
+    let bad = Command::new(&cli)
+        .args([
+            "--runtime-dir",
+            rt.to_str().unwrap(),
+            "mcp",
+            "--tools",
+            "monio_list_target",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown tool"));
+    let mut mcp = tokio::process::Command::new(&cli)
+        .args([
+            "--runtime-dir",
+            rt.to_str().unwrap(),
+            "mcp",
+            "--tools",
+            "monio_list_targets",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (i, o) = (mcp.stdin.take().unwrap(), mcp.stdout.take().unwrap());
+    let c = tokio::time::timeout(T, ().serve((o, i)))
+        .await
+        .unwrap()
+        .unwrap();
+    let names: Vec<String> = c
+        .list_tools(Default::default())
+        .await
+        .unwrap()
+        .tools
+        .iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert_eq!(
+        names,
+        ["monio_list_targets"],
+        "only the selected tool is listed"
+    );
+    assert!(
+        c.call_tool(params("monio_read_frame", json!({"target": "x"})))
+            .await
+            .is_err(),
+        "an unselected tool is refused by name"
+    );
+    let _ = c.cancel().await;
+    let _ = mcp.kill().await;
     let _ = host.kill();
     let _ = host.wait();
 }

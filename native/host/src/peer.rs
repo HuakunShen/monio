@@ -2,7 +2,7 @@
 //! audit token (`LOCAL_PEERTOKEN`, immune to pid reuse) and must satisfy a code-signing requirement
 //! such as `identifier "one.monio.m02probe"` or `anchor apple generic and certificate leaf[subject.OU] = "TEAMID"`.
 //! This is an additional gate on top of the same-uid check and the token handshake; it never grants anything alone.
-use std::os::unix::net::UnixStream;
+use crate::transport::Stream;
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -220,7 +220,7 @@ pub fn validate_requirement(requirement: &str, allow_weak: bool) -> Result<(), S
 }
 
 /// `None` requirement: no extra gate. Some(r): the peer must satisfy `r`; unsupported platforms deny.
-pub fn peer_allowed(s: &UnixStream, requirement: Option<&str>) -> bool {
+pub fn peer_allowed(s: &Stream, requirement: Option<&str>) -> bool {
     match requirement {
         None => true,
         #[cfg(target_os = "macos")]
@@ -242,7 +242,7 @@ pub struct PeerInfo {
     pub path: Option<String>,
 }
 
-pub fn peer_info(s: &UnixStream) -> PeerInfo {
+pub fn peer_info(s: &Stream) -> PeerInfo {
     #[cfg(target_os = "macos")]
     {
         // Resolved from the audit token, not from a pid looked up later: an exec after connect yields None.

@@ -148,9 +148,18 @@ pub struct AudioHub {
     ctl: Mutex<Ctl>,
     cv: Condvar,
     pub captures_started: std::sync::atomic::AtomicU64,
+    /// `<hostId>.` prefix of subscription ids (host-scoped ids; empty only in unit tests).
+    pub id_prefix: String,
 }
 
 impl AudioHub {
+    /// A hub whose subscription ids are scoped to one host process (`<hostId>.a<hex>`).
+    pub fn with_prefix(host_id: &str) -> Self {
+        Self {
+            id_prefix: format!("{host_id}."),
+            ..Default::default()
+        }
+    }
     /// Join (or start) the shared capture. `start` runs without any hub lock held.
     pub fn subscribe(
         &self,
@@ -158,7 +167,7 @@ impl AudioHub {
         start: impl FnOnce(AudioSink) -> Result<Box<dyn Any + Send>, RpcError>,
     ) -> Result<AudioSubscription, RpcError> {
         let sub = Arc::new(SubInner {
-            id: format!("a{}", random_hex(5)),
+            id: format!("{}a{}", self.id_prefix, random_hex(5)),
             session: session.into(),
             queue: AudioQueue::new(QUEUE_CAP_MS),
         });

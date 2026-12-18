@@ -1,0 +1,18 @@
+{
+  "schema": "monio.recording",
+  "version": 1,
+  "recordingId": "ffeeddccbbaa9988",
+  "complete": false,
+  "recovered": false,
+  "state": "hibernating",
+  "createdAt": "2026-12-18T12:00:00Z",
+  "durationSec": 5,
+  "pausedSec": 0,
+  "futureTopLevel": { "anything": [1, 2, { "deep": true }] },
+  "segments": [],
+  "tracks": [
+    { "id": "video", "kind": "video", "file": "video.mp4", "codec": "h264", "futureTrackKey": "ignored" },
+    { "id": "holo", "kind": "hologram", "file": "holo.bin" }
+  ],
+  "extensions": { "vendor.x": "y" }
+}

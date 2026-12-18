@@ -1,4 +1,5 @@
 use crate::options::HostOptions;
+use crate::transport::{self, Listener, Stream};
 use monio_native_core::capture::{Hub, Provider};
 use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_core::permissions::{PermissionProbe, SyntheticProbe};
@@ -6,9 +7,7 @@ use monio_native_core::protocol::*;
 use monio_native_core::wire::{self, MAX_FRAME};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,12 +16,14 @@ const MAX_CONNECTIONS: usize = 32;
 const MAX_SUBS: usize = 8;
 const MAX_ID_LEN: usize = 64;
 const MAX_OPS: usize = 256;
+#[cfg_attr(windows, allow(dead_code))]
 const MAX_TICKETS: usize = 64;
+#[cfg_attr(windows, allow(dead_code))]
 const MAX_DATA_PER_SESSION: usize = 4;
 /// Hard cap for one raw data-channel frame; a larger one is dropped (the reader gets an error header).
+#[cfg_attr(windows, allow(dead_code))]
 const MAX_DATA_FRAME: usize = 64 * 1024 * 1024;
 const STALE_AFTER_MS: u64 = 2000;
-const MAX_SOCKET_PATH: usize = 100; // sun_path is ~104 bytes
 
 /// Stand-in for the host's local consent UI. Default is deny-all (no pixels).
 #[derive(Clone, Debug)]
@@ -32,12 +33,323 @@ pub enum Approve {
     Apps(Vec<String>),
 }
 
-/// Capabilities whose backend is not compiled into this build. They are refused at `session.open` even when the
-/// operator passed `--grant` or a policy would allow them (a cut build must not advertise or grant what it lacks).
-#[cfg(feature = "audio")]
-const NOT_COMPILED_IN: &[&str] = &[];
-#[cfg(not(feature = "audio"))]
-const NOT_COMPILED_IN: &[&str] = &["audio.system"];
+/// Desktop-control providers (one per group). A group whose cargo feature is on but whose provider is absent is
+/// reported `backendUnavailable` and never granted.
+#[derive(Default, Clone)]
+pub struct DesktopBackends {
+    #[cfg(feature = "window")]
+    pub windows: Option<Arc<dyn monio_native_core::window::WindowProvider>>,
+    #[cfg(feature = "ui-tree")]
+    pub ui: Option<Arc<dyn monio_native_core::uitree::UiTreeProvider>>,
+    #[cfg(feature = "input-control")]
+    pub input: Option<Arc<dyn monio_native_core::input::InputProvider>>,
+    /// Group `record`: provider, recordings directory, limits and indicator (host-owner settings). Nothing here can
+    /// start a recording; only the `record.start` RPC does.
+    #[cfg(feature = "record")]
+    pub record: Option<crate::record::RecordConfig>,
+    /// Group `display`: screenshot provider (SIMULATED with `--synthetic`, REAL `monio-display-helper`).
+    #[cfg(feature = "display")]
+    pub display: Option<Arc<dyn monio_native_core::display::DisplayProvider>>,
+    /// Group `trajectory`: directory, limits, retention and export policy (host-owner settings). Nothing here can
+    /// start a trajectory; only the `trajectory.start` RPC does.
+    #[cfg(feature = "trajectory")]
+    pub trajectory: Option<crate::trajectory::TrajectoryConfig>,
+    /// Groups `input-hook` / `input-inject` (G14): policy, providers, indicator. Nothing here installs a hook or
+    /// injects; only the `inputhook.start` / `inputinject.send` RPCs do.
+    #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+    pub input_hook: Option<crate::input_hook::InputHookConfig>,
+    /// Group `menu` (G6): application menu bar list/invoke provider.
+    #[cfg(feature = "menu")]
+    pub menu: Option<Arc<dyn monio_native_core::menu::MenuProvider>>,
+    /// Group `cursor` (G8): agent cursor overlay provider.
+    #[cfg(feature = "cursor")]
+    pub cursor: Option<Arc<dyn monio_native_core::cursor::CursorProvider>>,
+    /// Automatically show/move/click the agent cursor during `input.act`.
+    #[cfg(feature = "cursor")]
+    pub auto_cursor: bool,
+    /// Group `encode` (G16): video/audio streaming encoder provider.
+    #[cfg(feature = "encode")]
+    pub encode: Option<Arc<dyn monio_native_core::encode::EncoderProvider>>,
+    /// Group `scroll-capture` (G17): scrolling screenshot capture provider.
+    #[cfg(feature = "scroll-capture")]
+    pub scroll_capture: Option<Arc<dyn monio_native_core::scroll_capture::ScrollCaptureProvider>>,
+    /// Group `obs`: enable loopback HTTP + WebSocket OBS browser-source bridge (never listens until `obs.start` / `obs.publish`).
+    #[cfg(feature = "obs")]
+    pub obs_enabled: bool,
+}
+
+/// State of a capability group in this running host, derived from the group registry (`capabilities.toml`):
+/// `available` only when this host implements the group, its cargo feature (if any) is on AND its provider exists;
+/// `backendUnavailable` when compiled in but no provider was configured; otherwise `notCompiledIn`. Anything not
+/// `available` is refused at `session.open` even when the operator passed `--grant` or a policy would allow it
+/// (a cut build must not advertise or grant what it lacks). `ui-act` is the SIMULATED fixture action only.
+fn group_state(sh: &Shared, id: &str) -> &'static str {
+    let _ = sh;
+    match id {
+        "core" | "screen" | "ui-act" | "batch" => "available",
+        "audio-system" if cfg!(feature = "audio") => "available",
+        #[cfg(feature = "window")]
+        "window" => {
+            if sh.desktop.windows.is_some() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "input-control")]
+        "input-control" => {
+            if sh.desktop.input.is_some() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "ui-tree")]
+        "ui-tree" => {
+            if sh.desktop.ui.is_some() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        // Available only with a provider, a private locked recordings directory and an indicator hook.
+        #[cfg(feature = "record")]
+        "record" => {
+            if sh.record.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "display")]
+        "display" => {
+            if sh.display.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        // Available only with a private, locked trajectory directory.
+        #[cfg(feature = "trajectory")]
+        "trajectory" => {
+            if sh.traj.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "input-hook")]
+        "input-hook" => sh.hook.hook_group_state(),
+        #[cfg(feature = "input-inject")]
+        "input-inject" => sh.hook.inject_group_state(),
+        #[cfg(feature = "menu")]
+        "menu" => {
+            if sh.desktop.menu.is_some() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "cursor")]
+        "cursor" => {
+            if sh.cursor.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "encode")]
+        "encode" => {
+            if sh.encode.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "scroll-capture")]
+        "scroll-capture" => {
+            if sh.scroll_capture.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "obs")]
+        "obs" => {
+            if sh.obs.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        _ => "notCompiledIn",
+    }
+}
+
+/// Why a capability cannot be granted by this build (None: the build can grant it).
+fn missing_reason(sh: &Shared, capability: &str) -> Option<&'static str> {
+    // G14: policyMissing, indicatorMissing, consentNeeded or `policy` (keys/grab not allowed by the host owner).
+    #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+    if let Some(r) = sh.hook.missing_reason(capability) {
+        return r;
+    }
+    match monio_native_core::registry::group_of(capability) {
+        None => Some("notCompiledIn"),
+        Some(g) => match group_state(sh, g.id) {
+            // Acting needs the OS permission; read it without prompting and deny up front when it is missing.
+            #[cfg(feature = "input-control")]
+            "available"
+                if g.id == "input-control"
+                    && sh.desktop.input.as_ref().and_then(|i| i.trusted()) == Some(false) =>
+            {
+                Some("consentNeeded")
+            }
+            #[cfg(feature = "menu")]
+            "available"
+                if g.id == "menu"
+                    && sh.desktop.menu.as_ref().and_then(|m| m.trusted()) == Some(false) =>
+            {
+                Some("consentNeeded")
+            }
+            "available" => None,
+            // Say which part is missing: indicatorMissing, storageUnavailable or backendUnavailable.
+            #[cfg(feature = "record")]
+            "backendUnavailable" if g.id == "record" => Some(sh.record.denied_reason()),
+            #[cfg(feature = "trajectory")]
+            "backendUnavailable" if g.id == "trajectory" => Some(sh.traj.denied_reason()),
+            r => Some(r),
+        },
+    }
+}
+
+/// `host.describe`: what this exact build can and cannot do, so a client feature-detects instead of guessing.
+fn describe(sh: &Shared) -> Value {
+    use monio_native_core::registry::GROUPS;
+    let groups: Vec<Value> = GROUPS
+        .iter()
+        .map(|g| {
+            let state = group_state(sh, g.id);
+            let mut v = json!({"id": g.id, "state": state, "risk": g.risk});
+            if g.id == "ui-act" {
+                v["detail"] = json!("SIMULATED fixture action only");
+            }
+            #[cfg(feature = "window")]
+            if g.id == "window" {
+                if let Some(w) = &sh.desktop.windows {
+                    v["provider"] = json!(w.name());
+                    v["simulated"] = json!(w.is_simulated());
+                }
+                v["detail"] = json!("window.list only; window.manage is not built yet");
+            }
+            #[cfg(feature = "input-control")]
+            if g.id == "input-control"
+                && let Some(i) = &sh.desktop.input
+            {
+                v["provider"] = json!(i.name());
+                v["simulated"] = json!(i.is_simulated());
+                v["accessibility"] = json!(i.trusted());
+            }
+            #[cfg(feature = "ui-tree")]
+            if g.id == "ui-tree"
+                && let Some(u) = &sh.desktop.ui
+            {
+                v["provider"] = json!(u.name());
+                v["simulated"] = json!(u.is_simulated());
+            }
+            #[cfg(feature = "display")]
+            if g.id == "display" {
+                sh.display.describe(&mut v);
+            }
+            #[cfg(feature = "record")]
+            if g.id == "record" {
+                sh.record.describe(&mut v);
+            }
+            #[cfg(feature = "trajectory")]
+            if g.id == "trajectory" {
+                sh.traj.describe(&mut v);
+            }
+            #[cfg(feature = "input-hook")]
+            if g.id == "input-hook" {
+                sh.hook.describe(g.id, &mut v);
+            }
+            #[cfg(feature = "input-inject")]
+            if g.id == "input-inject" {
+                sh.hook.describe(g.id, &mut v);
+            }
+            #[cfg(feature = "menu")]
+            if g.id == "menu"
+                && let Some(m) = &sh.desktop.menu
+            {
+                v["provider"] = json!(m.name());
+                v["simulated"] = json!(m.is_simulated());
+                v["accessibility"] = json!(m.trusted());
+            }
+            #[cfg(feature = "cursor")]
+            if g.id == "cursor" {
+                sh.cursor.describe(&mut v);
+            }
+            #[cfg(feature = "encode")]
+            if g.id == "encode" {
+                sh.encode.describe(&mut v);
+            }
+            #[cfg(feature = "scroll-capture")]
+            if g.id == "scroll-capture" {
+                sh.scroll_capture.describe(&mut v);
+            }
+            #[cfg(feature = "obs")]
+            if g.id == "obs" {
+                sh.obs.describe(&mut v);
+            }
+            v
+        })
+        .collect();
+    let caps: Vec<Value> = GROUPS
+        .iter()
+        .flat_map(|g| {
+            let state = group_state(sh, g.id);
+            g.capabilities.iter().map(move |c| {
+                json!({"id": c, "group": g.id, "compiled": state != "notCompiledIn", "available": state == "available"})
+            })
+        })
+        .collect();
+    // Group-specific methods are listed when their group is compiled in (a compiled group without a provider
+    // still answers them, with `unsupported` + reason `backendUnavailable`).
+    let mut methods: Vec<&str> = SERVED_METHODS.to_vec();
+    for g in GROUPS {
+        if group_state(sh, g.id) != "notCompiledIn" {
+            methods.extend(g.rpc_methods.iter().copied());
+        }
+    }
+    json!({
+        "protocol": {"major": PROTOCOL_MAJOR, "minor": PROTOCOL_MINOR},
+        "protocolVersion": version_string((PROTOCOL_MAJOR, PROTOCOL_MINOR)),
+        "minClientVersion": version_string(MIN_CLIENT_VERSION),
+        "build": {"version": env!("CARGO_PKG_VERSION"), "registry": 1},
+        "hostEpoch": sh.hub.host_epoch,
+        "hostId": sh.hub.host_epoch,
+        "groups": groups,
+        "capabilities": caps,
+        "methods": methods,
+        "mcpTools": [],
+    })
+}
+
+/// Methods `dispatch` serves in this build (kept next to it; a test checks each one is answered).
+const SERVED_METHODS: &[&str] = &[
+    "host.describe",
+    "host.health",
+    "session.open",
+    "session.stop",
+    "session.close",
+    "permissions.check",
+    "targets.list",
+    "targets.pick",
+    "capture.subscribe",
+    "capture.latest",
+    "capture.next",
+    "capture.unsubscribe",
+    "action.commit",
+];
 
 /// Decides which of the requested capabilities a session may have: `(client label, requested) -> allowed`.
 /// The label is self-declared and untrusted. A panic denies everything (fail closed).
@@ -71,7 +383,7 @@ pub struct RunningHost {
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
-    _lock: std::fs::File, // exclusive flock held for the host's lifetime
+    _lock: transport::Lock, // exclusive lock held for the host's lifetime
 }
 impl RunningHost {
     /// Host-side hard stop of one session; does not wait for the client or any blocked read.
@@ -96,8 +408,23 @@ impl RunningHost {
         self.stop_inner();
     }
     fn stop_inner(&mut self) {
+        // Recordings end before their sessions do: nothing keeps recording without its host.
+        #[cfg(feature = "record")]
+        self.shared.record.host_exit();
+        // Unexported trajectories are deleted at a clean exit (a kill -9 leaves a recoverable .partial).
+        #[cfg(feature = "trajectory")]
+        self.shared.traj.host_exit();
+        // A global hook (and any grab) never outlives its host.
+        #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+        self.shared.hook.host_exit();
+        #[cfg(feature = "cursor")]
+        self.shared.cursor.shutdown();
+        #[cfg(feature = "encode")]
+        self.shared.encode.shutdown();
+        #[cfg(feature = "obs")]
+        self.shared.obs.shutdown();
         self.stop.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.socket); // unblock accept
+        transport::wake_listener(&self._lock, &self.socket); // unblock accept
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -112,6 +439,10 @@ impl RunningHost {
         // We still hold the flock, so these paths are ours.
         let _ = std::fs::remove_file(&self.socket);
         let _ = std::fs::remove_file(&self.token_path);
+        #[cfg(feature = "record")]
+        self.shared.record.release_dir_lock();
+        #[cfg(feature = "trajectory")]
+        self.shared.traj.release_dir_lock();
     }
 }
 impl Drop for RunningHost {
@@ -131,11 +462,11 @@ struct Session {
     lease_until: Mutex<std::time::Instant>,
     hard_until: std::time::Instant, // a lease can be renewed, never past this
     /// Attached data connections; closed when the session stops.
-    data_streams: Mutex<Vec<(u64, UnixStream)>>,
+    data_streams: Mutex<Vec<(u64, Stream)>>,
 }
 
 struct Shared {
-    streams: Mutex<HashMap<u64, UnixStream>>,
+    streams: Mutex<HashMap<u64, Stream>>,
     next_conn: AtomicU64,
     hub: Arc<Hub>,
     token: String,
@@ -143,7 +474,7 @@ struct Shared {
     host_caps: Vec<String>,
     preauth: Duration,
     /// Pre-auth deadlines watched by ONE thread: (deadline, stream, authed flag).
-    deadlines: Mutex<Vec<(std::time::Instant, UnixStream, Arc<AtomicBool>)>>,
+    deadlines: Mutex<Vec<(std::time::Instant, Stream, Arc<AtomicBool>)>>,
     lease: Duration,
     policy: Option<SessionPolicy>,
     require_challenge: bool,
@@ -151,113 +482,89 @@ struct Shared {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// One-time data-channel tickets: ticket -> (session id, subscription id, expiry).
     tickets: Mutex<HashMap<String, (String, String, std::time::Instant)>>,
+    #[cfg(all(windows, test))]
+    test_bypass_data_gate_nc: AtomicBool,
     probe: Box<dyn PermissionProbe>,
     conns: AtomicU64,
     counters: Mutex<HashMap<(String, String), u64>>, // simulated fixture state
+    #[cfg_attr(
+        not(any(
+            feature = "window",
+            feature = "ui-tree",
+            feature = "input-control",
+            feature = "display",
+            feature = "menu",
+            feature = "cursor",
+            feature = "encode",
+            feature = "scroll-capture",
+            feature = "obs"
+        )),
+        allow(dead_code)
+    )]
+    desktop: DesktopBackends,
+    #[cfg(feature = "ui-tree")]
+    snapshots: monio_native_core::uitree::SnapshotStore,
+    #[cfg(feature = "display")]
+    display: crate::display::DisplayHost,
+    #[cfg(feature = "record")]
+    record: crate::record::RecordHost,
+    #[cfg(feature = "trajectory")]
+    traj: crate::trajectory::TrajHost,
+    /// Recording ids `record.start` returned in THIS host process. A `recordingId` that is not one of them but
+    /// names a recording on disk was minted by an earlier host process: `stopped` + `hostRestarted`.
+    #[cfg(feature = "record")]
+    minted_recordings: Mutex<HashSet<String>>,
+    #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+    hook: crate::input_hook::InputHookHost,
+    #[cfg(feature = "cursor")]
+    cursor: crate::cursor::CursorHost,
+    #[cfg(feature = "encode")]
+    encode: crate::encode::EncodeHost,
+    #[cfg(feature = "scroll-capture")]
+    scroll_capture: crate::scroll_capture::ScrollCaptureHost,
+    #[cfg(feature = "obs")]
+    obs: crate::obs::ObsHost,
 }
 
-fn secure_dir(p: &Path) -> std::io::Result<()> {
-    if !p.exists() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(p)?;
-    }
-    let md = std::fs::symlink_metadata(p)?;
-    if md.file_type().is_symlink() || !md.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "runtime dir is not a plain directory",
-        ));
-    }
-    if unsafe { libc::geteuid() } != std::os::unix::fs::MetadataExt::uid(&md) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "runtime dir owned by another user",
-        ));
-    }
-    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))
+#[cfg(not(windows))]
+const fn data_channel_disabled_on_windows(_sh: &Shared) -> bool {
+    false
 }
 
-/// Bind the socket privately and publish it under its public name (design 31, review 32).
-///
-/// The socket is bound and listening at `staging` (`host.tmp`), set to 0600, and only then renamed
-/// to `public` (`host.sock`). The public name therefore never exists before `listen`, and never with
-/// a mode other than 0600. The caller holds the runtime-dir lock, and both paths lie in that 0700
-/// directory. A leftover `staging` is removed, and a link there is removed as a link, so its target
-/// is untouched. Anything at `public` (a file, a directory, a symlink, live or dangling) refuses the
-/// start and is left as it is. `before_publish` is a test seam, run just before the rename.
-fn bind_private(
-    staging: &Path,
-    public: &Path,
-    before_publish: impl FnOnce(&Path),
-) -> std::io::Result<UnixListener> {
-    // Left by a host that died between bind and rename. We hold the lock, so it is dead.
-    match std::fs::remove_file(staging) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let listener = UnixListener::bind(staging)?;
-    let published = (|| {
-        std::fs::set_permissions(staging, std::fs::Permissions::from_mode(0o600))?;
-        before_publish(staging);
-        // rename would replace whatever is at `public`, so refuse anything there. This includes a
-        // dangling symlink: on Linux bind refused one too, and on macOS the old bind may have followed
-        // it. Refusing on both is the stricter rule. Only NotFound means the name is free.
-        match std::fs::symlink_metadata(public) {
-            Ok(_) => return Err(std::io::ErrorKind::AddrInUse.into()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        std::fs::rename(staging, public)
-    })();
-    if let Err(e) = published {
-        let _ = std::fs::remove_file(staging);
-        return Err(e);
-    }
-    Ok(listener)
+#[cfg(all(windows, not(test)))]
+#[allow(dead_code)]
+const fn data_channel_disabled_on_windows(_sh: &Shared) -> bool {
+    true
 }
 
-/// Starts a host with default [`HostOptions`].
+#[cfg(all(windows, test))]
+fn data_channel_disabled_on_windows(sh: &Shared) -> bool {
+    !sh.test_bypass_data_gate_nc.load(Ordering::SeqCst)
+}
+
+/// Starts a host with default settings.
 pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<RunningHost> {
-    start_with(cfg, provider, HostOptions::default())
+    start_with(cfg, provider, DesktopBackends::default())
 }
 
-/// Starts a host. `opts` is checked before any file, socket or thread is created.
-pub fn start_with(
+/// `start` with explicit [`HostOptions`] (Windows-branch API; the options are empty today and map to the default
+/// desktop backends). Merge note I-1: the macOS `start_with` takes [`DesktopBackends`], so this one has its own name.
+pub fn start_with_options(
     cfg: HostConfig,
     provider: Arc<dyn Provider>,
     opts: HostOptions,
 ) -> std::io::Result<RunningHost> {
     let HostOptions {} = opts; // exhaustive: a new field does not compile until it is handled here
-    secure_dir(&cfg.runtime_dir)?;
-    let socket = cfg.runtime_dir.join("host.sock");
-    if socket.as_os_str().len() > MAX_SOCKET_PATH {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "socket path too long",
-        ));
-    }
-    // Exclusive lifetime lock: only the holder may reclaim, bind, or unlink.
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(cfg.runtime_dir.join("host.lock"))?;
-    {
-        use std::os::fd::AsRawFd;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AddrInUse,
-                "a host is already running here",
-            ));
-        }
-    }
-    if socket.exists() {
-        // We hold the lock, so any leftover socket is dead by construction.
-        std::fs::remove_file(&socket)?;
-    }
+    start_with(cfg, provider, DesktopBackends::default())
+}
+
+/// `start` plus desktop-control providers (groups `window`, ...). Groups without a provider are `backendUnavailable`.
+pub fn start_with(
+    cfg: HostConfig,
+    provider: Arc<dyn Provider>,
+    desktop: DesktopBackends,
+) -> std::io::Result<RunningHost> {
+    let (socket, mut lock) = transport::prepare_endpoint(&cfg.runtime_dir)?;
     if cfg.token.as_ref().is_some_and(|t| t.len() < 32) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -267,21 +574,30 @@ pub fn start_with(
     let token = cfg.token.clone().unwrap_or_else(|| random_hex(32));
     let write_token_file = cfg.token.is_none();
     let token_path = cfg.runtime_dir.join("host.token");
-    let listener = bind_private(&cfg.runtime_dir.join("host.tmp"), &socket, |_| {})?;
+    let listener: Listener = transport::bind_listener(&mut lock, &socket)?;
     if write_token_file {
         // Publish the token only after a successful bind, atomically.
-        use std::io::Write;
-        let tmp = cfg.runtime_dir.join("host.token.tmp");
-        let _ = std::fs::remove_file(&tmp);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(token.as_bytes())?;
-        std::fs::rename(&tmp, &token_path)?;
+        transport::write_token_file(&cfg.runtime_dir, &token_path, &token)?;
     }
     let hub = Hub::new(provider);
+    #[cfg(feature = "trajectory")]
+    let traj = crate::trajectory::TrajHost::new(desktop.trajectory.clone());
+    #[cfg(feature = "record")]
+    let record = crate::record::RecordHost::new(desktop.record.clone());
+    #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+    let hook = crate::input_hook::InputHookHost::new(desktop.input_hook.clone());
+    #[cfg(feature = "display")]
+    let display = crate::display::DisplayHost::new(desktop.display.clone());
+    #[cfg(feature = "cursor")]
+    let cursor =
+        crate::cursor::CursorHost::new_with_auto(desktop.cursor.clone(), desktop.auto_cursor);
+    #[cfg(feature = "encode")]
+    let encode = crate::encode::EncodeHost::with_host_id(&hub.host_epoch, desktop.encode.clone());
+    #[cfg(feature = "scroll-capture")]
+    let scroll_capture =
+        crate::scroll_capture::ScrollCaptureHost::new(desktop.scroll_capture.clone());
+    #[cfg(feature = "obs")]
+    let obs = crate::obs::ObsHost::new(desktop.obs_enabled);
     let shared = Arc::new(Shared {
         streams: Mutex::new(HashMap::new()),
         next_conn: AtomicU64::new(1),
@@ -292,6 +608,8 @@ pub fn start_with(
         policy: cfg.session_policy,
         deadlines: Mutex::new(Vec::new()),
         tickets: Mutex::new(HashMap::new()),
+        #[cfg(all(windows, test))]
+        test_bypass_data_gate_nc: AtomicBool::new(false),
         require_challenge: cfg.require_challenge,
         peer_requirement: cfg.peer_requirement,
         lease: Duration::from_millis(if cfg.lease_ms == 0 {
@@ -310,6 +628,27 @@ pub fn start_with(
         }),
         conns: AtomicU64::new(0),
         counters: Mutex::new(HashMap::new()),
+        desktop,
+        #[cfg(feature = "ui-tree")]
+        snapshots: monio_native_core::uitree::SnapshotStore::with_prefix(&hub.host_epoch),
+        #[cfg(feature = "display")]
+        display,
+        #[cfg(feature = "record")]
+        record,
+        #[cfg(feature = "trajectory")]
+        traj,
+        #[cfg(feature = "record")]
+        minted_recordings: Mutex::new(HashSet::new()),
+        #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+        hook,
+        #[cfg(feature = "cursor")]
+        cursor,
+        #[cfg(feature = "encode")]
+        encode,
+        #[cfg(feature = "scroll-capture")]
+        scroll_capture,
+        #[cfg(feature = "obs")]
+        obs,
     });
     let shared_for_host = shared.clone();
     let stop = Arc::new(AtomicBool::new(false));
@@ -349,40 +688,22 @@ pub fn start_with(
                         stop_now(&sh, &s);
                     }
                 }
+                // Recording limits (provider limits, paused wall-time limit) are enforced without a client call.
+                #[cfg(feature = "record")]
+                sh.record.tick();
             }
         });
     }
+    let socket_for_accept = socket.clone();
+    let token_for_accept = token_path.clone();
     let thread = std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            if stop2.load(Ordering::SeqCst) {
-                break;
-            }
-            let Ok(c) = conn else {
-                std::thread::sleep(Duration::from_millis(10)); // e.g. EMFILE: do not spin
-                continue;
-            };
-            if shared.conns.fetch_add(1, Ordering::SeqCst) as usize >= MAX_CONNECTIONS {
-                shared.conns.fetch_sub(1, Ordering::SeqCst);
-                continue; // drop: over the global limit
-            }
-            let sh = shared.clone();
-            let cid = sh.next_conn.fetch_add(1, Ordering::SeqCst);
-            match c.try_clone() {
-                Ok(clone) => {
-                    sh.streams.lock().unwrap().insert(cid, clone);
-                }
-                Err(_) => {
-                    sh.conns.fetch_sub(1, Ordering::SeqCst);
-                    continue; // unregistered connections could not be closed at shutdown
-                }
-            }
-            std::thread::spawn(move || {
-                // A panic must not leak the slot, stream registration, or session.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(&sh, c)));
-                sh.streams.lock().unwrap().remove(&cid);
-                sh.conns.fetch_sub(1, Ordering::SeqCst);
-            });
-        }
+        accept_loop(
+            listener.incoming(),
+            shared,
+            stop2,
+            socket_for_accept,
+            token_for_accept,
+        );
     });
     Ok(RunningHost {
         socket,
@@ -395,34 +716,64 @@ pub fn start_with(
     })
 }
 
-fn peer_uid(s: &UnixStream) -> Option<u32> {
-    use std::os::fd::AsRawFd;
-    #[cfg(target_os = "macos")]
-    unsafe {
-        let (mut u, mut g) = (0, 0);
-        (libc::getpeereid(s.as_raw_fd(), &mut u, &mut g) == 0).then_some(u)
-    }
-    #[cfg(target_os = "linux")]
-    unsafe {
-        let mut c: libc::ucred = std::mem::zeroed();
-        let mut l = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        (libc::getsockopt(
-            s.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut c as *mut _ as *mut _,
-            &mut l,
-        ) == 0)
-            .then_some(c.uid)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = s;
-        None
+fn accept_loop<I>(
+    incoming: I,
+    shared: Arc<Shared>,
+    stop2: Arc<AtomicBool>,
+    #[cfg_attr(not(windows), allow(unused_variables))] socket_for_accept: PathBuf,
+    #[cfg_attr(not(windows), allow(unused_variables))] token_for_accept: PathBuf,
+) where
+    I: Iterator<Item = std::io::Result<Stream>>,
+{
+    for conn in incoming {
+        if stop2.load(Ordering::SeqCst) {
+            break;
+        }
+        let c = match conn {
+            Ok(c) => c,
+            #[cfg(windows)]
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {
+                // Terminal Windows pool listener failure (e.g. pool thread panicked or stopped):
+                // stop the host immediately so endpoint/token do not outlive the listener.
+                if !stop2.swap(true, Ordering::SeqCst) {
+                    for st in shared.streams.lock().unwrap().values() {
+                        let _ = st.shutdown(std::net::Shutdown::Both);
+                    }
+                    let _ = std::fs::remove_file(&socket_for_accept);
+                    let _ = std::fs::remove_file(&token_for_accept);
+                }
+                break;
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(10)); // e.g. EMFILE / Unix ECONNABORTED: do not spin
+                continue;
+            }
+        };
+        if shared.conns.fetch_add(1, Ordering::SeqCst) as usize >= MAX_CONNECTIONS {
+            shared.conns.fetch_sub(1, Ordering::SeqCst);
+            continue; // drop: over the global limit
+        }
+        let sh = shared.clone();
+        let cid = sh.next_conn.fetch_add(1, Ordering::SeqCst);
+        match c.try_clone() {
+            Ok(clone) => {
+                sh.streams.lock().unwrap().insert(cid, clone);
+            }
+            Err(_) => {
+                sh.conns.fetch_sub(1, Ordering::SeqCst);
+                continue; // unregistered connections could not be closed at shutdown
+            }
+        }
+        std::thread::spawn(move || {
+            // A panic must not leak the slot, stream registration, or session.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(&sh, c)));
+            sh.streams.lock().unwrap().remove(&cid);
+            sh.conns.fetch_sub(1, Ordering::SeqCst);
+        });
     }
 }
 
-fn reply(c: &mut UnixStream, id: &Value, r: Result<Value, RpcError>) -> bool {
+fn reply(c: &mut Stream, id: &Value, r: Result<Value, RpcError>) -> bool {
     let body = match r {
         Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
         Err(e) => json!({"jsonrpc":"2.0","id":id,"error":e.to_json()}),
@@ -449,6 +800,209 @@ fn stop_now(sh: &Arc<Shared>, s: &Arc<Session>) {
     for (_, d) in s.data_streams.lock().unwrap().drain(..) {
         let _ = d.shutdown(std::net::Shutdown::Both);
     }
+    // The gate is closed first, so a racing record.start sees it (see RecordHost::start_recording).
+    #[cfg(feature = "record")]
+    sh.record.session_ended(&s.id);
+    // An unexported trajectory never outlives its session.
+    #[cfg(feature = "trajectory")]
+    sh.traj.session_ended(&s.id);
+    // Session stop, lease expiry and disconnect all end this session's hook and release a grab.
+    #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+    sh.hook.session_ended(&s.id);
+    #[cfg(feature = "cursor")]
+    sh.cursor.on_session_end(&s.id);
+    #[cfg(feature = "encode")]
+    sh.encode.on_session_end(&s.id);
+    #[cfg(feature = "scroll-capture")]
+    sh.scroll_capture.on_session_end(&s.id);
+    #[cfg(feature = "obs")]
+    sh.obs.on_session_end(&s.id);
+}
+
+/// A session ended: drop it and everything bound to it (snapshots and their element tokens).
+fn forget_session(sh: &Shared, id: &str) {
+    sh.sessions.lock().unwrap().remove(id);
+    #[cfg(feature = "ui-tree")]
+    sh.snapshots.forget_session(id);
+    #[cfg(feature = "display")]
+    sh.display.forget_session(id);
+    #[cfg(feature = "record")]
+    sh.record.forget_owner(id);
+}
+
+/// Lease: an expired session is stopped (same path as EOF); a live call renews it.
+fn lease_tick(sh: &Arc<Shared>, session: &Option<Arc<Session>>, method: &str) {
+    if let Some(s) = session {
+        let now = std::time::Instant::now();
+        let mut l = s.lease_until.lock().unwrap();
+        if now > *l && s.writable.load(Ordering::SeqCst) {
+            drop(l);
+            stop_now(sh, s);
+        } else if method != "host.hello" && method != "host.health" {
+            *l = (now + sh.lease).min(s.hard_until);
+        }
+    }
+}
+
+/// The one path every request takes, whether it arrived alone or as a `batch.run` step: auth gate, stale-host
+/// refusal, then the (trajectory-wrapped) dispatch. `batch.run` itself is handled here, so its steps re-enter this
+/// function and cannot see anything a single call would not.
+#[allow(clippy::too_many_arguments)]
+fn route_request(
+    sh: &Arc<Shared>,
+    peer_info: &crate::peer::PeerInfo,
+    method: &str,
+    params: Value,
+    authed: &mut bool,
+    session: &mut Option<Arc<Session>>,
+    challenge: &mut Option<String>,
+    client_ver: &mut Option<(u32, u32)>,
+) -> Result<Value, RpcError> {
+    if !*authed && method != "host.hello" && method != "host.challenge" {
+        return Err(RpcError::new(
+            ErrorCode::NotAuthorized,
+            "auth",
+            "hello required first",
+        ));
+    }
+    if let Some(e) = stale_host_ref(sh, method, &params) {
+        // An id (or pinned hostId) of an earlier host process: refused, never silently re-bound.
+        return Err(e);
+    }
+    if method == "batch.run" {
+        return run_batch(
+            sh, peer_info, params, authed, session, challenge, client_ver,
+        );
+    }
+    if method == "batch.script" {
+        need_session(session)?;
+        return monio_native_core::script::run_script(&params, BATCH_MAX_RESULT_BYTES, |m, sp| {
+            lease_tick(sh, session, m);
+            route_request(sh, peer_info, m, sp, authed, session, challenge, client_ver)
+        });
+    }
+    #[cfg(feature = "trajectory")]
+    let r = traj_dispatch(
+        sh, peer_info, method, params, authed, session, challenge, client_ver,
+    );
+    #[cfg(not(feature = "trajectory"))]
+    let r = dispatch(
+        sh, peer_info, method, params, authed, session, challenge, client_ver,
+    );
+    r
+}
+
+/// Host ceiling on steps in one `batch.run` (a larger request is refused `tooManySteps`, never clamped).
+pub const BATCH_MAX_STEPS: usize = 32;
+/// Ceiling on the serialized step results of one batch (a quarter of the frame limit: the reply must always fit).
+const BATCH_MAX_RESULT_BYTES: usize = MAX_FRAME / 4;
+
+/// `batch.run` (G11): runs `steps` in order, each through `route_request`, i.e. EXACTLY the dispatch, grant check,
+/// approver, session / ticket / element-token validation and error codes of the same call made alone. It grants
+/// nothing itself and needs no capability of its own: a step the session lacks the grant for fails that step
+/// with the single-call error. No nesting; connection-level methods are not batchable.
+fn run_batch(
+    sh: &Arc<Shared>,
+    peer_info: &crate::peer::PeerInfo,
+    p: Value,
+    authed: &mut bool,
+    session: &mut Option<Arc<Session>>,
+    challenge: &mut Option<String>,
+    client_ver: &mut Option<(u32, u32)>,
+) -> Result<Value, RpcError> {
+    let bad = |m: &str| RpcError::new(ErrorCode::BadRequest, "batch.run", m.to_string());
+    need_session(session)?;
+    let steps = p
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad("steps must be an array"))?;
+    let stop_on_error = match p.get("stopOnError") {
+        None => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| bad("stopOnError must be a boolean"))?,
+    };
+    let limit = match p.get("maxSteps") {
+        None => BATCH_MAX_STEPS,
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= 1 => (n as usize).min(BATCH_MAX_STEPS),
+            _ => return Err(bad("maxSteps must be a positive integer")),
+        },
+    };
+    if steps.is_empty() {
+        return Err(bad("steps is empty"));
+    }
+    if steps.len() > limit {
+        return Err(RpcError::new(
+            ErrorCode::ResourceLimit,
+            "batch.run",
+            format!("{} steps exceed the limit of {limit}", steps.len()),
+        )
+        .reason("tooManySteps"));
+    }
+    // Shape first: a malformed batch runs nothing.
+    let mut parsed: Vec<(&str, Value)> = Vec::with_capacity(steps.len());
+    for st in steps {
+        let m = st
+            .get("method")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad("every step needs a string `method`"))?;
+        let sp = match st.get("params") {
+            None | Some(Value::Null) => json!({}),
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => return Err(bad("step params must be an object")),
+        };
+        parsed.push((m, sp));
+    }
+    let mut out: Vec<Value> = Vec::with_capacity(parsed.len());
+    let mut stopped_at: Option<usize> = None;
+    let mut bytes = 0usize;
+    for (i, (m, sp)) in parsed.into_iter().enumerate() {
+        let r = if m == "batch.run" || m == "batch.script" {
+            Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "batch.run",
+                "a batch cannot contain a batch",
+            )
+            .reason("nestedBatch"))
+        } else if matches!(m, "host.hello" | "host.challenge" | "session.stop") {
+            Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "batch.run",
+                "connection-level methods cannot be batched",
+            )
+            .reason("notBatchable"))
+        } else {
+            lease_tick(sh, session, m);
+            route_request(sh, peer_info, m, sp, authed, session, challenge, client_ver)
+        };
+        let mut entry = match r {
+            Ok(v) => json!({"ok": true, "result": v}),
+            Err(e) => json!({"ok": false, "error": e}),
+        };
+        bytes += serde_json::to_vec(&entry).map(|b| b.len()).unwrap_or(0);
+        let failed = entry["ok"] == json!(false);
+        if bytes > BATCH_MAX_RESULT_BYTES {
+            // The step ran; its result is dropped because the reply would not fit. Always ends the batch.
+            let e = RpcError::new(
+                ErrorCode::ResourceLimit,
+                "batch.run",
+                "batch results exceed the size limit",
+            )
+            .reason("batchResultTooLarge")
+            .effect("unknown");
+            entry = json!({"ok": false, "error": e});
+            stopped_at = Some(i);
+            out.push(entry);
+            break;
+        }
+        out.push(entry);
+        if failed && stop_on_error {
+            stopped_at = Some(i);
+            break;
+        }
+    }
+    Ok(json!({"steps": out, "stoppedAt": stopped_at, "stopOnError": stop_on_error}))
 }
 
 struct Req {
@@ -457,8 +1011,10 @@ struct Req {
     params: Value,
 }
 
-fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
-    if peer_uid(&c) != Some(unsafe { libc::geteuid() }) {
+fn handle(sh: &Arc<Shared>, mut c: Stream) {
+    // One absolute deadline covers admission and hello.
+    let due = std::time::Instant::now() + sh.preauth;
+    if !transport::admit(&mut c, due) {
         return;
     }
     if !crate::peer::peer_allowed(&c, sh.peer_requirement.as_deref()) {
@@ -471,11 +1027,10 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
     if let Ok(c2) = c.try_clone() {
         // Total (not per-read) deadline for hello, so a byte-per-9s client cannot hold a slot.
         // One watcher thread serves every connection (no thread per connection).
-        sh.deadlines.lock().unwrap().push((
-            std::time::Instant::now() + sh.preauth,
-            c2,
-            authed_flag.clone(),
-        ));
+        sh.deadlines
+            .lock()
+            .unwrap()
+            .push((due, c2, authed_flag.clone()));
     }
     // Reader thread: parses requests and handles session.stop OUT OF BAND, so a stop
     // is never queued behind a blocked read on this connection.
@@ -521,36 +1076,20 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
     });
     let mut authed = false;
     let mut challenge: Option<String> = None; // outstanding server nonce, single use
+    let mut client_ver: Option<(u32, u32)> = None; // protocol version the client declared at hello
     let mut session: Option<Arc<Session>> = None;
     while let Ok(req) = rx.recv() {
-        if let Some(s) = &session {
-            // Lease: expired sessions are stopped (same path as EOF); live calls renew it.
-            let now = std::time::Instant::now();
-            let mut l = s.lease_until.lock().unwrap();
-            if now > *l && s.writable.load(Ordering::SeqCst) {
-                drop(l);
-                stop_now(sh, s);
-            } else if req.method != "host.hello" && req.method != "host.health" {
-                *l = (now + sh.lease).min(s.hard_until);
-            }
-        }
-        let res = if !authed && req.method != "host.hello" && req.method != "host.challenge" {
-            Err(RpcError::new(
-                ErrorCode::NotAuthorized,
-                "auth",
-                "hello required first",
-            ))
-        } else {
-            dispatch(
-                sh,
-                &peer_info,
-                &req.method,
-                req.params,
-                &mut authed,
-                &mut session,
-                &mut challenge,
-            )
-        };
+        lease_tick(sh, &session, &req.method);
+        let res = route_request(
+            sh,
+            &peer_info,
+            &req.method,
+            req.params,
+            &mut authed,
+            &mut session,
+            &mut challenge,
+            &mut client_ver,
+        );
         authed_flag.store(authed, Ordering::SeqCst);
         *slot.lock().unwrap() = session.clone();
         let fatal = !authed && req.method != "host.challenge"; // a failed hello closes the connection
@@ -566,23 +1105,37 @@ fn handle(sh: &Arc<Shared>, mut c: UnixStream) {
     }
     if let Some(s) = slot.lock().unwrap().take().or(session) {
         stop_now(sh, &s);
-        sh.sessions.lock().unwrap().remove(&s.id);
+        forget_session(sh, &s.id);
     }
 }
 
 /// Data connection: a JSON header frame, then exactly `len` raw bytes, per request. Pull model, so a slow
 /// reader never queues frames (the hub already keeps only the latest) and never touches the control channel.
-fn serve_data(sh: &Arc<Shared>, c: &mut UnixStream, id: &Value, p: &Value, authed: &AtomicBool) {
-    let fail = |c: &mut UnixStream, e: RpcError| {
+fn serve_data(sh: &Arc<Shared>, c: &mut Stream, id: &Value, p: &Value, authed: &AtomicBool) {
+    let fail = |c: &mut Stream, e: RpcError| {
         let _ = wire::write_frame(
             c,
             &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"error":e.to_json()})).unwrap(),
         );
     };
+    if data_channel_disabled_on_windows(sh) {
+        return fail(
+            c,
+            RpcError::new(
+                ErrorCode::Unsupported,
+                "data.attach",
+                "data channel requires W-S5b process-bound tickets on Windows",
+            ),
+        );
+    }
     let bad = || RpcError::new(ErrorCode::NotAuthorized, "data.attach", "bad ticket");
     let Some(ticket) = p.get("ticket").and_then(Value::as_str) else {
         return fail(c, bad());
     };
+    // A ticket an earlier host process minted: say so (typed), never a generic "bad ticket".
+    if let Some(e) = stale_host_ref(sh, "data.attach", p) {
+        return fail(c, e);
+    }
     // Single use: removed whether or not it turns out valid.
     let entry = sh.tickets.lock().unwrap().remove(ticket);
     let Some((sid, sub_id, exp)) = entry.filter(|e| e.2 > std::time::Instant::now()) else {
@@ -806,6 +1359,7 @@ fn read_checked(
 
 #[cfg(feature = "audio")]
 /// Next audio chunk of this subscriber's FIFO (waits up to `timeout_ms`, max 10 s). Stop wins.
+#[cfg_attr(windows, allow(dead_code))]
 fn audio_read_checked(
     sh: &Arc<Shared>,
     s: &Arc<Session>,
@@ -865,6 +1419,53 @@ fn need_session(s: &Option<Arc<Session>>) -> Result<Arc<Session>, RpcError> {
             .next("session.open")
     })
 }
+/// G12 report from the host's own read-only probes (helper preflight or the configured probe). Never prompts.
+fn permissions_report(sh: &Shared) -> monio_native_core::permissions_guide::PermissionsReport {
+    use monio_native_core::permissions::State;
+    use monio_native_core::permissions_guide::{
+        AttributionContext, GrantState, OsPermission, OsPermissionReader, Platform, Reading,
+        build_report,
+    };
+    struct HostReader<'a>(&'a Shared);
+    impl OsPermissionReader for HostReader<'_> {
+        fn read(&self, group: &str, _p: OsPermission) -> Reading {
+            let cap = monio_native_core::registry::GROUPS
+                .iter()
+                .find(|g| g.id == group)
+                .and_then(|g| g.capabilities.first())
+                .copied()
+                .unwrap_or("");
+            let st = self
+                .0
+                .hub
+                .provider_permission(cap)
+                .unwrap_or_else(|| self.0.probe.check(cap));
+            Reading {
+                state: match st.state {
+                    State::Granted => GrantState::Granted,
+                    State::Denied => GrantState::Denied,
+                    State::NotDetermined => GrantState::NotDetermined,
+                    State::Unknown => GrantState::Unknown,
+                    State::Unsupported => GrantState::Unsupported,
+                },
+                evidence: st.evidence,
+                source: format!("monio-host permissions.check({cap})"),
+            }
+        }
+    }
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "monio-host".into());
+    let ctx = AttributionContext {
+        measured_by: format!("monio-host {exe}"),
+        paths: [("monio-host".to_string(), exe)].into_iter().collect(),
+        responsible_bundle_id: std::env::var("__CFBundleIdentifier")
+            .ok()
+            .filter(|b| !b.is_empty() && b.len() <= 255),
+    };
+    build_report(Platform::current(), &HostReader(sh), &ctx)
+}
+
 fn param<'a>(p: &'a Value, k: &str) -> Result<&'a str, RpcError> {
     p.get(k).and_then(Value::as_str).ok_or_else(|| {
         RpcError::new(
@@ -878,6 +1479,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |x, (p, q)| x | (p ^ q)) == 0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     sh: &Arc<Shared>,
     peer_info: &crate::peer::PeerInfo,
@@ -886,6 +1488,7 @@ fn dispatch(
     authed: &mut bool,
     session: &mut Option<Arc<Session>>,
     challenge: &mut Option<String>,
+    client_ver: &mut Option<(u32, u32)>,
 ) -> Result<Value, RpcError> {
     match method {
         "host.challenge" => {
@@ -932,9 +1535,11 @@ fn dispatch(
                     "hello",
                     format!("host speaks major {PROTOCOL_MAJOR}"),
                 )
+                .reason("versionMismatch")
                 .next("upgrade"));
             }
             *authed = true;
+            *client_ver = Some((h.major, h.minor));
             let (name, sim) = sh.hub.provider_name();
             Ok(serde_json::to_value(HelloResult {
                 major: PROTOCOL_MAJOR,
@@ -961,10 +1566,16 @@ fn dispatch(
                     max_subscriptions_per_session: MAX_SUBS,
                     max_in_flight_reads: 1,
                 },
+                host_id: Some(sh.hub.host_epoch.clone()),
+                protocol_version: Some(version_string((PROTOCOL_MAJOR, PROTOCOL_MINOR))),
+                min_client_version: Some(version_string(MIN_CLIENT_VERSION)),
             })
             .unwrap())
         }
-        "host.health" => Ok(json!({"ok": true, "hostEpoch": sh.hub.host_epoch})),
+        "host.health" => {
+            Ok(json!({"ok": true, "hostEpoch": sh.hub.host_epoch, "hostId": sh.hub.host_epoch}))
+        }
+        "host.describe" => Ok(describe(sh)),
         "session.open" => {
             if session.is_some() {
                 return Err(RpcError::new(
@@ -974,6 +1585,9 @@ fn dispatch(
                 ));
             }
             use monio_native_core::permissions::CAPABILITIES;
+            // Version negotiation BEFORE any capability is looked at: a refused client is granted nothing.
+            let ver = negotiate_version(&p, *client_ver)?;
+            let newer_client = ver.1 > PROTOCOL_MINOR;
             // Always-available (no OS permission): enumerating and choosing targets.
             let allowed = |c: &str| {
                 matches!(c, "metadata.list" | "target.select")
@@ -989,10 +1603,16 @@ fn dispatch(
                     )
                 })?,
             };
-            if requested.len() > 32
-                || requested
+            // A client of a NEWER minor may ask for capabilities this host does not know: they are denied (reason
+            // `unknownCapability`), never granted. For any other client an unknown name refuses the whole open.
+            let (requested, unknown): (Vec<String>, Vec<String>) = requested
+                .into_iter()
+                .partition(|c| CAPABILITIES.contains(&c.as_str()));
+            if requested.len() + unknown.len() > 32
+                || (!unknown.is_empty() && !newer_client)
+                || unknown
                     .iter()
-                    .any(|c| !CAPABILITIES.contains(&c.as_str()))
+                    .any(|c| c.len() > 64 || c.chars().any(|ch| ch.is_control()))
             {
                 return Err(RpcError::new(
                     ErrorCode::BadRequest,
@@ -1000,9 +1620,19 @@ fn dispatch(
                     "unknown capability",
                 ));
             }
-            let (mut granted, mut denied): (Vec<String>, Vec<String>) = requested
-                .into_iter()
-                .partition(|c| !NOT_COMPILED_IN.contains(&c.as_str()) && allowed(c));
+            // Additive: why each denied capability was denied (notCompiledIn, backendUnavailable, notGranted, policy).
+            let mut reasons = serde_json::Map::new();
+            for c in &unknown {
+                reasons.insert(c.clone(), json!("unknownCapability"));
+            }
+            let (mut granted, mut denied): (Vec<String>, Vec<String>) =
+                requested.into_iter().partition(|c| {
+                    let why = missing_reason(sh, c).or((!allowed(c)).then_some("notGranted"));
+                    if let Some(r) = why {
+                        reasons.insert(c.clone(), json!(r));
+                    }
+                    why.is_none()
+                });
             if let Some(pol) = sh.policy.as_ref().filter(|_| !granted.is_empty()) {
                 let label = p.get("client").and_then(Value::as_str).unwrap_or("unknown");
                 let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
@@ -1015,11 +1645,16 @@ fn dispatch(
                 let (keep, drop): (Vec<String>, Vec<String>) =
                     granted.drain(..).partition(|c| ok.contains(c));
                 granted = keep;
+                for c in &drop {
+                    reasons.insert(c.clone(), json!("policy"));
+                }
                 denied.extend(drop);
             }
+            denied.extend(unknown);
             let s = Arc::new(Session {
                 data_streams: Mutex::new(Vec::new()),
-                id: random_hex(8),
+                // Host-scoped: a later host process recognises (and refuses) it as `hostRestarted`.
+                id: format!("{}.{}", sh.hub.host_epoch, random_hex(8)),
                 generation: AtomicU64::new(1),
                 writable: AtomicBool::new(true),
                 approved: Mutex::new(HashSet::new()),
@@ -1029,8 +1664,11 @@ fn dispatch(
                 lease_until: Mutex::new(std::time::Instant::now() + sh.lease),
                 hard_until: std::time::Instant::now() + sh.lease * 32,
             });
-            let out =
-                json!({"session": s.id, "generation": 1, "granted": granted, "denied": denied});
+            let out = json!({"session": s.id, "generation": 1, "granted": granted, "denied": denied,
+                "deniedReasons": reasons, "hostId": sh.hub.host_epoch,
+                "protocolVersion": version_string((PROTOCOL_MAJOR, ver.1.min(PROTOCOL_MINOR))),
+                "hostProtocolVersion": version_string((PROTOCOL_MAJOR, PROTOCOL_MINOR)),
+                "minClientVersion": version_string(MIN_CLIENT_VERSION)});
             sh.sessions.lock().unwrap().insert(s.id.clone(), s.clone());
             *session = Some(s);
             Ok(out)
@@ -1054,11 +1692,16 @@ fn dispatch(
                 ));
             }
             stop_now(sh, &s);
-            sh.sessions.lock().unwrap().remove(&s.id);
+            forget_session(sh, &s.id);
             *session = None;
             Ok(json!({"closed": true}))
         }
         "permissions.check" => {
+            // G12: without `capability` the answer is the whole first-run report (every group, which OS permission,
+            // which process holds it, how a person grants it). Read-only: the same probes as the per-capability form.
+            if p.get("capability").is_none() {
+                return Ok(serde_json::to_value(permissions_report(sh)).unwrap());
+            }
             let cap = param(&p, "capability")?;
             let st = sh
                 .hub
@@ -1177,6 +1820,13 @@ fn dispatch(
         "capture.dataChannel" => {
             let s = need_session(session)?;
             require(&s, "screen.read", "capture.dataChannel")?;
+            if data_channel_disabled_on_windows(sh) {
+                return Err(RpcError::new(
+                    ErrorCode::Unsupported,
+                    "capture.dataChannel",
+                    "data channel requires W-S5b process-bound tickets on Windows",
+                ));
+            }
             let sid = param(&p, "subscription")?;
             if sh.hub.session_of(sid).as_deref() != Some(&s.id)
                 || !s.writable.load(Ordering::SeqCst)
@@ -1197,7 +1847,7 @@ fn dispatch(
                     "too many outstanding tickets",
                 ));
             }
-            let ticket = random_hex(24);
+            let ticket = format!("{}.{}", sh.hub.host_epoch, random_hex(24));
             t.insert(
                 ticket.clone(),
                 (s.id.clone(), sid.to_string(), now + Duration::from_secs(10)),
@@ -1244,6 +1894,13 @@ fn dispatch(
         "audio.dataChannel" => {
             let s = need_session(session)?;
             require(&s, "audio.system", "audio.dataChannel")?;
+            if data_channel_disabled_on_windows(sh) {
+                return Err(RpcError::new(
+                    ErrorCode::Unsupported,
+                    "audio.dataChannel",
+                    "data channel requires W-S5b process-bound tickets on Windows",
+                ));
+            }
             let sid = param(&p, "subscription")?;
             if sh.hub.audio.session_of(sid).as_deref() != Some(&s.id)
                 || !s.writable.load(Ordering::SeqCst)
@@ -1266,7 +1923,7 @@ fn dispatch(
                     "too many outstanding tickets",
                 ));
             }
-            let ticket = random_hex(24);
+            let ticket = format!("{}.{}", sh.hub.host_epoch, random_hex(24));
             t.insert(
                 ticket.clone(),
                 (s.id.clone(), sid.to_string(), now + Duration::from_secs(10)),
@@ -1378,12 +2035,965 @@ fn dispatch(
             s.ops.lock().unwrap().insert(op, (fp, res.clone()));
             Ok(res)
         }
-        _ => Err(RpcError::new(
-            ErrorCode::Unsupported,
-            "rpc",
-            "unknown method",
-        )),
+        #[cfg(feature = "window")]
+        "window.list" => {
+            let s = need_session(session)?;
+            require(&s, "window.list", "window.list")?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(RpcError::new(
+                    ErrorCode::Stopped,
+                    "window.list",
+                    "session stopped",
+                ));
+            }
+            let wp = sh.desktop.windows.as_ref().ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::Unsupported,
+                    "window.list",
+                    "no window provider in this host",
+                )
+                .reason("backendUnavailable")
+            })?;
+            let wins = wp.windows()?;
+            // Capture targets of this session by native id: a window that is also a capture target gets its
+            // session-bound target ref (approve it with targets.pick); only an approved one shows its title.
+            let targets: HashMap<String, TargetRef> = sh
+                .hub
+                .list(&s.id)
+                .into_iter()
+                .map(|(r, d)| (d.id, r))
+                .collect();
+            let approved = s.approved.lock().unwrap().clone();
+            let v: Vec<Value> = wins
+                .into_iter()
+                .map(|w| {
+                    let t = targets.get(&w.id);
+                    let ok = t.is_some_and(|t| approved.contains(t));
+                    let mut o = json!({
+                        "windowId": w.id, "pid": w.pid, "app": w.app, "onScreen": w.on_screen,
+                        "frame": {"x": w.frame[0], "y": w.frame[1], "w": w.frame[2], "h": w.frame[3]},
+                        "target": t.map(|t| t.0.clone()), "approved": ok,
+                    });
+                    if ok {
+                        o["title"] = json!(w.title);
+                    }
+                    o
+                })
+                .collect();
+            Ok(json!({"windows": v, "provider": wp.name(), "simulated": wp.is_simulated()}))
+        }
+        #[cfg(feature = "display")]
+        "display.list" | "display.pick" | "display.capture" => {
+            display_call(sh, session, method, &p)
+        }
+        #[cfg(feature = "ui-tree")]
+        "ui.snapshot" => {
+            use monio_native_core::uitree::{UiLimits, enforce, parents};
+            let s = need_session(session)?;
+            require(&s, "ui.read", "ui.snapshot")?;
+            let stopped = || RpcError::new(ErrorCode::Stopped, "ui.snapshot", "session stopped");
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(stopped());
+            }
+            let r = TargetRef(param(&p, "target")?.into());
+            // Same approval model as capture: the window must be approved for THIS session. Refuse, never prompt.
+            if !s.approved.lock().unwrap().contains(&r) {
+                return Err(RpcError::new(
+                    ErrorCode::NotAuthorized,
+                    "ui.snapshot",
+                    "window not approved for this session",
+                )
+                .next("targets.pick"));
+            }
+            let d = sh.hub.resolve(&s.id, &r)?;
+            let up = sh.desktop.ui.as_ref().ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::Unsupported,
+                    "ui.snapshot",
+                    "no accessibility provider in this host",
+                )
+                .reason("backendUnavailable")
+            })?;
+            let limits = UiLimits::clamp(
+                p.get("maxDepth").and_then(Value::as_u64),
+                p.get("maxElements").and_then(Value::as_u64),
+            );
+            let tree = enforce(up.snapshot(&d.id, limits)?, limits);
+            // Stop wins; a window closed or replaced while we read it gives staleTarget, not its old tree.
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(stopped());
+            }
+            sh.hub.resolve(&s.id, &r)?;
+            let par = parents(&tree.elements);
+            let (sid, replaced) =
+                sh.snapshots
+                    .insert(&s.id, &r.0, limits.max_depth, tree.elements.clone());
+            let els: Vec<Value> = tree
+                .elements
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    json!({"elementToken": format!("{sid}:{i}"), "index": i, "parent": par[i], "depth": e.depth,
+                        "role": e.role, "label": e.label, "value": e.value,
+                        "frame": {"x": e.frame[0], "y": e.frame[1], "w": e.frame[2], "h": e.frame[3]},
+                        "actionable": e.actionable, "secure": e.secure})
+                })
+                .collect();
+            Ok(
+                json!({"snapshot": sid, "target": r.0, "windowId": d.id, "app": d.app, "title": d.title,
+                "elements": els, "truncated": tree.truncated, "replaced": replaced,
+                "limits": {"maxDepth": limits.max_depth, "maxElements": limits.max_elements},
+                "provider": up.name(), "simulated": up.is_simulated()}),
+            )
+        }
+        #[cfg(feature = "ui-tree")]
+        "ui.element" => {
+            // Resolve one element token of this session (what `ui-act` will act on). Read-only.
+            let s = need_session(session)?;
+            require(&s, "ui.read", "ui.element")?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(RpcError::new(
+                    ErrorCode::Stopped,
+                    "ui.element",
+                    "session stopped",
+                ));
+            }
+            let tok = param(&p, "elementToken")?;
+            let res = sh.snapshots.resolve(&s.id, tok)?;
+            let (i, e) = (res.index, res.element);
+            let r = TargetRef(res.target);
+            if !s.approved.lock().unwrap().contains(&r) {
+                return Err(RpcError::new(
+                    ErrorCode::NotAuthorized,
+                    "ui.element",
+                    "window not approved for this session",
+                )
+                .next("targets.pick"));
+            }
+            sh.hub.resolve(&s.id, &r)?; // window gone or replaced: staleTarget
+            Ok(
+                json!({"elementToken": tok, "index": i, "target": r.0, "depth": e.depth, "role": e.role,
+                "label": e.label, "value": e.value,
+                "frame": {"x": e.frame[0], "y": e.frame[1], "w": e.frame[2], "h": e.frame[3]},
+                "actionable": e.actionable}),
+            )
+        }
+        #[cfg(feature = "input-control")]
+        "input.act" => input_act(sh, session, &p),
+        // The ONLY path that starts a recording (test record_one_call_site.rs).
+        #[cfg(feature = "record")]
+        "record.start" => {
+            let s = need_session(session)?;
+            let resolve = |t: &str| -> Result<String, RpcError> {
+                let r = TargetRef(t.into());
+                if !s.approved.lock().unwrap().contains(&r) {
+                    return Err(RpcError::new(
+                        ErrorCode::NotAuthorized,
+                        "record.start",
+                        "target not approved for this session",
+                    )
+                    .reason("targetNotApproved")
+                    .next("targets.pick"));
+                }
+                Ok(sh.hub.resolve(&s.id, &r)?.id)
+            };
+            let r = sh.record.start_recording(&record_caller(&s), &p, &resolve);
+            if let Some(id) = r.as_ref().ok().and_then(|v| v["recordingId"].as_str()) {
+                sh.minted_recordings.lock().unwrap().insert(id.to_string());
+            }
+            r
+        }
+        #[cfg(feature = "record")]
+        "record.pause" | "record.resume" | "record.stop" | "record.state" | "record.list"
+        | "record.release" | "record.discard" => {
+            let s = need_session(session)?;
+            let r = sh.record.call(method, &record_caller(&s), &p);
+            match r {
+                Err(e) if e.code == ErrorCode::NotFound && earlier_host_recording(sh, &p) => {
+                    Err(host_restarted(method))
+                }
+                r => r,
+            }
+        }
+        // The ONLY path that starts a trajectory (test trajectory_one_call_site.rs).
+        #[cfg(feature = "trajectory")]
+        "trajectory.start" => {
+            let s = need_session(session)?;
+            let simulated = sh.hub.provider_name().1;
+            sh.traj
+                .start_trajectory(&traj_caller(&s), &p, &sh.hub.host_epoch, simulated)
+        }
+        #[cfg(feature = "trajectory")]
+        "trajectory.stop" | "trajectory.state" | "trajectory.export" | "trajectory.discard" => {
+            let s = need_session(session)?;
+            sh.traj.call(method, &traj_caller(&s), &p)
+        }
+        // The ONLY path that installs a global input hook (test inputhook_one_call_site.rs).
+        #[cfg(feature = "input-hook")]
+        "inputhook.start" => {
+            let s = need_session(session)?;
+            sh.hook.start_hook(&hook_caller(&s), &p)
+        }
+        #[cfg(feature = "input-hook")]
+        "inputhook.stop" | "inputhook.state" | "inputhook.poll" => {
+            let s = need_session(session)?;
+            sh.hook.call(method, &hook_caller(&s), &p)
+        }
+        // The ONLY path that injects input (test inputhook_one_call_site.rs).
+        #[cfg(feature = "input-inject")]
+        "inputinject.send" => {
+            let s = need_session(session)?;
+            let resolve = |t: &str| inject_target(sh, &s, t);
+            sh.hook.send_inject(&hook_caller(&s), &p, &resolve)
+        }
+        #[cfg(feature = "input-inject")]
+        "inputinject.state" => {
+            let s = need_session(session)?;
+            sh.hook.inject_state(&hook_caller(&s))
+        }
+        #[cfg(feature = "menu")]
+        "menu.list" | "menu.invoke" => menu_call(sh, session, method, &p),
+        #[cfg(feature = "cursor")]
+        "cursor.show" | "cursor.move" | "cursor.click" | "cursor.hide" | "cursor.state" => {
+            let s = need_session(session)?;
+            require(&s, "cursor.control", method)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
+            }
+            let res = sh.cursor.dispatch(&s.id, method, &p)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                sh.cursor.on_session_end(&s.id);
+                return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
+            }
+            Ok(res)
+        }
+        #[cfg(feature = "encode")]
+        "encode.capabilities"
+        | "encode.start"
+        | "encode.pull"
+        | "encode.keyframe"
+        | "encode.stop"
+        | "encode.state" => encode_call(sh, session, method, &p),
+        #[cfg(feature = "scroll-capture")]
+        "scroll.capture" => scroll_capture_call(sh, session, &p),
+        #[cfg(feature = "obs")]
+        "obs.start" | "obs.publish" | "obs.unpublish" | "obs.stop" | "obs.status"
+        | "obs.pushFrame" | "obs.pushAudio" => {
+            let s = need_session(session)?;
+            require(&s, "obs.publish", method)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
+            }
+            let res = sh.obs.dispatch(&s.id, method, &p)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                sh.obs.on_session_end(&s.id);
+                return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
+            }
+            Ok(res)
+        }
+        _ => Err(match monio_native_core::registry::group_of_method(method) {
+            // A known method of a group this build lacks: say which kind of "missing" it is.
+            Some(g) => RpcError::new(
+                ErrorCode::Unsupported,
+                "rpc",
+                format!(
+                    "method belongs to group {} which this host does not serve",
+                    g.id
+                ),
+            )
+            .reason(match group_state(sh, g.id) {
+                "available" => "backendUnavailable",
+                r => r,
+            }),
+            None => RpcError::new(ErrorCode::Unsupported, "rpc", "unknown method"),
+        }),
     }
+}
+
+/// `stopped` + reason `hostRestarted`: the id or session belongs to an earlier host process. Not retryable; the
+/// client reconnects and opens a NEW session (with a fresh approval), nothing is re-bound.
+fn host_restarted(stage: &str) -> RpcError {
+    RpcError::new(
+        ErrorCode::Stopped,
+        stage,
+        "the host restarted; ids from the earlier host process are void",
+    )
+    .reason("hostRestarted")
+    .next("session.open")
+}
+
+/// Request params naming a host-scoped id (`<hostId>.<rest>`), plus an explicit `hostId` pin.
+const HOST_SCOPED_KEYS: &[&str] = &[
+    "session",
+    "sessionId",
+    "target",
+    "subscription",
+    "ticket",
+    "elementToken",
+    "encoderId",
+];
+
+/// Refusal for a request that pins another `hostId` or carries a host-scoped id minted by another host process.
+/// Ids of THIS host, ids of no host-scoped form and absent fields pass (their own checks apply).
+fn stale_host_ref(sh: &Shared, method: &str, p: &Value) -> Option<RpcError> {
+    let me = sh.hub.host_epoch.as_str();
+    if let Some(pin) = p.get("hostId")
+        && pin.as_str() != Some(me)
+    {
+        return Some(host_restarted(method));
+    }
+    HOST_SCOPED_KEYS
+        .iter()
+        .filter_map(|k| p.get(*k).and_then(Value::as_str))
+        .any(|id| host_scope(id).is_some_and(|h| h != me))
+        .then(|| host_restarted(method))
+}
+
+/// A `recordingId` this host process never returned that names a recording in the recordings directory: it was
+/// minted by an earlier host process on the same directory.
+#[cfg(feature = "record")]
+fn earlier_host_recording(sh: &Shared, p: &Value) -> bool {
+    let Some(id) = p.get("recordingId").and_then(Value::as_str) else {
+        return false;
+    };
+    let safe = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !safe || sh.minted_recordings.lock().unwrap().contains(id) {
+        return false;
+    }
+    let Some(dir) = sh.desktop.record.as_ref().and_then(|c| c.dir.as_ref()) else {
+        return false;
+    };
+    ["partial", "rec"]
+        .iter()
+        .any(|ext| dir.join(format!("{id}.{ext}")).exists())
+}
+
+/// Client protocol version at `session.open`: `protocolVersion` if given (it must be well formed and agree with
+/// the hello major), else the version the client declared at hello. Major mismatch or older than
+/// `MIN_CLIENT_VERSION` is `unsupported` + `versionMismatch`. A newer minor is accepted (features it alone knows
+/// are ignored).
+fn negotiate_version(p: &Value, hello: Option<(u32, u32)>) -> Result<(u32, u32), RpcError> {
+    let mismatch = |why: String| {
+        RpcError::new(ErrorCode::Unsupported, "session.open", why)
+            .reason("versionMismatch")
+            .next("upgrade")
+    };
+    let declared = match p.get("protocolVersion") {
+        None => hello,
+        Some(v) => Some(v.as_str().and_then(parse_version).ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::BadRequest,
+                "session.open",
+                "protocolVersion must be \"major.minor\"",
+            )
+            .reason("badParams")
+        })?),
+    };
+    // Fail closed: no version at all (no hello) is never served.
+    let v = declared.ok_or_else(|| mismatch("client protocol version unknown".into()))?;
+    if hello.is_some_and(|h| h.0 != v.0) || v.0 != PROTOCOL_MAJOR {
+        return Err(mismatch(format!(
+            "host speaks protocol {}",
+            version_string((PROTOCOL_MAJOR, PROTOCOL_MINOR))
+        )));
+    }
+    if v < MIN_CLIENT_VERSION {
+        return Err(mismatch(format!(
+            "host needs client protocol {} or newer",
+            version_string(MIN_CLIENT_VERSION)
+        )));
+    }
+    Ok(v)
+}
+
+/// Group `display` (G7): capability, write gate, then the group's own refusals (see `crate::display`).
+#[cfg(feature = "display")]
+fn display_call(
+    sh: &Arc<Shared>,
+    session: &Option<Arc<Session>>,
+    method: &str,
+    p: &Value,
+) -> Result<Value, RpcError> {
+    let s = need_session(session)?;
+    require(&s, crate::display::NEEDS, method)?;
+    let stopped = || RpcError::new(ErrorCode::Stopped, method, "session stopped");
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let r = sh.display.call(method, &s.id, &sh.approve, p);
+    // Stop wins: an image taken while the session was being stopped is dropped, never delivered.
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    r
+}
+
+#[cfg(feature = "menu")]
+fn menu_call(
+    sh: &Arc<Shared>,
+    session: &Option<Arc<Session>>,
+    method: &str,
+    p: &Value,
+) -> Result<Value, RpcError> {
+    let s = need_session(session)?;
+    let cap = if method == "menu.list" {
+        "menu.read"
+    } else {
+        "menu.invoke"
+    };
+    require(&s, cap, method)?;
+    let stopped = || RpcError::new(ErrorCode::Stopped, method, "session stopped");
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let target_str = p
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            RpcError::new(ErrorCode::BadRequest, method, "missing string `target`")
+                .reason("badParams")
+        })?;
+    let r = TargetRef(target_str.into());
+    if !s.approved.lock().unwrap().contains(&r) {
+        return Err(RpcError::new(
+            ErrorCode::NotAuthorized,
+            method,
+            "target not approved for this session",
+        )
+        .reason("targetNotApproved")
+        .next("targets.pick"));
+    }
+    let d = sh.hub.resolve(&s.id, &r)?;
+    let mp = sh.desktop.menu.as_ref().ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::Unsupported,
+            method,
+            "no menu provider in this host",
+        )
+        .reason("backendUnavailable")
+    })?;
+
+    #[allow(unused_mut)]
+    let mut pid: Option<i32> = None;
+    #[cfg(feature = "window")]
+    if let Some(wp) = &sh.desktop.windows
+        && let Ok(ws) = wp.windows()
+        && let Some(w) = ws.into_iter().find(|w| w.id == d.id)
+        && w.pid > 0
+    {
+        pid = Some(w.pid);
+    }
+    if pid.is_none()
+        && let Some(v) = p.get("pid")
+        && !v.is_null()
+    {
+        let n = v
+            .as_i64()
+            .filter(|&n| (1..=i32::MAX as i64).contains(&n))
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::BadRequest,
+                    method,
+                    "`pid` must be a positive integer",
+                )
+                .reason("badParams")
+            })?;
+        pid = Some(n as i32);
+    }
+    let pid = match pid {
+        Some(n) => n,
+        None if mp.is_simulated() => 1,
+        None => {
+            return Err(RpcError::new(
+                ErrorCode::Unsupported,
+                method,
+                "cannot determine target process pid for menu operation",
+            )
+            .reason("backendUnavailable"));
+        }
+    };
+
+    match method {
+        "menu.list" => {
+            let max_depth = match p.get("maxDepth") {
+                None | Some(Value::Null) => monio_native_core::menu::DEFAULT_MENU_DEPTH,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|&n| n >= 1)
+                    .map(|n| n.min(monio_native_core::menu::MAX_MENU_DEPTH as u64) as usize)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            ErrorCode::BadRequest,
+                            "menu.list",
+                            "`maxDepth` must be a positive integer",
+                        )
+                        .reason("badParams")
+                    })?,
+            };
+            let res = mp.list_menus(pid, max_depth)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(stopped());
+            }
+            Ok(json!({
+                "target": r.0,
+                "windowId": d.id,
+                "pid": pid,
+                "items": res.items,
+                "provider": mp.name(),
+                "simulated": res.simulated,
+            }))
+        }
+        "menu.invoke" => {
+            let path = monio_native_core::menu::parse_invoke_path(p.get("path"))?;
+            let res = mp.invoke_menu(pid, &path)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(stopped());
+            }
+            Ok(json!({
+                "target": r.0,
+                "windowId": d.id,
+                "pid": pid,
+                "invoked": res.invoked,
+                "path": res.path,
+                "title": res.title,
+                "delivery": res.delivery,
+                "provider": mp.name(),
+                "simulated": res.simulated,
+            }))
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(feature = "encode")]
+fn encode_call(
+    sh: &Arc<Shared>,
+    session: &Option<Arc<Session>>,
+    method: &str,
+    p: &Value,
+) -> Result<Value, RpcError> {
+    let s = need_session(session)?;
+    require(&s, "stream.encode", method)?;
+    let stopped = || RpcError::new(ErrorCode::Stopped, method, "session stopped");
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    match method {
+        "encode.capabilities" => sh.encode.capabilities(),
+        "encode.start" => {
+            let source_window_id = if let Some(t) = p.get("target").filter(|v| !v.is_null()) {
+                let target_str = t.as_str().ok_or_else(|| {
+                    RpcError::new(ErrorCode::BadRequest, method, "`target` must be a string")
+                        .reason("badParams")
+                })?;
+                let r = TargetRef(target_str.into());
+                if !s.approved.lock().unwrap().contains(&r) {
+                    return Err(RpcError::new(
+                        ErrorCode::NotAuthorized,
+                        method,
+                        "target not approved for this session",
+                    )
+                    .reason("targetNotApproved")
+                    .next("targets.pick"));
+                }
+                let d = sh.hub.resolve(&s.id, &r)?;
+                Some(d.id)
+            } else {
+                None
+            };
+            let out = sh.encode.start_encoder_for_window(
+                &s.id,
+                &sh.hub.host_epoch,
+                p,
+                source_window_id,
+            )?;
+            if !s.writable.load(Ordering::SeqCst) {
+                sh.encode.on_session_end(&s.id);
+                return Err(stopped());
+            }
+            Ok(out)
+        }
+        "encode.pull" => sh.encode.pull(&s.id, p),
+        "encode.keyframe" => sh.encode.request_keyframe(&s.id, p),
+        "encode.stop" => sh.encode.stop(&s.id, p),
+        "encode.state" => sh.encode.state(&s.id, p),
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(feature = "scroll-capture")]
+fn scroll_capture_call(
+    sh: &Arc<Shared>,
+    session: &Option<Arc<Session>>,
+    p: &Value,
+) -> Result<Value, RpcError> {
+    let s = need_session(session)?;
+    require(&s, "screen.scroll", "scroll.capture")?;
+    let stopped = || RpcError::new(ErrorCode::Stopped, "scroll.capture", "session stopped");
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let target_str = p
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::BadRequest,
+                "scroll.capture",
+                "missing string `target`",
+            )
+            .reason("badParams")
+        })?;
+    let r = TargetRef(target_str.into());
+    if !s.approved.lock().unwrap().contains(&r) {
+        return Err(RpcError::new(
+            ErrorCode::NotAuthorized,
+            "scroll.capture",
+            "target not approved for this session",
+        )
+        .reason("targetNotApproved")
+        .next("targets.pick"));
+    }
+    let d = sh.hub.resolve(&s.id, &r)?;
+    let out = sh.scroll_capture.capture_window(&s.id, &r.0, &d.id, p)?;
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "record")]
+fn record_caller(s: &Session) -> crate::record::Caller<'_> {
+    crate::record::Caller {
+        session: &s.id,
+        caps: &s.caps,
+        writable: &s.writable,
+    }
+}
+
+#[cfg(any(feature = "input-hook", feature = "input-inject"))]
+fn hook_caller(s: &Session) -> crate::input_hook::Caller<'_> {
+    crate::input_hook::Caller {
+        session: &s.id,
+        caps: &s.caps,
+        writable: &s.writable,
+    }
+}
+
+/// Injection scope: a target approved for THIS session -> (native window id, size, screen origin when the window
+/// group knows the frame).
+#[cfg(feature = "input-inject")]
+#[allow(clippy::type_complexity)]
+fn inject_target(
+    sh: &Shared,
+    s: &Session,
+    t: &str,
+) -> Result<(String, [u32; 2], Option<[f64; 2]>), RpcError> {
+    let r = TargetRef(t.into());
+    if !s.approved.lock().unwrap().contains(&r) {
+        return Err(RpcError::new(
+            ErrorCode::NotAuthorized,
+            "inputinject.send",
+            "target not approved for this session",
+        )
+        .reason("targetNotApproved")
+        .next("targets.pick"));
+    }
+    let d = sh.hub.resolve(&s.id, &r)?;
+    #[allow(unused_mut)]
+    let mut origin = None;
+    #[cfg(feature = "window")]
+    if let Some(w) = &sh.desktop.windows
+        && let Ok(ws) = w.windows()
+    {
+        origin = ws
+            .iter()
+            .find(|w| w.id == d.id)
+            .map(|w| [w.frame[0], w.frame[1]]);
+    }
+    Ok((d.id, d.size, origin))
+}
+
+#[cfg(feature = "trajectory")]
+fn traj_caller(s: &Session) -> crate::trajectory::Caller<'_> {
+    crate::trajectory::Caller {
+        session: &s.id,
+        caps: &s.caps,
+        writable: &s.writable,
+    }
+}
+
+/// `dispatch` with the trajectory hooks around it. While no trajectory is active on the host (the default) this is
+/// one atomic load and a plain `dispatch`: nothing is cloned, recorded or written.
+#[cfg(feature = "trajectory")]
+#[allow(clippy::too_many_arguments)]
+fn traj_dispatch(
+    sh: &Arc<Shared>,
+    peer_info: &crate::peer::PeerInfo,
+    method: &str,
+    p: Value,
+    authed: &mut bool,
+    session: &mut Option<Arc<Session>>,
+    challenge: &mut Option<String>,
+    client_ver: &mut Option<(u32, u32)>,
+) -> Result<Value, RpcError> {
+    let watched = session
+        .clone()
+        .filter(|_| sh.traj.watching() && crate::trajectory::observed(method));
+    let Some(s) = watched else {
+        return dispatch(
+            sh, peer_info, method, p, authed, session, challenge, client_ver,
+        );
+    };
+    sh.traj.gate(&s.id, method)?;
+    let params = p.clone();
+    let res = dispatch(
+        sh, peer_info, method, p, authed, session, challenge, client_ver,
+    );
+    sh.traj.after(
+        &s.id,
+        method,
+        &params,
+        &res,
+        &TrajEnv {
+            sh: sh.as_ref(),
+            s: &s,
+        },
+    );
+    res
+}
+
+/// What the trajectory hook may look up about the calling session: element tokens, approvals, and the latest frame
+/// of one of ITS subscriptions (only when that subscription shows the given target).
+#[cfg(feature = "trajectory")]
+struct TrajEnv<'a> {
+    sh: &'a Shared,
+    s: &'a Session,
+}
+
+#[cfg(feature = "trajectory")]
+impl crate::trajectory::TurnEnv for TrajEnv<'_> {
+    fn element(&self, token: &str) -> Option<(String, monio_native_core::trajectory::ElementInfo)> {
+        #[cfg(feature = "ui-tree")]
+        {
+            let r = self.sh.snapshots.resolve(&self.s.id, token).ok()?;
+            Some((
+                r.target,
+                monio_native_core::trajectory::ElementInfo {
+                    role: r.element.role,
+                    label: r.element.label,
+                    secure: r.element.secure,
+                },
+            ))
+        }
+        #[cfg(not(feature = "ui-tree"))]
+        {
+            let _ = token;
+            None
+        }
+    }
+    fn approved(&self, target: &str) -> bool {
+        self.s
+            .approved
+            .lock()
+            .unwrap()
+            .contains(&TargetRef(target.into()))
+    }
+    fn can_screenshot(&self) -> bool {
+        self.s.caps.contains("screen.read")
+    }
+    fn frame(&self, sub: &str, target: &str) -> Option<(String, Arc<[u8]>)> {
+        if self.sh.hub.session_of(sub).as_deref() != Some(&self.s.id) {
+            return None;
+        }
+        let (meta, bytes) = self.sh.hub.subscription(sub)?.latest()?;
+        (meta.target.0 == target).then_some((meta.format, bytes))
+    }
+}
+
+/// `input.act`: one background action in ONE window approved for this session. Order of checks: capability, stop,
+/// op, element token (stale/unknown) or target, window approval, live window, secure field, parameters, provider.
+/// The provider refuses (never prompts) without Accessibility; `allowForeground` is honoured only together with the
+/// capability `input.control.foreground`.
+#[cfg(feature = "input-control")]
+fn input_act(
+    sh: &Arc<Shared>,
+    session: &Option<Arc<Session>>,
+    p: &Value,
+) -> Result<Value, RpcError> {
+    use monio_native_core::input::{
+        Action, ElementRef, MAX_INPUT_TEXT, MODIFIERS, OPS, secure_field,
+    };
+    let s = need_session(session)?;
+    require(&s, "input.control", "input.act")?;
+    let stopped = || {
+        RpcError::new(
+            ErrorCode::Stopped,
+            "input.act",
+            "session stopped; nothing dispatched",
+        )
+    };
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let bad = |m: &str| RpcError::new(ErrorCode::BadRequest, "input.act", m);
+    let op = param(p, "op")?.to_string();
+    if !OPS.contains(&op.as_str()) {
+        return Err(bad("op must be click|drag|scroll|type|key|set_value"));
+    }
+    let element = match p.get("elementToken").and_then(Value::as_str) {
+        Some(tok) => Some(sh.snapshots.resolve(&s.id, tok).map_err(|mut e| {
+            e.stage = "input.act".into();
+            e
+        })?),
+        None => None,
+    };
+    let target = match (&element, p.get("target").and_then(Value::as_str)) {
+        (Some(e), Some(t)) if t != e.target => {
+            return Err(RpcError::new(
+                ErrorCode::NotAuthorized,
+                "input.act",
+                "element does not belong to this window",
+            )
+            .reason("elementOutsideWindow"));
+        }
+        (Some(e), _) => TargetRef(e.target.clone()),
+        (None, Some(t)) => TargetRef(t.into()),
+        (None, None) => return Err(bad("target or elementToken is required")),
+    };
+    if !s.approved.lock().unwrap().contains(&target) {
+        return Err(RpcError::new(
+            ErrorCode::NotAuthorized,
+            "input.act",
+            "window not approved for this session",
+        )
+        .next("targets.pick"));
+    }
+    let d = sh.hub.resolve(&s.id, &target)?;
+    if element.as_ref().is_some_and(|e| e.element.secure)
+        && matches!(op.as_str(), "type" | "set_value")
+    {
+        return Err(secure_field());
+    }
+    let num = |k: &str| p.get(k).and_then(Value::as_f64);
+    let pt = |x: &str, y: &str| num(x).zip(num(y)).map(|(a, b)| [a, b]);
+    let text = |k: &str| -> Result<Option<String>, RpcError> {
+        match p.get(k).and_then(Value::as_str) {
+            Some(t) if t.chars().count() > MAX_INPUT_TEXT => Err(bad("text too long")),
+            t => Ok(t.map(String::from)),
+        }
+    };
+    let modifiers: Vec<String> = match p.get("modifiers") {
+        None => vec![],
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|_| bad("modifiers must be a string array"))?,
+    };
+    if modifiers.iter().any(|m| !MODIFIERS.contains(&m.as_str())) {
+        return Err(bad("modifiers: cmd|shift|alt|ctrl|fn"));
+    }
+    let a = Action {
+        op: op.clone(),
+        window_id: d.id.clone(),
+        element: element.as_ref().map(|e| ElementRef {
+            index: e.index,
+            max_depth: e.max_depth,
+            element: e.element.clone(),
+        }),
+        point: pt("x", "y"),
+        to: pt("toX", "toY"),
+        button: p
+            .get("button")
+            .and_then(Value::as_str)
+            .unwrap_or("left")
+            .to_string(),
+        count: p.get("count").and_then(Value::as_u64).unwrap_or(1) as u32,
+        text: text("text")?,
+        key: p.get("key").and_then(Value::as_str).map(String::from),
+        modifiers,
+        delta: [num("dx").unwrap_or(0.0), num("dy").unwrap_or(0.0)],
+        value: text("value")?,
+        foreground_allowed: p.get("allowForeground").and_then(Value::as_bool) == Some(true)
+            && s.caps.contains("input.control.foreground"),
+    };
+    if !matches!(a.button.as_str(), "left" | "right") || !(1..=2).contains(&a.count) {
+        return Err(bad("button left|right, count 1|2"));
+    }
+    match op.as_str() {
+        "type" if a.text.is_none() => return Err(bad("type needs text")),
+        "set_value" if a.value.is_none() || a.element.is_none() => {
+            return Err(bad("set_value needs elementToken and value"));
+        }
+        "key"
+            if a.key
+                .as_deref()
+                .is_none_or(|k| k.is_empty() || k.len() > 32) =>
+        {
+            return Err(bad("key needs a key name"));
+        }
+        _ => {}
+    }
+    let ip = sh.desktop.input.as_ref().ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::Unsupported,
+            "input.act",
+            "no input provider in this host",
+        )
+        .reason("backendUnavailable")
+    })?;
+    // Last checks before dispatch: stop wins, and the window must still be the approved one.
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    sh.hub.resolve(&s.id, &target)?;
+    #[cfg(feature = "cursor")]
+    {
+        let elem_pt = element.as_ref().and_then(|e| {
+            let f = e.element.frame;
+            (f[2] > 0.0 || f[3] > 0.0).then_some((f[0] + f[2] / 2.0, f[1] + f[3] / 2.0))
+        });
+        let win_origin = || -> Option<[f64; 2]> {
+            #[cfg(feature = "window")]
+            if let Some(w) = &sh.desktop.windows
+                && let Ok(ws) = w.windows()
+            {
+                return ws
+                    .iter()
+                    .find(|w| w.id == d.id)
+                    .map(|w| [w.frame[0], w.frame[1]]);
+            }
+            None
+        };
+        let origin = if elem_pt.is_none() || (a.point.is_some() && a.to.is_some()) {
+            win_origin()
+        } else {
+            None
+        };
+        let start_pt = elem_pt.or_else(|| {
+            a.point.map(|[rx, ry]| match origin {
+                Some([wx, wy]) => (wx + rx, wy + ry),
+                None => (rx, ry),
+            })
+        });
+        let to_pt = a.to.map(|[tx, ty]| match origin {
+            Some([wx, wy]) => (wx + tx, wy + ty),
+            None => (tx, ty),
+        });
+        if let Some((gx, gy)) = start_pt {
+            sh.cursor.auto_show_for_input(&s.id, &op, gx, gy, to_pt);
+        }
+    }
+    let del = ip.act(&a)?;
+    Ok(
+        json!({"op": op, "target": target.0, "elementToken": p.get("elementToken"),
+        "delivery": {"mode": del.mode, "effect": del.effect},
+        "provider": ip.name(), "simulated": ip.is_simulated()}),
+    )
 }
 
 #[cfg(test)]
@@ -1391,7 +3001,7 @@ mod tests {
     use super::*;
     #[test]
     fn oversize_reply_becomes_resource_limit_not_a_dropped_connection() {
-        let (mut a, mut b) = UnixStream::pair().unwrap();
+        let (mut a, mut b) = transport::test_pair().unwrap();
         let big = json!({"x": "y".repeat(MAX_FRAME)});
         assert!(reply(&mut a, &json!("1"), Ok(big)));
         let raw = wire::read_frame(&mut b).unwrap().unwrap();
@@ -1399,97 +3009,509 @@ mod tests {
         assert_eq!(v["error"]["data"]["code"], "resourceLimit");
         assert_eq!(v["id"], "1");
     }
-}
 
-#[cfg(test)]
-mod bind_private_tests {
-    use super::*;
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-    /// A 0700 directory under the test temp dir (TMPDIR), removed by the caller.
-    fn dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("bp-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        secure_dir(&d).unwrap();
-        d
-    }
-
+    #[cfg(all(windows, feature = "win-test-transport"))]
     #[test]
-    fn socket_is_private_and_listening_before_it_gets_its_public_name() {
-        let d = dir("order");
-        let (staging, public) = (d.join("host.tmp"), d.join("host.sock"));
-        let mut inode = 0;
-        let l = bind_private(&staging, &public, |p| {
-            assert!(
-                std::fs::symlink_metadata(&public).is_err(),
-                "published early"
-            );
-            let m = std::fs::symlink_metadata(p).unwrap();
-            assert!(m.file_type().is_socket());
-            assert_eq!(m.mode() & 0o777, 0o600);
-            UnixStream::connect(p).expect("already listening");
-            inode = m.ino();
-        })
+    fn windows_running_host_stops_when_accept_returns_connection_aborted() {
+        let rt = std::env::temp_dir().join(format!("monio-srv-ca-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&rt);
+        let h = start(
+            HostConfig {
+                runtime_dir: rt.clone(),
+                approve: Approve::All,
+                granted_capabilities: vec!["screen.read".into()],
+                token: None,
+                preauth_ms: 0,
+                lease_ms: 0,
+                session_policy: None,
+                require_challenge: true,
+                peer_requirement: None,
+            },
+            monio_native_core::capture::SyntheticProvider::lab(Duration::from_millis(5)),
+        )
         .unwrap();
-        let m = std::fs::symlink_metadata(&public).unwrap();
-        assert_eq!((m.ino(), m.mode() & 0o777), (inode, 0o600));
-        assert!(!staging.exists());
-        UnixStream::connect(&public).expect("reachable after rename");
-        drop(l);
-        let _ = std::fs::remove_dir_all(&d);
-    }
 
-    #[test]
-    fn a_stale_staging_socket_is_reclaimed() {
-        let d = dir("stale");
-        let (staging, public) = (d.join("host.tmp"), d.join("host.sock"));
-        drop(UnixListener::bind(&staging).unwrap()); // left by a host that died after bind
-        let l = bind_private(&staging, &public, |_| {}).unwrap();
-        assert!(!staging.exists());
-        drop(l);
-        let _ = std::fs::remove_dir_all(&d);
-    }
+        let mut c = monio_native_client::Client::connect(&rt, "srv-ca").unwrap();
+        c.open_session().unwrap();
+        assert!(rt.join("host.endpoint").exists());
+        assert!(rt.join("host.token").exists());
 
-    #[test]
-    fn an_occupied_public_name_is_refused_and_left_alone_with_staging_removed() {
-        let d = dir("occupied");
-        let (staging, public) = (d.join("host.tmp"), d.join("host.sock"));
-        // A dangling symlink: bind refused it before the change, so it must still be refused.
-        std::os::unix::fs::symlink(d.join("nowhere"), &public).unwrap();
-        let e = bind_private(&staging, &public, |_| {}).unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
-        assert!(!staging.exists(), "staging removed after a refusal");
-        assert!(public.is_symlink(), "occupied name untouched");
-        let _ = std::fs::remove_dir_all(&d);
-    }
+        let core_ref = match &h._lock.0 {
+            transport::LockKind::Win(w) => w.pool_lock.as_ref().unwrap().core().clone(),
+            _ => unreachable!(),
+        };
+        // Trigger ConnectionAborted in accept() while RunningHost is still held.
+        core_ref.set_test_panic_while_running(true);
 
-    #[test]
-    fn a_link_at_the_staging_name_is_removed_without_touching_its_target() {
-        let d = dir("link");
-        let (staging, public) = (d.join("host.tmp"), d.join("host.sock"));
-        let target = d.join("victim");
-        std::fs::write(&target, b"keep").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::os::unix::fs::symlink(&target, &staging).unwrap();
-        let l = bind_private(&staging, &public, |_| {}).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
-        assert_eq!(std::fs::metadata(&target).unwrap().mode() & 0o777, 0o644);
-        assert_eq!(
-            std::fs::symlink_metadata(&public).unwrap().mode() & 0o777,
-            0o600
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while (rt.join("host.endpoint").exists() || rt.join("host.token").exists())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !rt.join("host.endpoint").exists(),
+            "host.endpoint must be removed when accept returns ConnectionAborted"
         );
-        drop(l);
-        let _ = std::fs::remove_dir_all(&d);
+        assert!(
+            !rt.join("host.token").exists(),
+            "host.token must be removed when accept returns ConnectionAborted"
+        );
+        assert!(c.targets().is_err(), "active client stream must close");
+        assert_eq!(core_ref.open_handle_count(), 48);
+
+        h.shutdown();
+        assert_eq!(core_ref.open_handle_count(), 0);
+        let _ = std::fs::remove_dir_all(&rt);
     }
 
+    #[cfg(all(windows, feature = "win-test-transport"))]
     #[test]
-    fn a_directory_at_the_staging_name_refuses_the_start_and_is_kept() {
-        let d = dir("dirstage");
-        let (staging, public) = (d.join("host.tmp"), d.join("host.sock"));
-        std::fs::create_dir(&staging).unwrap();
-        assert!(bind_private(&staging, &public, |_| {}).is_err());
-        assert!(staging.is_dir(), "the directory is not removed");
-        assert!(!public.exists());
-        let _ = std::fs::remove_dir_all(&d);
+    fn windows_running_host_shutdown_is_bounded_when_pool_thread_stalls() {
+        let rt = std::env::temp_dir().join(format!("monio-srv-stall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&rt);
+        let mut h = start(
+            HostConfig {
+                runtime_dir: rt.clone(),
+                approve: Approve::All,
+                granted_capabilities: vec!["screen.read".into()],
+                token: None,
+                preauth_ms: 0,
+                lease_ms: 0,
+                session_policy: None,
+                require_challenge: true,
+                peer_requirement: None,
+            },
+            monio_native_core::capture::SyntheticProvider::lab(Duration::from_millis(5)),
+        )
+        .unwrap();
+
+        let (stall_tx, stall_rx) = std::sync::mpsc::channel();
+        let core_ref = match &mut h._lock.0 {
+            transport::LockKind::Win(w) => {
+                let pl = w.pool_lock.as_mut().unwrap();
+                pl.set_join_timeout(Duration::from_millis(150));
+                pl.core().set_test_stall_before_park_rx(stall_rx);
+                pl.core().clone()
+            }
+            _ => unreachable!(),
+        };
+
+        let t0 = std::time::Instant::now();
+        h.shutdown();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "RunningHost::shutdown hung for {:?}",
+            t0.elapsed()
+        );
+        assert!(!rt.join("host.endpoint").exists());
+        assert!(!rt.join("host.token").exists());
+        assert!(core_ref.test_join_timed_out());
+        assert_eq!(core_ref.open_handle_count(), 48);
+
+        // Lock file must still be held (second host start in same dir fails with AddrInUse).
+        let err = start(
+            HostConfig {
+                runtime_dir: rt.clone(),
+                approve: Approve::None,
+                granted_capabilities: vec![],
+                token: None,
+                preauth_ms: 0,
+                lease_ms: 0,
+                session_policy: None,
+                require_challenge: false,
+                peer_requirement: None,
+            },
+            monio_native_core::capture::SyntheticProvider::lab(Duration::from_millis(5)),
+        )
+        .err()
+        .expect("host.lock must remain locked while pool thread is wedged");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+
+        let _ = stall_tx.send(());
+    }
+
+    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[ignore = "child-process helper invoked by windows_t_shut_5_real_start_token_fail_and_second_process_race"]
+    #[test]
+    fn windows_t_shut_5_squatter_helper() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+        };
+        use windows::Win32::System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+            PIPE_WAIT,
+        };
+        use windows::core::PCWSTR;
+
+        let try_create = |pipe_name: &str, first: bool| -> bool {
+            let w: Vec<u16> = OsStr::new(pipe_name).encode_wide().chain(Some(0)).collect();
+            let mut mode = FILE_FLAG_OVERLAPPED | PIPE_ACCESS_DUPLEX;
+            if first {
+                mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+            }
+            let h = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(w.as_ptr()),
+                    mode,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    48,
+                    64 * 1024,
+                    64 * 1024,
+                    0,
+                    None,
+                )
+            };
+            if h == INVALID_HANDLE_VALUE {
+                false
+            } else {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                true
+            }
+        };
+
+        let ep = PathBuf::from(std::env::var("MONIO_TSHUT5_EP").unwrap());
+        let ready = PathBuf::from(std::env::var("MONIO_TSHUT5_READY").unwrap());
+        let stop = PathBuf::from(std::env::var("MONIO_TSHUT5_STOP").unwrap());
+        let out = std::env::var("MONIO_TSHUT5_OUT").unwrap();
+        std::fs::write(&ready, b"ready").unwrap();
+
+        let mut attempts = 0u64;
+        let mut violations = 0u64;
+        while !stop.exists() {
+            let Ok(raw) = std::fs::read(&ep) else {
+                std::thread::yield_now();
+                continue;
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+                continue;
+            };
+            let Some(pipe_name) = v.get("pipe").and_then(|p| p.as_str()) else {
+                continue;
+            };
+            let a_ok = try_create(pipe_name, true);
+            let b_ok = try_create(pipe_name, false);
+            if std::fs::read(&ep).ok().as_deref() == Some(raw.as_slice()) {
+                attempts += 1;
+                if a_ok || b_ok {
+                    violations += 1;
+                }
+            }
+        }
+        std::fs::write(&out, format!("{attempts} {violations}")).unwrap();
+    }
+
+    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[test]
+    fn windows_t_shut_5_real_start_token_fail_and_second_process_race() {
+        let w = std::env::temp_dir().join(format!("monio-srv-tshut5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&w);
+        let rt = w.join("rt");
+        std::fs::create_dir_all(rt.join("host.token.tmp")).unwrap();
+
+        let ep = rt.join("host.endpoint");
+        let ready = w.join("ready.flag");
+        let stop = w.join("stop.flag");
+        let out = w.join("out.txt");
+
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "server::tests::windows_t_shut_5_squatter_helper",
+                "--nocapture",
+            ])
+            .env("MONIO_TSHUT5_EP", &ep)
+            .env("MONIO_TSHUT5_READY", &ready)
+            .env("MONIO_TSHUT5_STOP", &stop)
+            .env("MONIO_TSHUT5_OUT", &out)
+            .spawn()
+            .unwrap();
+
+        let dl = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && std::time::Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "tshut5 squatter helper ready timeout");
+
+        // Hold host.endpoint published for 250 ms before write_token_file fails, across 3 rounds,
+        // so the second process reliably hammers (a) FIRST_PIPE_INSTANCE and (b) ordinary 48.
+        crate::transport::windows_wire::set_test_pre_token_pause_ms(250);
+        for _ in 0..3 {
+            let err = start(
+                HostConfig {
+                    runtime_dir: rt.clone(),
+                    approve: Approve::All,
+                    granted_capabilities: vec!["screen.read".into()],
+                    token: None,
+                    preauth_ms: 0,
+                    lease_ms: 0,
+                    session_policy: None,
+                    require_challenge: true,
+                    peer_requirement: None,
+                },
+                monio_native_core::capture::SyntheticProvider::lab(Duration::from_millis(5)),
+            )
+            .err()
+            .expect("start() must fail when host.token.tmp is blocked");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(!ep.exists());
+            assert!(!rt.join("host.token").exists());
+        }
+        crate::transport::windows_wire::set_test_pre_token_pause_ms(0);
+
+        std::fs::write(&stop, b"stop").unwrap();
+        assert!(child.wait().unwrap().success());
+        let txt = std::fs::read_to_string(&out).unwrap();
+        let nums: Vec<u64> = txt.split_whitespace().map(|s| s.parse().unwrap()).collect();
+        println!(
+            "T-SHUT-5(server): attempts={} violations={}",
+            nums[0], nums[1]
+        );
+        assert!(
+            nums[0] >= 20,
+            "T-SHUT-5 squatter must observe >= 20 real races while host.endpoint existed, got {}",
+            nums[0]
+        );
+        assert_eq!(
+            nums[1], 0,
+            "T-SHUT-5 squatter succeeded while host.endpoint existed"
+        );
+
+        std::fs::remove_dir(rt.join("host.token.tmp")).unwrap();
+        let h = start(
+            HostConfig {
+                runtime_dir: rt.clone(),
+                approve: Approve::All,
+                granted_capabilities: vec!["screen.read".into()],
+                token: None,
+                preauth_ms: 0,
+                lease_ms: 0,
+                session_policy: None,
+                require_challenge: true,
+                peer_requirement: None,
+            },
+            monio_native_core::capture::SyntheticProvider::lab(Duration::from_millis(5)),
+        )
+        .unwrap();
+        assert!(monio_native_client::Client::connect(&rt, "tshut5-ok").is_ok());
+        h.shutdown();
+        let _ = std::fs::remove_dir_all(&w);
+    }
+
+    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[test]
+    fn windows_g1_data_channel_refused_and_tickets_stay_empty_and_nc() {
+        let rt = std::env::temp_dir().join(format!("monio-srv-g1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&rt);
+        let h = start(
+            HostConfig {
+                runtime_dir: rt.clone(),
+                approve: Approve::All,
+                granted_capabilities: vec!["screen.read".into(), "audio.system".into()],
+                token: None,
+                preauth_ms: 0,
+                lease_ms: 0,
+                session_policy: None,
+                require_challenge: true,
+                peer_requirement: None,
+            },
+            monio_native_core::capture::SyntheticProvider::lab(Duration::from_millis(5)),
+        )
+        .unwrap();
+
+        let mut c = monio_native_client::Client::connect(&rt, "g1-check").unwrap();
+        c.open_session_with(&[
+            "metadata.list",
+            "target.select",
+            "screen.read",
+            "audio.system",
+        ])
+        .unwrap();
+        let t = c.targets().unwrap().remove(0).target;
+        c.pick(&t).unwrap();
+        let sub = c.subscribe(&t, 30).unwrap();
+        let asub = c.call("audio.subscribe", json!({})).unwrap()["subscription"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 1) G-1 positive: both ticket issuance methods & attach fail Unsupported, tickets table empty.
+        let e_cap = c
+            .call("capture.dataChannel", json!({"subscription": sub}))
+            .unwrap_err();
+        assert!(matches!(
+            e_cap,
+            monio_native_client::ClientError::Rpc(ref r) if r.code == ErrorCode::Unsupported
+        ));
+        let e_aud = c
+            .call("audio.dataChannel", json!({"subscription": asub}))
+            .unwrap_err();
+        assert!(matches!(
+            e_aud,
+            monio_native_client::ClientError::Rpc(ref r) if r.code == ErrorCode::Unsupported
+        ));
+        assert!(
+            h.shared.tickets.lock().unwrap().is_empty(),
+            "tickets table must remain empty when G-1 refuses data channels"
+        );
+        let e_att = monio_native_client::DataChannel::attach(&rt.join("host.sock"), "forged", 1024)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            e_att,
+            monio_native_client::ClientError::Rpc(ref r) if r.code == ErrorCode::Unsupported
+        ));
+
+        // 2) Negative control (G-1c): bypassing the refusal gate mints tickets and attaches.
+        h.shared
+            .test_bypass_data_gate_nc
+            .store(true, Ordering::SeqCst);
+        let t1 = c
+            .call("capture.dataChannel", json!({"subscription": sub}))
+            .unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(h.shared.tickets.lock().unwrap().len(), 1);
+        let _t2 = c
+            .call("audio.dataChannel", json!({"subscription": asub}))
+            .unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(h.shared.tickets.lock().unwrap().len(), 2);
+        assert!(
+            monio_native_client::DataChannel::attach(&rt.join("host.sock"), &t1, 64 * 1024 * 1024)
+                .is_ok(),
+            "G-1c negative control must observe attach succeeding when gate is bypassed"
+        );
+
+        h.shutdown();
+        let _ = std::fs::remove_dir_all(&rt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_transient_connection_aborted_does_not_stop_host() {
+        let rt = std::env::temp_dir().join(format!("m-ca-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&rt);
+        let (socket, mut lock) = transport::prepare_endpoint(&rt).unwrap();
+        let token = "t".repeat(40);
+        let token_path = rt.join("host.token");
+        let listener = transport::bind_listener(&mut lock, &socket).unwrap();
+        transport::write_token_file(&rt, &token_path, &token).unwrap();
+
+        let hub = Hub::new(monio_native_core::capture::SyntheticProvider::lab(
+            Duration::from_millis(5),
+        ));
+        let shared = Arc::new(Shared {
+            streams: Mutex::new(HashMap::new()),
+            next_conn: AtomicU64::new(1),
+            hub: hub.clone(),
+            token,
+            approve: Approve::All,
+            host_caps: vec!["screen.read".into()],
+            policy: None,
+            deadlines: Mutex::new(Vec::new()),
+            tickets: Mutex::new(HashMap::new()),
+            require_challenge: true,
+            peer_requirement: None,
+            lease: Duration::from_secs(60),
+            preauth: Duration::from_secs(10),
+            sessions: Mutex::new(HashMap::new()),
+            probe: Box::new(SyntheticProbe {
+                granted: vec!["screen.read".into()],
+            }),
+            conns: AtomicU64::new(0),
+            counters: Mutex::new(HashMap::new()),
+            desktop: DesktopBackends::default(),
+            #[cfg(feature = "ui-tree")]
+            snapshots: monio_native_core::uitree::SnapshotStore::with_prefix(&hub.host_epoch),
+            #[cfg(feature = "display")]
+            display: crate::display::DisplayHost::new(None),
+            #[cfg(feature = "record")]
+            record: crate::record::RecordHost::new(None),
+            #[cfg(feature = "trajectory")]
+            traj: crate::trajectory::TrajHost::new(None),
+            #[cfg(feature = "record")]
+            minted_recordings: Mutex::new(HashSet::new()),
+            #[cfg(any(feature = "input-hook", feature = "input-inject"))]
+            hook: crate::input_hook::InputHookHost::new(None),
+            #[cfg(feature = "cursor")]
+            cursor: crate::cursor::CursorHost::new(None),
+            #[cfg(feature = "encode")]
+            encode: crate::encode::EncodeHost::new(None),
+            #[cfg(feature = "scroll-capture")]
+            scroll_capture: crate::scroll_capture::ScrollCaptureHost::new(None),
+            #[cfg(feature = "obs")]
+            obs: crate::obs::ObsHost::new(false),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<Stream>>();
+        let tx_real = tx.clone();
+        let stop_fwd = stop.clone();
+        std::thread::spawn(move || {
+            for item in listener.incoming() {
+                if stop_fwd.load(Ordering::SeqCst) {
+                    break;
+                }
+                if tx_real.send(item).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let sh_acc = shared.clone();
+        let stop_acc = stop.clone();
+        let sock_acc = socket.clone();
+        let tok_acc = token_path.clone();
+        let accept_th = std::thread::spawn(move || {
+            accept_loop(rx.into_iter(), sh_acc, stop_acc, sock_acc, tok_acc);
+        });
+        let host = RunningHost {
+            socket,
+            token_path,
+            hub,
+            shared,
+            stop,
+            thread: Some(accept_th),
+            _lock: lock,
+        };
+
+        let mut c1 = monio_native_client::Client::connect(&rt, "unix-before").unwrap();
+        c1.open_session().unwrap();
+
+        // Inject a transient ECONNABORTED into Unix accept_loop.
+        tx.send(Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "injected transient ECONNABORTED",
+        )))
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Existing client, socket/token files, and new connections MUST all continue working!
+        assert!(
+            host.socket.exists(),
+            "Unix socket must remain after ECONNABORTED"
+        );
+        assert!(
+            host.token_path.exists(),
+            "Unix token must remain after ECONNABORTED"
+        );
+        assert!(c1.targets().is_ok(), "existing client must remain alive");
+        let mut c2 = monio_native_client::Client::connect(&rt, "unix-after").unwrap();
+        c2.open_session().unwrap();
+        assert_eq!(c2.targets().unwrap().len(), 3);
+
+        drop(tx);
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&rt);
     }
 }

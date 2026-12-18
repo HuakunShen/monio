@@ -104,8 +104,8 @@ fn def_stop_3_client_stop_is_not_queued_behind_a_blocked_read() {
     c.next_frame(&sub, 2000).unwrap();
     // Pipeline a long read and then a stop on the same connection through the raw wire.
     let tok = std::fs::read_to_string(d.join("host.token")).unwrap();
-    let mut raw = std::os::unix::net::UnixStream::connect(d.join("host.sock")).unwrap();
-    let send = |raw: &mut std::os::unix::net::UnixStream, v: serde_json::Value| {
+    let mut raw = raw_conn(&d);
+    let send = |raw: &mut monio_native_host::transport::Stream, v: serde_json::Value| {
         write_frame(raw, v.to_string().as_bytes()).unwrap()
     };
     send(
@@ -268,7 +268,7 @@ fn def_conn_8_preauth_deadline_health_and_limits() {
     let h = start(cf, lab()).unwrap();
     // A client that sends one byte and stalls is cut off by the total deadline.
     use std::io::{Read, Write};
-    let mut raw = std::os::unix::net::UnixStream::connect(d.join("host.sock")).unwrap();
+    let mut raw = raw_conn(&d);
     raw.write_all(&[0]).unwrap();
     let _ = raw.set_read_timeout(Some(Duration::from_secs(3))); // may be EINVAL once the peer closed
     let t0 = Instant::now();
@@ -353,13 +353,16 @@ fn def_auth_1_token_over_fd_means_no_token_file_and_client_checks_the_endpoint()
         ErrorCode::NotAuthorized
     );
     // The client refuses a loosely-permissioned runtime dir (an impostor could own the path).
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let e = Client::connect_with(&sock, &"t".repeat(64), "x", 0)
-        .err()
-        .unwrap();
-    assert!(matches!(e, ClientError::Protocol(m) if m.contains("untrusted")));
-    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = Client::connect_with(&sock, &"t".repeat(64), "x", 0)
+            .err()
+            .unwrap();
+        assert!(matches!(e, ClientError::Protocol(m) if m.contains("untrusted")));
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     drop(h);
 }
 
@@ -620,11 +623,11 @@ fn session_policy_can_only_narrow_and_panics_fail_closed() {
 
 use monio_native_core::protocol::proof;
 
-fn raw_conn(d: &std::path::Path) -> std::os::unix::net::UnixStream {
-    std::os::unix::net::UnixStream::connect(d.join("host.sock")).unwrap()
+fn raw_conn(d: &std::path::Path) -> monio_native_host::transport::Stream {
+    monio_native_host::transport::connect_raw(d).unwrap()
 }
 fn rpc(
-    s: &mut std::os::unix::net::UnixStream,
+    s: &mut monio_native_host::transport::Stream,
     id: u32,
     m: &str,
     p: serde_json::Value,
@@ -713,6 +716,7 @@ fn challenge_handshake_authenticates_both_ways_and_is_single_use() {
     assert_ne!(hp, proof(&token, "client", &["bb", &sn, epoch]));
 }
 
+#[cfg(unix)]
 #[test]
 fn many_short_connections_do_not_pin_file_descriptors() {
     // DEF-conn-9: the pre-auth watcher forgets finished connections (no per-connection sleeper holding a dup'd fd).
@@ -832,8 +836,8 @@ fn data_channel_closes_with_the_session_and_stalled_reader_does_not_block_stop()
     let tk = c2
         .call("capture.dataChannel", json!({"subscription": sub2}))
         .unwrap();
-    let mut raw = std::os::unix::net::UnixStream::connect(d.join("host.sock")).unwrap();
-    let send = |s: &mut std::os::unix::net::UnixStream, v: serde_json::Value| {
+    let mut raw = raw_conn(&d);
+    let send = |s: &mut monio_native_host::transport::Stream, v: serde_json::Value| {
         monio_native_core::wire::write_frame(s, &serde_json::to_vec(&v).unwrap()).unwrap()
     };
     send(
@@ -892,14 +896,18 @@ fn data_channel_respects_max_age_and_unsubscribe() {
 #[test]
 fn data_channel_fds_are_released_per_connection_and_capped() {
     let (_h, _d, mut c, sub) = big_setup("dc-leak", 1024);
+    #[cfg(unix)]
     let base = std::fs::read_dir("/dev/fd").map(|r| r.count()).unwrap_or(0);
     for _ in 0..30 {
         let mut ch = c.data_channel(&sub).unwrap();
         assert!(ch.next(2000, None, false).is_ok());
     } // each dropped here: the host must forget its clone, not keep it until session stop
-    std::thread::sleep(Duration::from_millis(400));
-    let after = std::fs::read_dir("/dev/fd").map(|r| r.count()).unwrap_or(0);
-    assert!(after <= base + 6, "fds grew from {base} to {after}");
+    #[cfg(unix)]
+    {
+        std::thread::sleep(Duration::from_millis(400));
+        let after = std::fs::read_dir("/dev/fd").map(|r| r.count()).unwrap_or(0);
+        assert!(after <= base + 6, "fds grew from {base} to {after}");
+    }
     // At most 4 open at once per session.
     let open: Vec<_> = (0..4).map(|_| c.data_channel(&sub).unwrap()).collect();
     assert!(

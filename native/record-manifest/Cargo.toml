@@ -1,0 +1,11 @@
+[package]
+name = "monio-record-manifest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Recording manifest v1 (manifest.json): types, tolerant decode, validation. No dependency on monio core."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

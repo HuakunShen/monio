@@ -23,6 +23,10 @@ pub enum ErrorCode {
     BadRequest,
     NotFound,
     Stopped,
+    /// The call is valid but not in the current state (e.g. `record.pause` while finalizing; reason `wrongState`).
+    Conflict,
+    /// The host or one of its providers failed (e.g. a recorder that could not finalize; see `reason`).
+    Internal,
 }
 
 /// Structured error: code, stage, retryable, nextAction, correlationId, effect.
@@ -38,6 +42,10 @@ pub struct RpcError {
     pub correlation_id: String,
     /// "none" when nothing was dispatched; "unknown" after an ambiguous write.
     pub effect: String,
+    /// Additive refinement of `code` (the code set stays closed), e.g. `notCompiledIn`, `backendUnavailable`
+    /// (on `unsupported`), `staleElementToken` (on `staleTarget`), `unknownElementToken` (on `notFound`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl RpcError {
@@ -50,7 +58,12 @@ impl RpcError {
             next_action: None,
             correlation_id: crate::protocol::random_hex(6),
             effect: "none".into(),
+            reason: None,
         }
+    }
+    pub fn reason(mut self, r: &str) -> Self {
+        self.reason = Some(r.into());
+        self
     }
     pub fn retryable(mut self) -> Self {
         self.retryable = true;
@@ -67,5 +80,39 @@ impl RpcError {
     /// JSON-RPC error object. Messages never contain window titles or other principals' data.
     pub fn to_json(&self) -> Value {
         json!({"code": -32000, "message": self.message, "data": self})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wire strings of the codes added for the record group (R2): additive, camelCase like the rest.
+    #[test]
+    fn record_codes_have_camel_case_wire_strings() {
+        assert_eq!(
+            serde_json::to_value(ErrorCode::Conflict).unwrap(),
+            json!("conflict")
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorCode::Internal).unwrap(),
+            json!("internal")
+        );
+        let e = RpcError::new(ErrorCode::Conflict, "record.pause", "x").reason("wrongState");
+        let back: RpcError = serde_json::from_value(e.to_json()["data"].clone()).unwrap();
+        assert_eq!(back.code, ErrorCode::Conflict);
+        assert_eq!(back.reason.as_deref(), Some("wrongState"));
+    }
+
+    #[test]
+    fn existing_codes_are_unchanged() {
+        assert_eq!(
+            serde_json::to_value(ErrorCode::NotAuthorized).unwrap(),
+            json!("notAuthorized")
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorCode::Stopped).unwrap(),
+            json!("stopped")
+        );
     }
 }

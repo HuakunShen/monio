@@ -11,10 +11,35 @@
 #[cfg(feature = "audio")]
 pub mod audio;
 pub mod capture;
+#[cfg(feature = "cursor")]
+pub mod cursor;
+#[cfg(feature = "display")]
+pub mod display;
+#[cfg(feature = "encode")]
+pub mod encode;
 pub mod error;
+#[cfg(feature = "input-control")]
+pub mod input;
+#[cfg(any(feature = "input-hook", feature = "input-inject"))]
+pub mod inputhook;
+#[cfg(feature = "menu")]
+pub mod menu;
 pub mod permissions;
+pub mod permissions_guide;
 pub mod protocol;
 pub mod queue;
+#[cfg(feature = "record")]
+pub mod record;
+pub mod registry;
+pub mod script;
+#[cfg(feature = "scroll-capture")]
+pub mod scroll_capture;
+#[cfg(feature = "trajectory")]
+pub mod trajectory;
+#[cfg(feature = "ui-tree")]
+pub mod uitree;
+#[cfg(feature = "window")]
+pub mod window;
 pub mod wire;
 
 pub use error::{ErrorCode, RpcError};

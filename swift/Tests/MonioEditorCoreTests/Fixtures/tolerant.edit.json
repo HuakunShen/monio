@@ -1,0 +1,13 @@
+{
+  "schema": "monio.edit",
+  "version": 1,
+  "recordingId": "rec9",
+  "recordingPath": "rec9.rec",
+  "futureTopLevelKey": {"anything": [1, 2, 3]},
+  "ops": [
+    {"kind": "trim", "in": 0.5, "out": 5, "extraKey": true},
+    {"kind": "wipe", "direction": "left", "nested": {"a": [1, 2]}},
+    {"kind": "speed", "start": "not a number"},
+    {"kind": "audio", "track": "mic"}
+  ]
+}

@@ -1,5 +1,6 @@
 //! Per-session approval through an external approver program (DEF-authz-2b). The approvers here are shell
 //! scripts; the real UI approver is the Swift `monio-approver`. Provider is SIMULATED.
+#![cfg(unix)]
 use monio_native_client::Client;
 use monio_native_core::capture::SyntheticProvider;
 use monio_native_host::approval::{command_policy, sanitize_label};

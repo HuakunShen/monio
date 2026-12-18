@@ -4,10 +4,10 @@
 # process that runs this (never prompts). Only the repo's own fixture windows are approved.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/Volumes/Portable2TB/build/monio-native-target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-native-target}"
 FIXTURE_APP="${FIXTURE_APP:-monio-fixture-window}"
-SB=/Volumes/Portable2TB/build/monio-swift/debug
-(cd "$ROOT/swift" && swift build --scratch-path /Volumes/Portable2TB/build/monio-swift 2>&1 | tail -1)
+SB=${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-swift/debug
+(cd "$ROOT/swift" && swift build --scratch-path ${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-swift 2>&1 | tail -1)
 (cd "$ROOT/native" && cargo build -q -p monio-native-host)
 WORK="$(mktemp -d "${TMPDIR:?set TMPDIR to a short private dir on the data volume}/rce.XXXXXX")"
 trap 'kill ${FX:-0} ${HP:-0} 2>/dev/null || true; rm -rf "$WORK"' EXIT

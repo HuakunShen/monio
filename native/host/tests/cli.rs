@@ -1,4 +1,9 @@
 //! The real `monio-host` binary: `--token-fd` (DEF-fd-1). Results: SIMULATED provider, real CLI path.
+#![cfg(unix)]
+#[path = "hostguard/mod.rs"]
+mod hostguard;
+#[allow(unused_imports)]
+use hostguard::*;
 use monio_native_client::Client;
 use std::io::Write;
 use std::os::fd::FromRawFd;
@@ -18,7 +23,7 @@ fn pipe() -> (i32, i32) {
     }
     (fds[0], fds[1])
 }
-fn spawn(dir: &std::path::Path, read_fd: i32, extra: &[&str]) -> std::process::Child {
+fn spawn(dir: &std::path::Path, read_fd: i32, extra: &[&str]) -> HostChild {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_monio-host"));
     cmd.args([
         "--runtime-dir",
@@ -44,7 +49,7 @@ fn spawn(dir: &std::path::Path, read_fd: i32, extra: &[&str]) -> std::process::C
             Ok(())
         });
     }
-    cmd.spawn().unwrap()
+    cmd.spawn_host().unwrap()
 }
 fn tmpdir(tag: &str) -> std::path::PathBuf {
     let d = std::path::PathBuf::from(std::env::var("TMPDIR").unwrap_or("/tmp".into()))
@@ -133,7 +138,7 @@ fn weak_or_malformed_peer_requirement_is_refused_at_startup() {
         .args(extra)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-        c.spawn().unwrap()
+        c.spawn_host().unwrap()
     };
     // unanchored: exit 2 with a hint
     let out = run("identifier \"x\"", &[]).wait_with_output().unwrap();
@@ -199,7 +204,7 @@ fn monio_cli_reads_a_running_host() {
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_host()
         .unwrap();
     {
         use std::io::{BufRead, BufReader};

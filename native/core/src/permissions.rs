@@ -13,10 +13,26 @@ pub const CAPABILITIES: &[&str] = &[
     "input.observe",
     "input.grab",
     "input.control",
+    "input.control.foreground",
     "ui.read",
     "ui.act",
+    "window.list",
     "window.manage",
+    "trajectory.record",
     "artifact.export",
+    // Groups input-hook / input-inject (G14): global hook and injection. Never implied by input.control or screen.*.
+    "input.hook.listen",
+    "input.hook.listen.keys",
+    "input.hook.grab",
+    "input.inject",
+    "input.inject.keys",
+    "screen.display.read",
+    "menu.read",
+    "menu.invoke",
+    "stream.encode",
+    "screen.scroll",
+    "obs.publish",
+    "cursor.control",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

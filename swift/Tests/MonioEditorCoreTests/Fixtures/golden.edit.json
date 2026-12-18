@@ -1,0 +1,143 @@
+{
+  "ops" : [
+    {
+      "in" : 1,
+      "kind" : "trim",
+      "out" : 9
+    },
+    {
+      "end" : 3,
+      "kind" : "cut",
+      "start" : 2
+    },
+    {
+      "end" : 6,
+      "factor" : 2,
+      "kind" : "speed",
+      "start" : 4
+    },
+    {
+      "h" : 0.5,
+      "kind" : "crop",
+      "w" : 0.5,
+      "x" : 0.1,
+      "y" : 0.1
+    },
+    {
+      "keyframes" : [
+        {
+          "cx" : 0.5,
+          "cy" : 0.5,
+          "easing" : "linear",
+          "scale" : 1,
+          "time" : 1
+        },
+        {
+          "cx" : 0.25,
+          "cy" : 0.75,
+          "easing" : "easeInOut",
+          "scale" : 2.5,
+          "time" : 3
+        }
+      ],
+      "kind" : "zoomPan"
+    },
+    {
+      "color" : {
+        "a" : 1,
+        "b" : 0,
+        "g" : 0,
+        "r" : 1
+      },
+      "end" : 2,
+      "filled" : true,
+      "h" : 0.2,
+      "kind" : "annotation",
+      "lineWidth" : 0.005,
+      "shape" : "rect",
+      "start" : 1,
+      "text" : "",
+      "w" : 0.2,
+      "x" : 0.1,
+      "x2" : 0,
+      "y" : 0.1,
+      "y2" : 0
+    },
+    {
+      "color" : {
+        "a" : 1,
+        "b" : 0,
+        "g" : 0,
+        "r" : 1
+      },
+      "end" : 3,
+      "filled" : false,
+      "h" : 0,
+      "kind" : "annotation",
+      "lineWidth" : 0.005,
+      "shape" : "arrow",
+      "start" : 2,
+      "text" : "",
+      "w" : 0,
+      "x" : 0.1,
+      "x2" : 0.5,
+      "y" : 0.1,
+      "y2" : 0.5
+    },
+    {
+      "color" : {
+        "a" : 1,
+        "b" : 0,
+        "g" : 0,
+        "r" : 1
+      },
+      "end" : 4,
+      "filled" : false,
+      "h" : 0.05,
+      "kind" : "annotation",
+      "lineWidth" : 0.005,
+      "shape" : "text",
+      "start" : 3,
+      "text" : "hello",
+      "w" : 0,
+      "x" : 0.3,
+      "x2" : 0,
+      "y" : 0.3,
+      "y2" : 0
+    },
+    {
+      "gain" : 0.5,
+      "kind" : "audio",
+      "muted" : false,
+      "track" : "mic"
+    },
+    {
+      "gain" : 1,
+      "kind" : "audio",
+      "muted" : true,
+      "track" : "system-audio"
+    }
+  ],
+  "recordingId" : "rec1",
+  "recordingPath" : "takes\/rec1.rec",
+  "render" : {
+    "background" : {
+      "a" : 1,
+      "b" : 0.2,
+      "g" : 0.1,
+      "r" : 0.1
+    },
+    "cornerRadius" : 12,
+    "fps" : 30,
+    "height" : 720,
+    "padding" : 24,
+    "shadow" : {
+      "offsetY" : 6,
+      "opacity" : 0.4,
+      "radius" : 16
+    },
+    "width" : 1280
+  },
+  "schema" : "monio.edit",
+  "version" : 1
+}

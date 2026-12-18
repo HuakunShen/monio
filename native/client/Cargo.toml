@@ -7,9 +7,31 @@ publish.workspace = true
 description = "Monio native host Rust client (local IPC)"
 
 [features]
-default = ["mcp"]
+default = ["mcp", "window", "ui-tree", "input-control"]
 # Native MCP server (`monio mcp`) on the official rmcp SDK. Pulls tokio/axum; build with --no-default-features for the small CLI.
 mcp = ["dep:rmcp", "dep:tokio", "dep:axum", "dep:http-body-util", "dep:schemars", "dep:getrandom"]
+# MCP tool groups (registry ids). A tool exists only when `mcp` AND its group feature are on (design 19, section 5.3).
+window = []
+ui-tree = []
+input-control = []
+# MCP tools of groups `record` and `trajectory`: compiled but off by default; their handlers answer a typed
+# notCompiledIn refusal until the host serves the group (slice R2).
+record = []
+# MCP tools of group `display` (monio_list_displays, monio_screenshot_display): off unless named in --tools.
+display = []
+trajectory = []
+# G14 client methods (embedder-only RPC; there are NO MCP tools for these groups, in any build).
+input-hook = []
+input-inject = []
+# G6/G8/G16/G17/OBS opt-in client/MCP groups (all off by default).
+menu = []
+cursor = []
+encode = []
+scroll-capture = []
+obs = []
+# Test-only opt-in Windows named-pipe client transport for W-S1b verification.
+# Default builds keep Windows client transport fail-closed (`Unsupported`).
+win-test-transport = []
 
 [dependencies]
 rmcp = { version = "3", optional = true, default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
@@ -22,4 +44,24 @@ monio-native-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[[example]]
+name = "input_hook_demo"
+required-features = ["input-hook", "input-inject"]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+monio-native-host = { path = "../host" }

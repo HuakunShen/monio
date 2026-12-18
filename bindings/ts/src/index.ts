@@ -6,13 +6,40 @@ import path from "node:path";
 import crypto from "node:crypto";
 
 export const PROTOCOL_MAJOR = 0;
+/** Protocol 0.2: `hostId` pinning, `protocolVersion` at `session.open`, `hostRestarted`, `minClientVersion`. */
+export const PROTOCOL_MINOR = 2;
+export const PROTOCOL_VERSION = `${PROTOCOL_MAJOR}.${PROTOCOL_MINOR}`;
 const MAX_FRAME = 256 * 1024;
 
-export type ErrorCode =
-  | "unsupported" | "consentNeeded" | "denied" | "restartSuggested" | "staleTarget" | "staleFrame"
-  | "notAuthorized" | "busy" | "resourceLimit" | "freshUnavailable" | "protectedContent"
-  | "clientTooSlow" | "hostRestarted" | "versionMismatch" | "outcomeUnknown" | "badRequest"
-  | "notFound" | "stopped";
+/** The host's closed code set (wire strings of `monio-native-core` `ErrorCode`, camelCase). */
+export const ERROR_CODES = [
+  "unsupported", "consentNeeded", "denied", "restartSuggested", "staleTarget", "staleFrame",
+  "notAuthorized", "busy", "resourceLimit", "freshUnavailable", "protectedContent",
+  "clientTooSlow", "hostRestarted", "versionMismatch", "outcomeUnknown", "badRequest",
+  "notFound", "stopped", "conflict", "internal",
+] as const;
+export type ErrorCode = (typeof ERROR_CODES)[number];
+
+/**
+ * Refinement of `code` carried in the wire `reason` field (the code set stays closed). Known values from
+ * the record (R2) and trajectory (R7) groups and the desktop-control groups. Branch on `code` first;
+ * a reason is a detail, and a host may add new ones, so the type also admits any string.
+ */
+export const ERROR_REASONS = [
+  "notCompiledIn", "backendUnavailable", "staleElementToken", "unknownElementToken", "notGranted",
+  "sessionStopped", "hostExit", "secureField", "outsideWindow", "foregroundRequired",
+  "accessibilityNotGranted", "targetNotApproved", "elementOutsideWindow", "wrongState",
+  "alreadyRecording", "alreadyActive", "limitAboveCeiling", "limitReached", "notSupported",
+  "indicatorMissing", "indicatorFailed", "storageUnavailable", "sourceFailed", "finalizeFailed",
+  "typedTextNotAllowed", "badParams", "unsupportedManifestVersion", "badManifest", "exists",
+  "consentNeeded",
+  // Protocol 0.2: `stopped` + `hostRestarted` (a host process was replaced), `unsupported` + `versionMismatch`
+  // (client too old or wrong major), and a denied capability this host does not know (`unknownCapability`).
+  "hostRestarted", "versionMismatch", "unknownCapability",
+  // Batch (G11): `batch.run` step and whole-batch refusals.
+  "tooManySteps", "nestedBatch", "notBatchable", "batchResultTooLarge",
+] as const;
+export type ErrorReason = (typeof ERROR_REASONS)[number] | (string & {});
 
 export class MonioError extends Error {
   readonly code: ErrorCode;
@@ -21,16 +48,156 @@ export class MonioError extends Error {
   readonly nextAction: string | null;
   readonly correlationId: string;
   readonly effect: string;
+  readonly reason: ErrorReason | null;
   constructor(code: ErrorCode, stage: string, message: string, retryable: boolean,
-              nextAction: string | null, correlationId: string, effect: string) {
+              nextAction: string | null, correlationId: string, effect: string, reason: ErrorReason | null = null) {
     super(`${code} at ${stage}: ${message}`);
     this.name = "MonioError";
     this.code = code; this.stage = stage; this.retryable = retryable;
     this.nextAction = nextAction; this.correlationId = correlationId; this.effect = effect;
+    this.reason = reason;
   }
 }
 
+/** Builds the typed error from a JSON-RPC error object's `data` (the host's RpcError). */
+export function monioErrorFromData(e: any): MonioError {
+  return new MonioError(e.code, e.stage, e.message, e.retryable, e.nextAction ?? null, e.correlationId, e.effect,
+    typeof e.reason === "string" ? e.reason : null);
+}
+
+/** The typed `stopped` + `hostRestarted` refusal, raised by the client itself (an invalidated client, or a pin that no longer matches). */
+export function hostRestartedError(stage: string): MonioError {
+  return new MonioError("stopped", stage, "the host restarted; this client's session and ids are void", false,
+    "session.open", "", "none", "hostRestarted");
+}
+
+/** Parses a protocol version `"M.m"` or `"M.m.p"` (patch ignored). Anything else is null. */
+function parseVersion(s: string): { major: number; minor: number } | null {
+  const m = /^(\d{1,9})\.(\d{1,9})(?:\.\d{1,9})?$/.exec(s);
+  return m ? { major: Number(m[1]), minor: Number(m[2]) } : null;
+}
+
 export interface TargetInfo { target: string; kind: string; app: string; geometryRevision: number; title: string | null }
+export interface BatchStep { method: string; params?: Record<string, unknown> }
+export interface BatchOptions { stopOnError?: boolean; maxSteps?: number; signal?: AbortSignal }
+export type BatchStepResult = { ok: true; result: unknown } | { ok: false; error: MonioError };
+export interface BatchResult { steps: BatchStepResult[]; stoppedAt: number | null; stopOnError: boolean }
+export interface ScriptCallOp { op: "call"; method: string; params?: Record<string, unknown>; saveAs?: string }
+export interface ScriptIfOp {
+  op: "if";
+  var: string;
+  equals?: unknown;
+  exists?: boolean;
+  truthy?: boolean;
+  then: readonly ScriptOp[];
+  else?: readonly ScriptOp[];
+}
+export interface ScriptRepeatOp { op: "repeat"; times: number; steps: readonly ScriptOp[] }
+export type ScriptOp = ScriptCallOp | ScriptIfOp | ScriptRepeatOp;
+export type ScriptOptions = BatchOptions;
+export type ScriptStepResult =
+  ({ ok: true; method: string; result: unknown } | { ok: false; method: string; error: MonioError }) & { saveAs?: string };
+export interface ScriptResult {
+  steps: ScriptStepResult[];
+  vars: Record<string, unknown>;
+  executedCalls: number;
+  stoppedAt: number | null;
+  stopOnError: boolean;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function toErrorCode(s: string): ErrorCode | null {
+  for (const c of ERROR_CODES) {
+    if (c === s) return c;
+  }
+  return null;
+}
+
+function parseRpcErrorObject(err: unknown, bad: () => Error): MonioError {
+  if (!isRecord(err) || typeof err.code !== "string" || typeof err.stage !== "string" ||
+      typeof err.message !== "string" || typeof err.retryable !== "boolean") {
+    throw bad();
+  }
+  const code = toErrorCode(err.code);
+  if (!code) throw bad();
+  if (err.nextAction !== undefined && err.nextAction !== null && typeof err.nextAction !== "string") {
+    throw bad();
+  }
+  const nextAction = typeof err.nextAction === "string" ? err.nextAction : null;
+  const correlationId = err.correlationId === undefined ? "" : err.correlationId;
+  if (typeof correlationId !== "string") throw bad();
+  const effect = err.effect === undefined ? "none" : err.effect;
+  if (typeof effect !== "string") throw bad();
+  if (err.reason !== undefined && err.reason !== null && typeof err.reason !== "string") {
+    throw bad();
+  }
+  const reason = typeof err.reason === "string" ? err.reason : null;
+  return new MonioError(code, err.stage, err.message, err.retryable, nextAction, correlationId, effect, reason);
+}
+
+function parseBatchResult(raw: unknown): BatchResult {
+  const bad = () => new Error("malformed batch.run reply");
+  if (!isRecord(raw) || !Array.isArray(raw.steps) || typeof raw.stopOnError !== "boolean") throw bad();
+  const stoppedAt = raw.stoppedAt;
+  if (stoppedAt !== null && (typeof stoppedAt !== "number" || !Number.isSafeInteger(stoppedAt) || stoppedAt < 0)) {
+    throw bad();
+  }
+  const steps: BatchStepResult[] = [];
+  for (const entry of raw.steps) {
+    if (!isRecord(entry) || typeof entry.ok !== "boolean") throw bad();
+    if (entry.ok) {
+      steps.push({ ok: true, result: entry.result });
+    } else {
+      const err = entry.error;
+      if (!isRecord(err) || typeof err.code !== "string" || typeof err.stage !== "string" ||
+          typeof err.message !== "string" || typeof err.retryable !== "boolean") {
+        throw bad();
+      }
+      steps.push({ ok: false, error: monioErrorFromData(err) });
+    }
+  }
+  return { steps, stoppedAt, stopOnError: raw.stopOnError };
+}
+
+/** Validates and decodes a `batch.script` reply into a typed `ScriptResult`. */
+export function parseScriptResult(raw: unknown): ScriptResult {
+  const bad = () => new Error("malformed batch.script reply");
+  if (!isRecord(raw) || !Array.isArray(raw.steps) || !isRecord(raw.vars) ||
+      typeof raw.executedCalls !== "number" || !Number.isSafeInteger(raw.executedCalls) || raw.executedCalls < 0 ||
+      typeof raw.stopOnError !== "boolean") {
+    throw bad();
+  }
+  const stoppedAt = raw.stoppedAt;
+  if (stoppedAt !== null && (typeof stoppedAt !== "number" || !Number.isSafeInteger(stoppedAt) || stoppedAt < 0)) {
+    throw bad();
+  }
+  const steps: ScriptStepResult[] = [];
+  for (const entry of raw.steps) {
+    if (!isRecord(entry) || typeof entry.ok !== "boolean" || typeof entry.method !== "string") throw bad();
+    const saveAs = entry.saveAs;
+    if (saveAs !== undefined && typeof saveAs !== "string") throw bad();
+    if (entry.ok) {
+      steps.push(saveAs === undefined
+        ? { ok: true, method: entry.method, result: entry.result }
+        : { ok: true, method: entry.method, result: entry.result, saveAs });
+    } else {
+      const error = parseRpcErrorObject(entry.error, bad);
+      steps.push(saveAs === undefined
+        ? { ok: false, method: entry.method, error }
+        : { ok: false, method: entry.method, error, saveAs });
+    }
+  }
+  return {
+    steps,
+    vars: raw.vars,
+    executedCalls: raw.executedCalls,
+    stoppedAt,
+    stopOnError: raw.stopOnError,
+  };
+}
 export interface FrameMeta {
   hostEpoch: string; target: string; streamEpoch: number; seq: number; captureMonotonicNs: string;
   droppedBefore: number; ageMs: number; geometryRevision: number; pixelSize: [number, number]; format: string; status: string;
@@ -49,20 +216,37 @@ export class MonioClient implements AsyncDisposable {
   #next = 1;
   #pending = new Map<string, Pending>();
   #closed = false;
-  hello!: { major: number; minor: number; hostEpoch: string; hostProof?: string; features: string[] };
+  #invalidated = false; // set by HostHandle.restart() BEFORE it kills the old child
+  #hostId = "";
+  #hostVersion = "";
+  hello!: { major: number; minor: number; hostEpoch: string; hostProof?: string; features: string[];
+    hostId?: string; protocolVersion?: string; minClientVersion?: string };
 
   private constructor(sock: net.Socket) {
     this.#sock = sock;
-    sock.on("data", (d) => this.#onData(d));
-    const fail = () => this.#failAll(new Error("host connection closed"));
+    sock.on("data", (d: Buffer) => this.#onData(d)); // typed: TS 5.9 infers string | Buffer
+    const fail = () => this.#failAll(this.#invalidated ? hostRestartedError("client") : new Error("host connection closed"));
     sock.on("close", fail);
     sock.on("error", fail);
   }
 
-  /** Connect with the token file in runtimeDir (same-user filesystem access; see DEF-auth-1). */
-  static async connect(opts: { runtimeDir: string; name?: string; signal?: AbortSignal }): Promise<MonioClient> {
+  /**
+   * The host process this client is pinned to (`hostId`, or the epoch when the host is older than 0.2). A restarted
+   * host has a new one; every id the old host handed out is void.
+   */
+  get hostId(): string { return this.#hostId; }
+  /** The host's own protocol version `"M.m"`. */
+  get hostVersion(): string { return this.#hostVersion; }
+
+  /**
+   * Connect with the token file in runtimeDir (same-user filesystem access; see DEF-auth-1). `expectedHostId` pins the
+   * host process: a different host id is refused as `stopped` + `hostRestarted`. A host that needs a newer client is
+   * refused as `unsupported` + `versionMismatch` before any session.
+   */
+  static async connect(opts: { runtimeDir: string; name?: string; token?: string; expectedHostId?: string; signal?: AbortSignal }): Promise<MonioClient> {
     assertPrivateEndpoint(opts.runtimeDir);
-    const token = fs.readFileSync(path.join(opts.runtimeDir, "host.token"), "utf8");
+    // A host started with --token-fd keeps the token in memory (no host.token file): pass it in.
+    const token = opts.token ?? fs.readFileSync(path.join(opts.runtimeDir, "host.token"), "utf8");
     const sock = net.createConnection(path.join(opts.runtimeDir, "host.sock"));
     await new Promise<void>((res, rej) => {
       const onAbort = () => { sock.destroy(); rej(opts.signal!.reason ?? new Error("aborted")); };
@@ -78,15 +262,34 @@ export class MonioClient implements AsyncDisposable {
       const { serverNonce } = await c.call("host.challenge", {});
       const clientNonce = crypto.randomBytes(32).toString("hex");
       c.hello = await c.call("host.hello", {
-        major: PROTOCOL_MAJOR, minor: 1, clientName: name, clientNonce,
+        major: PROTOCOL_MAJOR, minor: PROTOCOL_MINOR, clientName: name, clientNonce,
         proof: proof(token, "client", [serverNonce, clientNonce, name]),
       });
       const want = proof(token, "host", [clientNonce, serverNonce, c.hello.hostEpoch]);
       const got = Buffer.from(String(c.hello.hostProof ?? ""));
       const exp = Buffer.from(want);
       if (got.length !== exp.length || !crypto.timingSafeEqual(got, exp)) throw new Error("host failed to prove it holds the token");
+      // The host says which clients it still serves: refuse here (before any session) when we are too old.
+      if (typeof c.hello.minClientVersion === "string") {
+        const min = parseVersion(c.hello.minClientVersion);
+        if (!min) throw new Error("host sent a malformed minClientVersion");
+        if (min.major !== PROTOCOL_MAJOR || min.minor > PROTOCOL_MINOR) {
+          throw new MonioError("unsupported", "client", `host needs client protocol ${c.hello.minClientVersion} or newer`,
+            false, "upgrade", "", "none", "versionMismatch");
+        }
+      }
+      c.#hostId = c.hello.hostId || c.hello.hostEpoch;
+      c.#hostVersion = c.hello.protocolVersion ?? `${c.hello.major}.${c.hello.minor}`;
+      if (opts.expectedHostId !== undefined && opts.expectedHostId !== c.#hostId) throw hostRestartedError("connect");
     } catch (e) { c.dispose(); throw e; }
     return c;
+  }
+
+  /** Called by HostHandle.restart() BEFORE it kills the old child: every later call fails `stopped` + `hostRestarted`. */
+  invalidateForRestart(): void {
+    this.#invalidated = true;
+    this.#failAll(hostRestartedError("client"));
+    this.#sock.destroy();
   }
 
   #onData(d: Buffer) {
@@ -110,7 +313,7 @@ export class MonioClient implements AsyncDisposable {
       if (msg.error) {
         const e = msg.error.data;
         if (!e || typeof e.code !== "string") { p.reject(new Error(`malformed error: ${JSON.stringify(msg.error)}`)); continue; }
-        p.reject(new MonioError(e.code, e.stage, e.message, e.retryable, e.nextAction ?? null, e.correlationId, e.effect));
+        p.reject(monioErrorFromData(e));
       } else p.resolve(msg.result);
     }
   }
@@ -122,6 +325,7 @@ export class MonioClient implements AsyncDisposable {
 
   /** Raw call. An aborted call rejects at once; its late reply is discarded. */
   call<T = any>(method: string, params: object = {}, signal?: AbortSignal): Promise<T> {
+    if (this.#invalidated) return Promise.reject(hostRestartedError(method));
     if (this.#closed) return Promise.reject(new Error("client closed"));
     if (signal?.aborted) return Promise.reject(signal.reason);
     const id = String(this.#next++);
@@ -147,8 +351,9 @@ export class MonioClient implements AsyncDisposable {
     return DataChannel.attach(this.#sockPath, t.ticket, t.maxFrameBytes);
   }
 
+  /** Opens a session on the pinned host, declaring the protocol version this client speaks (`session.open`). */
   async openSession(request: string[] = ["metadata.list", "target.select", "screen.read"]): Promise<string> {
-    return (await this.call("session.open", { purpose: "preview", request })).session;
+    return (await this.call("session.open", { purpose: "preview", request, hostId: this.#hostId, protocolVersion: PROTOCOL_VERSION })).session;
   }
   async targets(): Promise<TargetInfo[]> { return (await this.call("targets.list")).targets; }
   /** Ask the host to approve a target (host-side consent); returns it with its title. */
@@ -159,6 +364,25 @@ export class MonioClient implements AsyncDisposable {
   }
   stop(): Promise<{ stopped: boolean; generation: number; releasedSubscriptions: number }> { return this.call("session.stop"); }
   permission(capability: string) { return this.call("permissions.check", { capability }); }
+  /** Runs up to 32 RPC steps in order on this session through the host's single-call dispatch (`batch.run`, G11). */
+  async batch(steps: readonly BatchStep[], opts: BatchOptions = {}): Promise<BatchResult> {
+    const params: { steps: { method: string; params: Record<string, unknown> }[]; stopOnError?: boolean; maxSteps?: number } = {
+      steps: steps.map((s) => ({ method: s.method, params: s.params ?? {} })),
+    };
+    if (opts.stopOnError !== undefined) params.stopOnError = opts.stopOnError;
+    if (opts.maxSteps !== undefined) params.maxSteps = opts.maxSteps;
+    const raw = await this.call<unknown>("batch.run", params, opts.signal);
+    return parseBatchResult(raw);
+  }
+
+  /** Runs a bounded control-flow script (`batch.script`, G11) with `$var` interpolation, `if` branches, and `repeat` loops. */
+  async runScript(steps: readonly ScriptOp[], opts: ScriptOptions = {}): Promise<ScriptResult> {
+    const params: { steps: readonly ScriptOp[]; stopOnError?: boolean; maxSteps?: number } = { steps };
+    if (opts.stopOnError !== undefined) params.stopOnError = opts.stopOnError;
+    if (opts.maxSteps !== undefined) params.maxSteps = opts.maxSteps;
+    const raw = await this.call<unknown>("batch.script", params, opts.signal);
+    return parseScriptResult(raw);
+  }
 
   dispose() { this.#closed = true; this.#sock.destroy(); }
   async [Symbol.asyncDispose]() { this.dispose(); }
@@ -208,7 +432,7 @@ export class DataChannel implements AsyncDisposable {
     if (String(msg.id) !== id) { this.#sock.destroy(); throw new Error("id mismatch"); }
     if (msg.error) {
       const e = msg.error.data;
-      throw new MonioError(e.code, e.stage, e.message, e.retryable, e.nextAction ?? null, e.correlationId, e.effect);
+      throw monioErrorFromData(e);
     }
     return msg.result;
   }
@@ -293,3 +517,6 @@ function proof(token: string, label: string, parts: string[]): string {
   }
   return h.digest("hex");
 }
+
+// Host lifecycle (spawn, single start per runtime dir, restart, stop, crash detection). See handle.ts.
+export * from "./handle.ts";

@@ -1,0 +1,206 @@
+// HostHandle lifecycle against a REAL monio-host child process (SIMULATED provider: --synthetic).
+// Needs MONIO_HOST_BIN=<path to monio-host>. Without it the host tests are skipped with a loud message.
+import Darwin
+import Foundation
+import XCTest
+import MonioHostClient
+@testable import MonioHostHandle
+
+private final class EventLog: @unchecked Sendable {
+  private let lock = NSLock()
+  private var items: [HostEvent] = []
+  func append(_ e: HostEvent) {
+    lock.lock()
+    items.append(e)
+    lock.unlock()
+  }
+  var all: [HostEvent] {
+    lock.lock()
+    defer { lock.unlock() }
+    return items
+  }
+  var restarted: [UInt64] {
+    all.compactMap { if case .restarted(let g) = $0 { return g } else { return nil } }
+  }
+  var exitedCount: Int {
+    all.filter { if case .exited = $0 { return true } else { return false } }.count
+  }
+}
+
+private func hostBinaryOrSkip() throws -> URL {
+  guard let p = ProcessInfo.processInfo.environment["MONIO_HOST_BIN"], !p.isEmpty else {
+    FileHandle.standardError.write(Data(
+      "!!! MONIO_HOST_BIN is unset: HostHandle tests that need a real monio-host are SKIPPED. Set MONIO_HOST_BIN.\n".utf8))
+    throw XCTSkip("MONIO_HOST_BIN unset")
+  }
+  return URL(fileURLWithPath: p)
+}
+
+/// Short unique root (the unix socket path is limited to 104 bytes).
+private func scratchRoot(_ name: String) throws -> URL {
+  let base = URL(fileURLWithPath: ProcessInfo.processInfo.environment["TMPDIR"] ?? "/Users/hk/.xross-tmp")
+  let dir = base.appendingPathComponent("hh-\(getpid())-\(name)")
+  try? FileManager.default.removeItem(at: dir)
+  try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+  return dir
+}
+
+private func options(_ bin: URL, _ root: URL) -> HostOptions {
+  HostOptions(
+    hostBinary: bin,
+    runtimeDir: root.appendingPathComponent("rt"),
+    extraArguments: ["--synthetic", "--approve", "all", "--grant", "screen.read"])
+}
+
+private func processAlive(_ pid: pid_t) -> Bool { kill(pid, 0) == 0 }
+
+final class HostHandleTests: XCTestCase {
+  func testStartGivesGenerationOneAndDescribeWorks() throws {
+    let bin = try hostBinaryOrSkip()
+    let root = try scratchRoot("t1")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let h = try HostHandle.start(options(bin, root))
+    XCTAssertEqual(h.generation, 1)
+    XCTAssertTrue(h.isRunning)
+    let c = try h.connect(label: "hh-t1")
+    let d = try c.call("host.describe") as? [String: Any]
+    let methods = d?["methods"] as? [String] ?? []
+    XCTAssertTrue(methods.contains("host.describe"), "host.describe must be listed, got \(methods.count) methods")
+    c.close()
+    try h.stop()
+  }
+
+  func testEightConcurrentStartsShareOneChild() throws {
+    let bin = try hostBinaryOrSkip()
+    let root = try scratchRoot("t2")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let opts = options(bin, root)
+    let gate = DispatchSemaphore(value: 0)
+    let group = DispatchGroup()
+    let lock = NSLock()
+    var handles: [HostHandle] = []
+    var failures = 0
+    for _ in 0..<8 {
+      group.enter()
+      Thread {
+        gate.wait()
+        do {
+          let h = try HostHandle.start(opts)
+          lock.lock(); handles.append(h); lock.unlock()
+        } catch {
+          lock.lock(); failures += 1; lock.unlock()
+        }
+        group.leave()
+      }.start()
+    }
+    for _ in 0..<8 { gate.signal() }
+    group.wait()
+    XCTAssertEqual(failures, 0)
+    XCTAssertEqual(handles.count, 8)
+    let pids = Set(handles.map { $0.pid })
+    XCTAssertEqual(pids.count, 1, "exactly one child, got \(pids)")
+    XCTAssertTrue(handles.allSatisfy { $0.generation == 1 })
+    XCTAssertTrue(handles.allSatisfy { $0 === handles[0] }, "every start returns the same handle")
+    try handles[0].stop()
+  }
+
+  func testRestartBumpsGenerationInvalidatesOldClientAndEmitsRestartedOnce() throws {
+    let bin = try hostBinaryOrSkip()
+    let root = try scratchRoot("t3")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let h = try HostHandle.start(options(bin, root))
+    let log = EventLog()
+    h.onEvent { log.append($0) }
+    let old = try h.connect(label: "hh-old")
+    _ = try old.call("host.describe")
+
+    let g = try h.restart()
+    XCTAssertEqual(g, 2)
+    XCTAssertEqual(h.generation, 2)
+    XCTAssertThrowsError(try old.call("host.describe"), "a client connected before restart must fail its next call")
+
+    let new = try h.connect(label: "hh-new")
+    XCTAssertNotNil(try new.call("host.describe") as? [String: Any])
+    XCTAssertEqual(log.restarted, [2], ".restarted emitted exactly once, with the new generation")
+    XCTAssertEqual(log.exitedCount, 0, "a restart this handle initiated is not reported as a crash")
+    old.close()
+    new.close()
+    try h.stop()
+  }
+
+  func testStopIsIdempotentAndConnectAfterStopIsNotRunning() throws {
+    let bin = try hostBinaryOrSkip()
+    let root = try scratchRoot("t4")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let h = try HostHandle.start(options(bin, root))
+    try h.stop()
+    try h.stop()
+    XCTAssertFalse(h.isRunning)
+    XCTAssertThrowsError(try h.connect(label: "hh-t4")) { error in
+      XCTAssertEqual(error as? HostError, .notRunning)
+    }
+  }
+
+  func testSigkillOfChildIsDetectedAsCrashWithinThreeSeconds() throws {
+    let bin = try hostBinaryOrSkip()
+    let root = try scratchRoot("t5")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let h = try HostHandle.start(options(bin, root))
+    let log = EventLog()
+    h.onEvent { log.append($0) }
+    let pid = h.pid
+    XCTAssertEqual(kill(pid, SIGKILL), 0)
+    let status = h.waitForExit(timeout: 3)
+    XCTAssertEqual(status, .signaled(signal: SIGKILL), "the crash must be visible within 3 s")
+    XCTAssertFalse(h.isRunning)
+    XCTAssertEqual(log.exitedCount, 1, ".exited emitted once for the crash")
+    XCTAssertThrowsError(try h.connect(label: "hh-t5")) { error in
+      XCTAssertEqual(error as? HostError, .notRunning)
+    }
+  }
+
+  func testReleasingTheLastHandleLeavesNoProcess() throws {
+    let bin = try hostBinaryOrSkip()
+    let root = try scratchRoot("t6")
+    defer { try? FileManager.default.removeItem(at: root) }
+    var h: HostHandle? = try HostHandle.start(options(bin, root))
+    let pid = h!.pid
+    XCTAssertTrue(processAlive(pid))
+    h = nil
+    XCTAssertFalse(processAlive(pid), "no host process may outlive the last handle")
+  }
+
+  func testMissingBinaryIsATypedSpawnError() throws {
+    let root = try scratchRoot("t7")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let o = HostOptions(hostBinary: root.appendingPathComponent("no-such-monio-host"),
+                        runtimeDir: root.appendingPathComponent("rt"),
+                        extraArguments: ["--synthetic"])
+    XCTAssertThrowsError(try HostHandle.start(o)) { error in
+      guard case HostError.spawn = error else {
+        return XCTFail("expected HostError.spawn, got \(error)")
+      }
+    }
+  }
+
+  func testHostIsStartedWithTokenFd() throws {
+    let bin = try hostBinaryOrSkip()
+    let root = try scratchRoot("t8")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let h = try HostHandle.start(options(bin, root))
+    defer { try? h.stop() }
+    let ps = Process()
+    ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+    ps.arguments = ["-o", "command=", "-p", "\(h.pid)"]
+    let out = Pipe()
+    ps.standardOutput = out
+    try ps.run()
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    ps.waitUntilExit()
+    let command = String(decoding: data, as: UTF8.self)
+    XCTAssertTrue(command.contains("--token-fd 3"), "child command line: \(command)")
+    XCTAssertTrue(command.contains("--require-challenge"), "child command line: \(command)")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("rt/host.token").path),
+                   "the token must not be written to disk by this handle")
+  }
+}

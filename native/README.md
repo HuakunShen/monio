@@ -18,6 +18,17 @@ protocol, the agent cursor and what to keep when you embed or change this code. 
 CLI, open a session, pick an approved window, subscribe, read frames. One session per control connection; the host
 never trusts client identity claims.
 
+## Recording and trajectory (groups `record` and `trajectory`)
+Two optional groups, off by default and compiled only with the cargo features `record` and `trajectory`. A recording of
+one approved window and an agent audit folder start only from an explicit RPC on a session that holds the capability;
+the host never starts either by itself. Everything here is SIMULATED (synthetic recorder with placeholder bytes,
+synthetic providers); the REAL recorder helper is not merged. Embedder duties, retention and `.partial` recovery are in
+`EMBEDDING.md` ("Recording and trajectory").
+
+## Gate (one command)
+
+`native/scripts/gate.sh` runs fmt --check, clippy -D warnings and tests (`--no-fail-fast`) for two profiles, each with its own target dir: default (`--workspace`) and featured (`--features record,trajectory,display,input-hook,input-inject`). Before each test run it builds `monio` and `monio-host` with the same features. It sets `TMPDIR` (default `/Users/hk/.xross-tmp`, override `MONIO_GATE_TMPDIR`) and `MONIO_RECORD_HELPER` when the Swift helper exists. Target dirs: `${MONIO_GATE_DIR:-/Volumes/Portable2TB/build/monio-gate}-default` and `-feat`. It exits non-zero on any failure or a `monio-host` left running by the run.
+
 ## Status (honest)
 
 | Area (task) | Result |
@@ -132,6 +143,8 @@ Round 22 (whole-branch gate at 78a2e94): the reviewer found `native/target/` tra
 
 `monio` CLI (2026-12-17, user question "can I test a running daemon from a CLI?"): before this, a running `monio-host` could only be driven through the Rust/TS client libraries and the samples. `native/client/src/bin/monio.rs` is now a command-line client: `monio --runtime-dir DIR status | permissions [capability] | targets | read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]`. It opens a session, lists targets, picks and reads frames to files (never to the terminal), and is limited by the host's own `--approve` and approval policy. Exit codes: 0 ok, 1 refused/failed, 2 usage. Evidence: `monio_cli_reads_a_running_host` (SIMULATED provider: status, permissions, three targets, two live frames with `SRC-B`, unknown target = 1, bad usage = 2) and one manual REAL run (host with the Swift ScreenCaptureKit helper approving only the fixture app: `monio read` returned two live 640x536 PNG frames of "Monio Fixture B", checked by eye). There is no GUI "daemon app": `monio-host` is a headless process started with a runtime dir; real capture needs Screen Recording granted to whatever launches it (use `MonioDemo.app` to grant). Not reviewed by Fable.
 
+G12 first-run guide (2026-12-18): `monio [--runtime-dir DIR] permissions guide [--json] [--simulate SPEC]` prints which OS permission each group needs, which process holds it and how a person grants it (`permissions.check {}` on the host); `monio permissions open <pane>` opens a System Settings pane only for a person at a TTY. Nothing requests a permission. Decisions: `G12-DESIGN.md`; embedder notes: `EMBEDDING.md` "First run: permissions".
+
 Agent cursor (2026-12-17, user request "show a cursor like cua does"): `swift/Sources/MonioAgentCursor` (library) and `monio-cursor` (tool: `demo | move X Y | click X Y`). A click-through, non-activating NSPanel (level screenSaver, all Spaces, over full-screen apps) sized to the sprite is moved per frame along a planned trajectory; the real pointer, focus and z-order are never touched. Motion (`CursorMotion.swift`, pure maths, 7 unit tests PASS): cubic-Bezier arc, minimum-jerk speed, Fitts-law duration (smaller target = slower approach), optional spring settle, heading follows the path tangent and returns upright. Effects: rounded arrowhead with halo, idle float that eases to zero at a click, press (squish) and ripple ring. Evidence: one REAL run seen in screen captures (cursor visible mid-demo); not yet wired to the host (no `cursor.*` protocol methods) and never an authorization signal. Not reviewed by Fable.
 
 ## Building without system audio
@@ -139,3 +152,223 @@ Agent cursor (2026-12-17, user request "show a cursor like cua does"): `swift/So
 The `audio` Cargo feature (default on, in `monio-native-core` and `monio-native-host`) compiles in the system-audio hub, the `audio.subscribe/unsubscribe/dataChannel` methods, `data.readAudio` and the `audio.system` feature advertisement. A consumer that only needs capture and UI automation builds with `cargo build -p monio-native-host --no-default-features`: no audio code is compiled, `audio.*` answers as an unknown method, and `audio.system` is not advertised. The capability names `audio.mic`, `audio.playback` and `audio.system` stay in the protocol vocabulary (`core/src/permissions.rs`) in both builds.
 
 MCP (native, 2026-12-17): `monio --runtime-dir DIR mcp [--http [PORT]]` is a read-only MCP server inside the `monio` binary, built on the official Rust SDK `rmcp` (cargo feature `mcp`, default on; stdio by default, Streamable HTTP on loopback with a bearer token). Tools: `monio_list_targets`, `monio_read_frame`. No Node needed; see `native/DESIGN-obs-bridge.md` ("MCP: now on the official rmcp SDK"). SIMULATED-provider tests in `host/tests/mcp.rs` use the official rmcp client; not yet run against a real window.
+
+Capability registry (design doc 19, step X1, 2026-12-18): `native/capabilities.toml` lists the capability groups (core, screen, audio-system, ui-tree, ui-act, input-*, record, obs, mcp, ...). `core/src/registry.rs` mirrors it and a test fails on any difference. The host's `NOT_COMPILED_IN` refusal is now derived from it, and the new RPC `host.describe` (Rust: `Client::describe`) reports each group as `available` or `notCompiledIn`, plus capabilities and served methods. Effect today: a host refuses to grant camera, mic, ui.read, input.control and other groups it does not implement, even when `--grant` names them (test `host/tests/describe.rs`, SIMULATED). `ui-act` is reported as the SIMULATED fixture action only. Not done yet: generating the registry file, deriving profiles from groups, MCP tool selection, the checker comparing `host.describe` with a profile.
+
+MCP tool selection (design doc 19, step X4, 2026-12-18): `monio mcp --tools monio_list_targets,monio_describe` serves only the named tools (an unknown name fails at startup; since S3 a selection may also name a compiled tool that is off by default, such as the `input-control` tools, and only such a selection serves it). Tools today: `monio_describe` (core), `monio_list_targets`, `monio_read_frame` (screen). Compile-time removal per group and session-grant narrowing are not done yet. Test: `mcp_tool_selection_narrows_and_rejects_typos` (official rmcp client, SIMULATED host).
+
+## Desktop control (design doc 19, step X5), macOS first
+
+### Group `window` (cargo feature `window`, default on) — S1, 2026-12-18
+- RPC `window.list` (capability `window.list`, new, read-only, in group `window` beside `window.manage`): every normal window with `windowId`, `pid`, `app`, `onScreen`, `frame {x,y,w,h}`, `approved`, and `target` when the window is also a capture target. A title is present **only** for a window approved for the session through the existing `targets.pick` model (same rule as `targets.list`); refused, never prompted. MCP tool `monio_list_windows` (group `window`).
+- Status: **SIMULATED** (`--synthetic`: windows A, B, C mirror the synthetic capture sources, D is off-screen and not a capture target) — tests `host/tests/window.rs`, negative `host/tests/no_window.rs` (`cargo test -p monio-native-host --no-default-features`). **REAL** provider `monio-window-helper` (Swift, `CGWindowListCopyWindowInfo`, `monio-host --helper ... --window-helper PATH`): built, symbols checked, **NOT RUN** in this session (lead rule: SIMULATED only). Owner step to run it: none for the list itself (CGWindowList needs no grant; without Screen Recording the OS leaves titles empty).
+- Group states in `host.describe` and `session.open`: `available` (compiled and a provider is configured), `backendUnavailable` (compiled, no provider: e.g. a host started without `--synthetic`/`--window-helper`), `notCompiledIn`. `session.open` now returns additive `deniedReasons {capability: notCompiledIn|backendUnavailable|notGranted|policy}`. A call to a method of a missing group answers `unsupported` with the new additive `RpcError.reason` (`notCompiledIn` / `backendUnavailable`); the error-code enum is unchanged.
+- Registry: `capabilities.toml` groups now carry `rpc_methods` and `mcp_tools`; `host.describe.methods` lists a group's methods only when it is compiled; test `client mcp::tests::tools_match_registry` keeps the MCP `TOOLS` table equal to the registry per compiled group. The MCP session asks only for the capabilities of the selected tools.
+- Trimming check: `scripts/group-markers-check.sh` builds a host with `--no-default-features` in its own target dir and asserts no `CGWindowList`/`AXUIElement*` symbols and no window/ui-tree provider code in it or in `monio-capture-helper`; positive controls on the default host and the group helpers.
+- Decisions (no owner question needed): (1) the window list lives in its own helper product `monio-window-helper`, not in `monio-capture-helper`, because putting `CGWindowListCopyWindowInfo` into the capture helper would put the window group's OS symbol into every screen-only build; (2) window approval reuses `targets.pick` (one approval model for pixels, titles and trees); (3) `window.list` and later `ui.*` read calls refuse after `session.stop` like capture reads.
+
+## HostHandle (Studio S03, Rust, 2026-12-18)
+
+`monio_native_client::handle::HostHandle` (`native/client/src/handle.rs`, std only) starts, restarts and stops one `monio-host` child for a runtime dir. `start` spawns the host with `--runtime-dir` plus the extra `HostOptions.args`, waits up to 10 s for its stderr "ready" line, and gives generation 1. Concurrent starts on the same dir share one child (process-wide registry; the others get a clone with the same pid and generation). `restart` kills the child, starts a new one, and bumps the generation, so a client connected before it fails its next call. `stop` is idempotent. `is_running`, `wait_for_exit` and `pid` expose crashes. Dropping the last handle kills and reaps the child.
+
+REAL: the child is a real `monio-host` process (kill, restart and crash detection use real signals). SIMULATED: its provider (the tests pass `--synthetic --approve all --grant screen.read`). Tests: `native/host/tests/handle.rs` (7 tests: start and describe, 8 concurrent starts give one pid, restart and old-client failure, idempotent stop and NotRunning, SIGKILL seen as a crash, drop leaves no process, missing binary gives Spawn).
+
+NOT done: Swift and TS bindings, the `--token-fd` path (the handle starts the host with a token file only), peer-requirement hooks, invalidating MCP sessions on restart, and a registry key that normalises path spellings (the same dir written two ways gets two children).
+
+### Group `ui-tree` (cargo feature `ui-tree`, default on) — S2, 2026-12-18
+- RPC `ui.snapshot {target, maxDepth?, maxElements?}` (capability `ui.read`): accessibility tree of ONE window approved for the session (`targets.pick`; an unapproved window is refused `notAuthorized` + next `targets.pick`, never prompted). Pre-order `elements` with `elementToken` `<snapshotId>:<n>`, `index`, `parent`, `depth`, `role`, `label`, `value`, `frame`, `actionable`; `truncated` when depth (default 32, max 64), element count (default 500, max 2000) or the helper's 3 s budget cut it; label/value capped at 512 chars. A new snapshot of a window replaces that session's previous one and lists it in `replaced` (at most 16 live snapshots per session; the oldest is replaced beyond that).
+- RPC `ui.element {elementToken}`: resolves a token of this session (the lookup `ui-act` will use). Replaced snapshot: `staleTarget` + reason `staleElementToken`; unknown, malformed, out-of-range or another session's token: `notFound` + reason `unknownElementToken` (no detail); window closed or replaced: `staleTarget`; after `session.stop`: `stopped`. Snapshots and tokens die with the session.
+- MCP tool `monio_get_window_state {target, maxDepth?, maxElements?}` (group `ui-tree`): picks (approves through the host policy) then snapshots; returns the JSON above. The screenshot stays in `monio_read_frame`.
+- Status: **SIMULATED** tests pass (`host/tests/ui_tree.rs`: tokens, replacement, stale/unknown/foreign tokens, unapproved and unapprovable windows, missing capability, limits, stop, MCP via the official rmcp client; `host/tests/no_ui_tree.rs` with `--no-default-features`: `notCompiledIn`; core unit tests `uitree::tests`). **REAL** `monio-ui-tree-helper` (Swift target `MonioUITree`, `AXUIElement`; maps AX windows to CGWindowIDs with the private `_AXUIElementGetWindow`, falling back to frame match): run once by hand on 2026-12-18 against `monio-fixture-window` only, over its stdio protocol (AX was already granted to the responsible process; checked with the helper's no-prompt `trusted` command): window A gave 6 elements (window, 3 title-bar buttons, group, title text), not truncated; `monio-window-helper` listed both fixture windows with pid, id, frame. The host-integrated REAL path (`monio-host --helper <capture> --window-helper ... --ui-tree-helper ...`) is **NOT RUN**: its targets come from the ScreenCaptureKit helper.
+- Owner step for the REAL path on another Mac or for a signed embedder: grant Accessibility (System Settings > Privacy & Security > Accessibility) to the app that launches `monio-ui-tree-helper` (TCC attributes it to the responsible process). Monio never prompts; without the grant `ui.snapshot` answers `consentNeeded` + next `openSettings`.
+- Decisions: (1) product name follows the repo's helper convention: target `MonioUITree`, executable product `monio-ui-tree-helper`; (2) the ui-tree helper finds the window's pid with `CGWindowListCopyWindowInfo` for that one window (so the `window` group is not required by `ui-tree`); (3) tree elements are a flat pre-order list with `parent` indexes rather than nested JSON, so limits and tokens are indexes; (4) tokens are session-bound and remembered (bounded, 1024) after replacement only to tell `stale` from `unknown`; (5) no `query`/`since` filters yet (design 5.2 lists them; deferred until `ui-act` needs them).
+
+### Group `input-control` (cargo feature `input-control`, default compiled, never granted by default) — S3, 2026-12-18
+- RPC `input.act {op, elementToken? | target + x,y, ...}` (capability `input.control`): ONE action in ONE window approved for the session. `op`: `click` (`button` left|right, `count` 1|2), `drag` (`x,y` to `toX,toY`), `scroll` (`dx,dy` points), `type` (`text`, into the element or the window's focused element), `key` (`key` + `modifiers` cmd|shift|alt|ctrl|fn), `set_value` (`elementToken` + `value`). Coordinates are window-relative points. Text is capped at 4096 characters.
+- Every success carries `delivery {mode: ax|pid-event|foreground, effect: confirmed|unverifiable}` (PARITY G5). `confirmed` only when the provider re-read the effect (the typed or set value); an AX press or a posted event is `unverifiable`.
+- Refusals, all typed, never prompted: replaced snapshot → `staleTarget` + `staleElementToken` (also when the live element no longer matches role and frame); element of another window than `target` → `notAuthorized` + `elementOutsideWindow`; unapproved window → `notAuthorized` + next `targets.pick`; secure text field for `type`/`set_value` (also a secure *focused* field for `type` without an element) → `notAuthorized` + `secureField`; point outside the window → `badRequest` + `outsideWindow`; only a foreground delivery would land (window not on screen) → `notAuthorized` + `foregroundRequired` unless the call passes `allowForeground: true` AND the session holds `input.control.foreground`; Accessibility or PostEvent access missing → `consentNeeded` + `accessibilityNotGranted` + next `openSettings`, and `session.open` denies `input.control` with reason `consentNeeded` up front. After `session.stop`: `stopped`; nothing is dispatched on any refusal.
+- MCP tools `monio_click`, `monio_type_text`, `monio_press_key`, `monio_scroll`, `monio_drag`, `monio_set_value` (group `input-control`): compiled, but **off unless named** in `monio mcp --tools ...`; they never pass `allowForeground`. Each picks the window through the host policy, then calls `input.act`.
+- REAL provider `monio-input-helper` (Swift target `MonioInputHelper`, `monio-host --input-helper PATH`): element tokens via `AXPress` / `AXShowMenu` / `AXValue`, pixels and keys via `CGEventPostToPid` with the window number set; it re-walks the tree with the same code as the ui-tree helper (shared read-only target `MonioAXRead`) and checks role and frame before acting; trust is read with `AXIsProcessTrusted()` and `CGPreflightPostEventAccess()` only. The foreground path (activate, raise, HID tap, pointer put back) exists but only runs when allowed.
+- Status: **SIMULATED** tests pass (`host/tests/input.rs`: every op and refusal, foreground flag + capability, Accessibility missing, not granted, no provider, stop, MCP off-by-default and acting when selected; `host/tests/no_input.rs` with `--no-default-features`: `notCompiledIn`). **REAL**, 2026-12-18, helpers over stdio against `monio-fixture-window --controls` only (no host; its targets need the ScreenCaptureKit helper), with WeChat frontmost the whole time:
+  - click the button by token: landed (`clicked 1`), `ax`/`unverifiable`;
+  - type `monio` into Name by token: landed (`text=monio`), reported `ax`/`confirmed`: the posted key events did not reach the inactive window, so the helper appended through `AXValue` and re-read it;
+  - `set_value` Name `Ada`: landed, `ax`/`confirmed`;
+  - Password type and set: refused `secureField`; pixel outside: refused `outsideWindow`;
+  - front app, pointer position and fixture activation unchanged throughout; no dialog appeared.
+  - **Pixel click by `CGEventPostToPid` did NOT land** in the inactive AppKit window (also with a first-mouse button, `--first-mouse`): reported honestly as `pid-event`/`unverifiable`. Known limitation; landing background pixel clicks on AppKit needs a private SkyLight route (as cua-driver does) or the foreground fallback. Recorded as follow-up, not attempted here.
+  - Host-integrated REAL path and the foreground fallback: **NOT RUN** (the fallback raises a window and moves the owner's pointer).
+- Runnable example: `native/client/examples/input_act.rs` (header shows the two commands; run here against a SIMULATED host: press `ax/unverifiable`, type `pid-event/confirmed`, pixel `pid-event/unverifiable`, outside refused).
+- Trimming: `scripts/group-markers-check.sh` also denies `CGEventPostToPid|AXUIElementPerformAction|AXUIElementSetAttributeValue` and `HelperInput|SyntheticInput|monio-input-helper` in the cut host and capture helper, denies the action symbols in the window and ui-tree helpers, and has positive controls in the default host and the input helper.
+- ui-tree change: elements now carry `secure`; a secure field's value is never returned (host strips it, helper never reads it).
+- Decisions (no owner question needed): (1) design 19 §5.2 listed no MCP tools for input; the slice brief asked for them, so they exist but are off unless named (default MCP stays read-only); (2) `input.control.foreground` is a separate capability in the same group, never implied by `input.control`; (3) cargo feature `input-control` requires `ui-tree` (tokens), and is in the host's and client's default features for development, while the capability is granted only by `--grant`; (4) the walk is shared code so a token index means the same element in both helpers; (5) an AX press reports `unverifiable` because nothing re-reads its effect.
+- Owner step for the REAL path on another Mac or a signed embedder: grant Accessibility to the app that launches `monio-input-helper` (it covers PostEvent on current macOS). Monio never prompts.
+### Group `display` (cargo feature `display`, default OFF) — G7, 2026-12-18
+
+One-shot screenshot of a whole display or a region (`capture.display`), capability `screen.display.read` (distinct from
+`screen.read`, which is frames of an approved window). Build: `cargo build -p monio-native-host --features display --bins` and
+`cargo build -p monio-native-client --features display --bin monio`. A host without the feature answers `notCompiledIn` even with a forged `--grant`.
+
+- RPCs: `display.list` (ids, `frame` in global points, `pixelSize`, `scale`, `primary`, `approved`; no names), `display.pick`
+  (`{displayId}`: the per-session approval; only `--approve all` approves a display, an app-name policy never does, because a
+  display shows everything on it), `display.capture` (`{displayId, region?, format?: png|jpeg, maxBytes?}`).
+- **Region convention:** `{x, y, w, h}` in whole PIXELS of that display's bitmap, local to the display, origin top-left, y down. Not points
+  (a 1440x900-point 2x display has 2880x1800 pixels), and independent of the display's global position (a display left of the primary has a negative global x
+  but its region still starts at 0,0). A region not fully inside the display is `badRequest`/`regionOutsideDisplay`, never clamped. Other typed
+  refusals: `emptyRegion`, `badRegion`, `regionTooLarge` (resourceLimit), `unknownDisplay` (notFound), `displayNotApproved` (notAuthorized, next `display.pick`),
+  `maxBytesExceeded` (resourceLimit; no image bytes in the refusal), `badFormat`, `formatUnsupported`, and `consentNeeded`/`screenRecordingNotGranted`.
+- Result: `{displayId, region, pixelSize, format, mime, bytes, maxBytes, dataB64, provider, simulated}`. The image travels inline in the 256 KiB control frame, so
+  `maxBytes` is clamped to 180000; ask for a region or `jpeg`. The data channel is not used (follow-up). The host never writes the image anywhere (tested: no file
+  appears, and none after a `kill -9`).
+- `--synthetic` serves SIMULATED displays 1 (2880x1800 px at scale 2), 2 (1920x1080, global x -1920) and 3 (160x100) as generated PNGs whose pixel (x, y) is
+  `(x mod 256, y mod 256, tag)`; no JPEG. REAL provider: `--display-helper PATH` = swift `monio-display-helper` (ScreenCaptureKit one-shot, preflight only; never
+  requests or prompts; without Screen Recording it answers `consentNeeded`). REAL path NOT RUN by the agent.
+- MCP: `monio_list_displays`, `monio_screenshot_display` (off unless named in `--tools`; picks the display, then captures; returns an image block).
+- Example: `cargo run -p monio-native-client --example display_shot -- RUNTIME_DIR --display 3 --region 0,0,64,64 --out /Volumes/Portable2TB/tmp/shot.png`.
+- Tests: `host/tests/display_{capture,refusals,process,helper,mcp,not_compiled}.rs`, `core/src/display.rs`, swift `MonioDisplayHelperTests`; markers in `scripts/group-markers-check.sh`.
+
+## Embedder lifetime and explicit token (Studio S03b, 2026-12-18)
+
+- Parent-death exit (unix): a `monio-host` started with `--token-fd N` polls its parent every 500 ms (`getppid()` against the parent recorded at startup). When the embedder is gone (SIGKILL included) the host runs the same shutdown as a normal stop (removes `host.sock` and `host.lock`, removes the runtime dir only if empty) and exits 0. A host started by launchd or by hand (no `--token-fd`) is unchanged. `--no-parent-watch` disables the watch for debugging.
+- Explicit-token connect: `Client::connect_with_token(runtime_dir, name, token)` in the Rust client, and `monio --runtime-dir DIR --token-env NAME <command>` in the CLI (the hex token is read from environment variable `NAME`, never from argv). `mcp` still connects with the token file only.
+- Status: SIMULATED tests pass (`host/tests/orphan.rs`: SIGKILLed `sh` intermediate takes its `monio-host` child down within 3 s and the socket is removed; control with `--no-parent-watch` keeps the host alive; `host/tests/token_client.rs`: connect with the explicit token and `host.describe`, wrong token refused, CLI `--token-env` lists targets and refuses a wrong token).
+- Not done: the Swift `MonioHostClient` still reads only the token file; SIGTERM still has no handler (default termination, no cleanup), so the parent-death path is the only graceful exit this slice adds.
+
+## Refusal and trimming tests (Studio S04, 2026-12-18)
+
+- Layered narrowing (`host/tests/s04_layers.rs`): one row per registry group. `host.describe`, `session.open` (granted or denied with a reason), the RPC method (typed refusal) and the MCP tool list must agree, and each layer only narrows. A group added to `capabilities.toml` without a row fails the test.
+- Forged grants and isolation (`s04_forged_grants.rs`): a `--grant` for a group the build lacks never enables it; a client cannot ask for more than the host granted; a second session cannot use another session's targets, subscriptions or element tokens.
+- Hostile input (`s04_malformed_frames.rs`): unknown methods, wrong types, missing fields, oversize or zero length prefixes, deep nesting and binary garbage. A non-request frame has no id to answer, so its connection is closed with no reply; the host stays up.
+- No prompt without a grant (`s04_no_prompt_without_grant.rs`): with `--helper` and no `--grant`, every data-returning call is refused before the helper receives a command. The helper process itself is spawned at host start, before any grant; it gets no command until a granted call.
+- MCP narrowing (`s04_mcp_narrowing.rs`): an unknown `--tools` name fails at launch, an unselected tool cannot run, and a selected tool without its grant is a tool error, not data.
+- Trimming evidence: `scripts/s04-trim-check.sh` calls `scripts/group-markers-check.sh` for the desktop groups and adds the audio check (`data.readAudio` absent from the `--no-default-features` host, present in the default host).
+- Run: `cargo build --workspace --bins` first (the `monio` CLI is a separate binary that the MCP tests start), then `cargo test -p monio-native-host --test s04_layers --test s04_forged_grants --test s04_malformed_frames --test s04_no_prompt_without_grant --test s04_mcp_narrowing`.
+
+## Screen recording group `record` (slice R2, 2026-12-18) — SIMULATED provider only
+
+Cargo feature `record` (host, off by default; `cargo build -p monio-native-host --features record`). Design:
+Drive `monio/2026-12-18-xross-kunkun-explore/05-record-trajectory-design.md`. The only provider wired so far is
+core's `SyntheticRecorder` (placeholder bytes, valid manifest); the REAL helper recorder is slice R4.
+
+- Host owner setup: `DesktopBackends.record = Some(RecordConfig { dir, limits, indicator, provider, .. })`, or CLI
+  `--record-provider synthetic --recordings-dir ABS_DIR [--record-max-seconds N] [--record-max-bytes N]
+  [--record-min-free-bytes N] [--record-indicator stderr|none]` (`stderr` is refused in release builds). No setting
+  starts a recording: only the `record.start` RPC does (one call site, test `record_one_call_site.rs`).
+- `host.describe` reports the group `available` only with a provider, a private (0700, own uid, not a symlink)
+  recordings directory that this host locks (`owner.lock`), and an indicator. Otherwise `backendUnavailable` with a
+  `detail`; `session.open` denies `screen.record` with `backendUnavailable`, `storageUnavailable` or
+  `indicatorMissing`.
+- Methods: `record.start {target, video?, systemAudio?, mic?, maxDurationS?, maxBytes?, minFreeBytes?}`,
+  `record.pause|resume|stop|state|release|discard {recordingId}`, `record.list`. Needs `screen.record` (+
+  `audio.system`/`audio.mic` for audio) and a target approved with `targets.pick`. One recording per host
+  (`busy/alreadyRecording`); limits only lower (`badRequest/limitAboveCeiling`, zero refused); wrong state is
+  `conflict/wrongState`; another session's recording is `notFound`.
+- Lifecycle: `session.stop`, lease expiry, disconnect and host shutdown finalize the owner's recording; a
+  panicking indicator stops it (`internal/indicatorFailed`); a recording whose wall time passes 2 x its max duration
+  ends `done/limitReached`. `record.release` returns `{dir, manifest}` of `<id>.rec` to the owner and forgets it.
+  `record.discard` DELETES the owner's finished recording (Trash, owner decision D3, is not implemented).
+- After a crash, leftover `<id>.partial` directories are listed by `record.list` as `recoverable`; they are never
+  deleted or renamed. Adopting one (`adoptPartial`) answers `unsupported/notSupported` until an owner hook exists.
+- Tests: `cargo test -p monio-native-host --features record` after
+  `cargo build -p monio-native-client --features record --bin monio` (the MCP test needs the record tools in the
+  CLI). The MCP record tools still answer `notCompiledIn` until slice R6 wires them.
+
+## Agent trajectory group `trajectory` (slice R7, 2026-12-18) — pure Rust, SIMULATED tests
+
+Cargo feature `trajectory` (core + host, off by default; `cargo build -p monio-native-host --features trajectory`).
+An audit folder of what ONE session did through this host. Default OFF: nothing is captured until an authorized
+session calls `trajectory.start`; while no trajectory is active the hooks are one atomic load and write nothing.
+
+- Host owner setup: `DesktopBackends.trajectory = Some(TrajectoryConfig { dir, limits, retain, export_policy })`, or
+  CLI `--trajectory-dir ABS_DIR [--trajectory-max-turns N] [--trajectory-max-bytes N] [--trajectory-retain
+  none|session] [--trajectory-export allow|deny]` (export defaults to deny). The directory must be private (0700,
+  own uid, not a symlink); a missing one is created 0700, an existing non-private one is refused and never re-moded;
+  the host locks it (`owner.lock`). No setting starts a trajectory (one call site, `trajectory_one_call_site.rs`).
+- Methods: `trajectory.start {options?: {screenshots: none|after, typedText: lengthOnly, tree: reference|inline},
+  maxTurns?, maxBytes?}`, `trajectory.stop|export|discard {trajId}`, `trajectory.state {trajId?}` (also lists
+  `recoverable` leftovers). Needs `trajectory.record`; export also needs `artifact.export` AND the host owner's
+  `export_policy` returning allow (none or a panic = `notAuthorized/exportDenied`). One active trajectory per host
+  (`busy/alreadyActive`); another session's id is `notFound`; `typedText` `sha256|plain` is
+  `notAuthorized/typedTextNotAllowed`; `screenshots: beforeAfter` is `unsupported/notSupported`.
+- Folder `<dir>/<id>.partial/`: `trajectory.json` (schema `monio.trajectory` v1: turns, bytes, options, redaction
+  policy, `complete`, `reason`, `droppedTurns`, `refusedAtLimit`, `screenshotsDroppedFrom`; unknown fields ignored,
+  a higher version refused) and one `turn-NNNN/` per call of `input.act`, `ui.snapshot`, `ui.element`,
+  `window.list`, `targets.pick`, `capture.latest` (refused calls too, code + reason only): `action.json`, optional
+  `tree.json` (inline option), optional `after.png|jpg|synthetic` = latest frame of the APPROVED window the turn acted
+  on, taken only from a capture subscription made after `trajectory.start` and only with `screen.read`.
+- Redaction happens before bytes are queued: typed text and set values as LENGTH only; secure fields show only the
+  refusal (no text, no length); single printable key presses are `keyRedacted`; no values in trees; no window
+  titles; no `capture.latest` payloads; parameters and results are copied by allow-list.
+- Limits (default 500 turns, 200 MB): screenshots stop from the turn where the folder reaches 80 % of `maxBytes`; a
+  turn that does not fit drops its screenshot, then its tree, then becomes a stub; once the folder is full (turns
+  reached, or under 1 KiB left) the owner's further turn calls are REFUSED before dispatch with `busy/limitReached`,
+  so no action happens unrecorded. Stop or export to continue.
+- Retention: an unexported trajectory is DELETED at session end (stop, close, lease expiry, disconnect) and at a clean
+  host exit; with `--trajectory-retain none` already at `trajectory.stop`. `trajectory.export` finalizes the manifest
+  and renames the folder to `<id>.traj` in one `rename(2)`, hands the path to the owner and forgets it. After
+  `kill -9`, the next host lists the `<id>.partial` as recoverable and never deletes, renames or exports it
+  (`adoptPartial` answers `unsupported/notSupported`).
+- Tests: `cargo build -p monio-native-client --features trajectory --bin monio` then
+  `cargo test -p monio-native-host --features trajectory` (the MCP test needs the trajectory tools in the CLI). The
+  MCP trajectory tools are listed only when named but still answer `notCompiledIn` until slice R8 wires them.
+## Real record helper (slice R4, 2026-12-18) — REAL process, SYNTHETIC sources
+
+`monio-host --record-helper ABS_PATH --recordings-dir ABS_DIR ...` (feature `record`; refused with exit 2 when the group is not
+compiled in, exclusive with `--record-provider`) wires `HelperRecorder` (`host/src/record_helper.rs`) instead of the SIMULATED
+provider. It spawns the Swift `monio-record-helper` (`swift/Sources/MonioRecordHelper`) lazily at `record.start`, one process per
+recording; `host.describe` reports provider `helper-synthetic`, `simulated: true` because the helper's frames and tone are generated,
+not captured (ScreenCaptureKit is slice R5).
+
+- Bounded waits (the host calls the provider under its table lock): start and every command reply 5 s, finalize 15 s
+  (`HelperTimeouts`, defaults). On timeout the helper is killed, the recording ends `failed` (`finalizeFailed` / start refused with
+  `sourceFailed`), the `.partial` stays, never a `.rec`. A helper that dies mid-recording makes the recording `failed`/`crash`.
+- Host death (even `kill -9`): the helper sees stdin close, finalizes its files and exits by itself (test
+  `kill9_of_the_host_makes_the_helper_finalize_and_exit_by_itself`; negative control: with the stdin-close finalize removed that test
+  fails). Recording ids are random (128 bit) and come from the provider.
+- Tests: `cd swift && swift build --product monio-record-helper && swift test --filter MonioRecordHelperTests`; then
+  `MONIO_RECORD_HELPER=/abs/monio-record-helper cargo test -p monio-native-host --features record --test record_helper_e2e`
+  (also found at `swift/.build/debug` or `$MONIO_BUILD_DIR/monio-swift/debug`; a missing helper fails the test). Media is checked
+  with `ffprobe` when installed, else an `ftyp` check.
+- Trimming: `scripts/group-markers-check.sh` now also asserts that only `monio-record-helper` carries `MonioRecorder`,
+  `MonioRecordHelper` and `AVAssetWriter`, and that the cut host lacks `HelperRecorder`.
+- Known R3 writer flake (fragmented mp4 sometimes fails once a recording passes 1 s): see
+  `swift/Sources/MonioRecordHelper/README.md`.
+
+## Input hook and inject (G14, 2026-12-18): groups `input-hook` / `input-inject` — SIMULATED tests, REAL provider code-only
+
+monio's original global hook (`listen`/`grab`) and `simulate`, exposed through the host as two separate groups.
+Cargo features `input-hook` and `input-inject` are **off by default** and in no profile; the monio library is an
+optional dependency linked only with one of them (`scripts/group-markers-check.sh` checks the cut and default hosts
+contain no hook markers; `cargo tree` for cua/studio shows no `monio` crate). **Not exposed over MCP, in any build**:
+the groups own no MCP tool, and `monio mcp --tools <anything with hook/inject/grab>` is a launch error. Embedder-only RPC.
+
+| Item | Rule |
+|---|---|
+| Capabilities | `input.hook.listen`, `input.hook.listen.keys` (printable key content), `input.hook.grab` (blocking); `input.inject`, `input.inject.keys`. None is implied by `input.control` or `screen.*`. |
+| Policy | Mandatory `--input-hook-policy ABS_FILE` (owner-owned, not group/world-writable, regular file, <= 64 KiB). Without it both groups are `backendUnavailable` + `policyMissing`; an invalid file is a launch error (exit 2). |
+| Policy JSON | `{"classes":["pointer-move","button","wheel","key"], "keys":"none"\|"modifiers"\|"all" (default none), "rate":N (<=1000/s), "maxDurationSeconds":N (<=3600), "indicator":true (required), "escapeChord":"ctrl+opt+cmd+esc", "allowGrab":false, "heartbeatSeconds":10, "bufferEvents":1024, "inject":{"ratePerSecond":N (<=500), "maxPerSession":N}}` |
+| Redaction | Printable key content leaves the host only with `keys:"all"` AND `input.hook.listen.keys`; otherwise key events carry class, kind, modifier state and `key:"redacted"` (`keys:"modifiers"` names only modifiers, Escape, F-keys, arrows, Home/End/PageUp/PageDown). `typed` events are dropped unless `all`. |
+| Secure input | While macOS secure event input is on, every key event is suppressed (counted, `secureInputActive`), never blocked. |
+| Escape chord | >= 2 modifiers + Esc/F-key. Always ends the hook (listen or grab); its key events are never delivered or blocked; grab needs it (`escapeChordMissing`); injection is refused while it is held (`escapeChordHeld`). |
+| Ends | `inputhook.stop`, escape chord, session stop/close, lease expiry, client disconnect, SIGTERM/host exit, `limitReached` (duration), `heartbeatLost` (no `inputhook.poll`/`state` within `heartbeatSeconds`), `indicatorFailed`. kill -9: the OS removes the dead process's tap (REAL: NOT VERIFIED). |
+| Delivery | Bounded in-memory ring, owner session only, `inputhook.poll {max, timeoutMs}`. Nothing on disk; record/trajectory never see these events. Provenance `synthetic` only for this host's own injections (monio `ThisMonioSession`), else `unknown`; never `physical` from the REAL provider. |
+| Inject | `inputinject.send {target, events}`: `target` must be approved via `targets.pick` (scope), pointer points window-relative and inside the window; keys need `input.inject.keys`, refused under secure input; per-second and per-session caps (`rateLimited`, `sessionCapReached`). |
+| Permissions | Read-only preflight (`CGPreflightListenEventAccess`, `AXIsProcessTrusted`, `CGPreflightPostEventAccess`); never requested: `consentNeeded`. Windows/Linux: `backendUnavailable` + `platformNotImplemented`. |
+
+Tests (SIMULATED): `host/tests/inputhook_*.rs` (`cargo test -p monio-native-host --features input-hook,input-inject`),
+`inputhook_not_compiled.rs` in the default build, core `inputhook::tests`.
+
+Owner-run REAL commands (macOS; NOT RUN by any agent; need Input Monitoring for `monio-host`, plus Accessibility for
+grab/inject, granted by the owner in System Settings — monio never prompts):
+```bash
+cd native && cargo build -p monio-native-host --features input-hook,input-inject --bins
+cargo build -p monio-native-client --features input-hook,input-inject --example input_hook_demo
+printf '%s' '{"classes":["pointer-move","button","wheel","key"],"keys":"none","rate":200,"maxDurationSeconds":30,"indicator":true,"escapeChord":"ctrl+opt+cmd+esc"}' > /Volumes/Portable2TB/tmp/ih-policy.json && chmod 600 /Volumes/Portable2TB/tmp/ih-policy.json
+# The capture side needs a helper (or use --synthetic for capture AND hook: then the hook is SIMULATED, not real).
+$CARGO_TARGET_DIR/debug/monio-host --runtime-dir /Volumes/Portable2TB/tmp/ih-rt --helper <monio-capture-helper> \
+  --input-hook-policy /Volumes/Portable2TB/tmp/ih-policy.json --input-hook-indicator stderr --grant input.hook.listen &
+$CARGO_TARGET_DIR/debug/examples/input_hook_demo --real --runtime-dir /Volumes/Portable2TB/tmp/ih-rt
+# Expect: pointer/button/wheel events with provenance "unknown", key events with key "redacted"; ctrl+opt+cmd+esc ends it.
+```
+SIMULATED demo: `cargo run -p monio-native-client --features input-hook,input-inject --example input_hook_demo -- --synthetic`.
+Release builds refuse `--input-hook-indicator stderr` (no real indicator UI exists yet), so a release host reports
+`indicatorMissing` until an embedder installs a `HookIndicator`.
