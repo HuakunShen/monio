@@ -55,8 +55,8 @@ pub const GROUPS: &[Group] = &[
         Some("window"),
         "act",
     )
-    .methods(&["window.list"])
-    .tools(&["monio_list_windows"]),
+    .methods(&["window.list", "window.manage"])
+    .tools(&["monio_list_windows", "monio_manage_window"]),
     g(
         "trajectory",
         &["trajectory.record", "artifact.export"],
@@ -120,7 +120,11 @@ pub const GROUPS: &[Group] = &[
     // window). Risk `read`; the host additionally requires a per-session display approval (`display.pick`).
     g("display", &["screen.display.read"], Some("display"), "read")
         .methods(&["display.list", "display.pick", "display.capture"])
-        .tools(&["monio_list_displays", "monio_screenshot_display"]),
+        .tools(&[
+            "monio_list_displays",
+            "monio_screenshot_display",
+            "monio_zoom",
+        ]),
     // batch (G11): `batch.run` and `batch.script` run RPC calls in order. Always compiled, owns no capability: every
     // step is checked exactly as the same call made alone (host/src/server.rs `run_batch` / `run_script`). MCP tools
     // off unless named.
@@ -357,7 +361,11 @@ mod tests {
         );
         assert_eq!(
             d.mcp_tools.to_vec(),
-            vec!["monio_list_displays", "monio_screenshot_display"]
+            vec![
+                "monio_list_displays",
+                "monio_screenshot_display",
+                "monio_zoom"
+            ]
         );
         assert_eq!(group_of("screen.display.read").unwrap().id, "display");
         assert_eq!(group_of("screen.read").unwrap().id, "screen");

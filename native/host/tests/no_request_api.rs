@@ -40,6 +40,7 @@ const HELPER_CLOSURE: &[&str] = &[
     "MonioRecordManifest",
     "MonioUITree",
     "MonioWindowHelper",
+    "MonioWindowManageHelper",
 ];
 
 /// Swift files that keep a user-gesture request path (GUI apps and embedder libraries, never spawned by the host).

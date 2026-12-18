@@ -386,6 +386,45 @@ async fn json_tool(
 }
 
 #[cfg(feature = "window")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WindowFrameArgs {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+#[cfg(feature = "window")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ManageWindowArgs {
+    /// operation: focus, setFrame, launchApp, or killApp
+    op: String,
+    /// target id from monio_list_targets or monio_list_windows (for focus / setFrame)
+    #[serde(default)]
+    target: Option<String>,
+    /// native window id from monio_list_windows (for focus / setFrame)
+    #[serde(default)]
+    window_id: Option<String>,
+    /// process id (for focus / killApp)
+    #[serde(default)]
+    pid: Option<i64>,
+    /// window frame {x, y, w, h} in display points (required for setFrame, w > 0 and h > 0)
+    #[serde(default)]
+    frame: Option<WindowFrameArgs>,
+    /// application bundle identifier (for launchApp / killApp)
+    #[serde(default)]
+    bundle_id: Option<String>,
+    /// application bundle path (for launchApp)
+    #[serde(default)]
+    app_path: Option<String>,
+    /// force termination (optional for killApp, default false)
+    #[serde(default)]
+    force: Option<bool>,
+}
+
+#[cfg(feature = "window")]
 #[tool_router(router = window_router)]
 impl Server {
     #[tool(
@@ -395,6 +434,42 @@ impl Server {
         json_tool(self.inner.clone(), |c| {
             c.call("window.list", serde_json::json!({}))
                 .map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Manage windows and apps (group window, capability window.manage): focus/raise a window or pid, setFrame {x,y,w,h}, launchApp (bundleId or appPath), or killApp (pid or bundleId). Window-targeted ops require an approved window."
+    )]
+    async fn monio_manage_window(
+        &self,
+        Parameters(a): Parameters<ManageWindowArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        json_tool(self.inner.clone(), move |c| {
+            let mut p = serde_json::json!({ "op": a.op });
+            if let Some(t) = a.target {
+                c.pick(&TargetRef(t.clone())).map_err(|e| e.to_string())?;
+                p["target"] = t.into();
+            }
+            if let Some(wid) = a.window_id {
+                p["windowId"] = wid.into();
+            }
+            if let Some(pid) = a.pid {
+                p["pid"] = pid.into();
+            }
+            if let Some(f) = a.frame {
+                p["frame"] = serde_json::json!({"x": f.x, "y": f.y, "w": f.w, "h": f.h});
+            }
+            if let Some(bid) = a.bundle_id {
+                p["bundleId"] = bid.into();
+            }
+            if let Some(ap) = a.app_path {
+                p["appPath"] = ap.into();
+            }
+            if let Some(force) = a.force {
+                p["force"] = force.into();
+            }
+            c.call("window.manage", p).map_err(|e| e.to_string())
         })
         .await
     }
@@ -655,6 +730,46 @@ struct ScreenshotArgs {
 }
 
 #[cfg(feature = "display")]
+#[derive(serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ZoomRegionArgs {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+#[cfg(feature = "display")]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ZoomArgs {
+    /// display id from monio_list_displays (defaults to primary display when omitted)
+    #[serde(default)]
+    display_id: Option<String>,
+    /// display-local pixel region {x,y,w,h}, origin top-left; must lie inside the display (never clamped)
+    #[serde(default)]
+    region: Option<ZoomRegionArgs>,
+    /// top-left pixel x (alternative to `region`)
+    #[serde(default)]
+    x: Option<i64>,
+    /// top-left pixel y (alternative to `region`)
+    #[serde(default)]
+    y: Option<i64>,
+    /// region width in pixels (alternative to `region`)
+    #[serde(default)]
+    w: Option<i64>,
+    /// region height in pixels (alternative to `region`)
+    #[serde(default)]
+    h: Option<i64>,
+    /// png (default) or jpeg
+    #[serde(default)]
+    format: Option<String>,
+    /// largest image in bytes (default and maximum 180000: the image travels inline)
+    #[serde(default)]
+    max_bytes: Option<u64>,
+}
+
+#[cfg(feature = "display")]
 #[tool_router(router = display_router)]
 impl Server {
     #[tool(
@@ -695,6 +810,91 @@ impl Server {
                 if let Some(r) = a.region {
                     p["region"] = r;
                 }
+                if let Some(f) = a.format {
+                    p["format"] = f.into();
+                }
+                if let Some(n) = a.max_bytes {
+                    p["maxBytes"] = n.into();
+                }
+                c.call("display.capture", p).map_err(|e| display_err(T, e))
+            })
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        Ok(match r {
+            Ok(mut v) => {
+                let data = v
+                    .as_object_mut()
+                    .and_then(|o| o.remove("dataB64"))
+                    .unwrap_or_default();
+                let mime = v["mime"].as_str().unwrap_or("image/png").to_string();
+                CallToolResult::success(vec![
+                    ContentBlock::image(data.as_str().unwrap_or_default().to_string(), mime),
+                    ContentBlock::text(v.to_string()),
+                ])
+            }
+            Err(e) => err_result(e),
+        })
+    }
+
+    #[tool(
+        description = "Zoom into a display-local pixel region {x,y,w,h} of a display (group display, capability screen.display.read). Convenience wrapper over display.capture for CUA zoom parity; returns an image."
+    )]
+    async fn monio_zoom(
+        &self,
+        Parameters(a): Parameters<ZoomArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        const T: &str = "monio_zoom";
+        let has_flat = a.x.is_some() || a.y.is_some() || a.w.is_some() || a.h.is_some();
+        let region_val = match (a.region, a.x, a.y, a.w, a.h) {
+            (Some(_), _, _, _, _) if has_flat => {
+                return Ok(err_result(
+                    serde_json::json!({"tool": T, "code": "badRequest", "reason": "badRegion"})
+                        .to_string(),
+                ));
+            }
+            (Some(r), None, None, None, None) => {
+                serde_json::json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h})
+            }
+            (None, Some(x), Some(y), Some(w), Some(h)) => {
+                serde_json::json!({"x": x, "y": y, "w": w, "h": h})
+            }
+            _ => {
+                return Ok(err_result(
+                    serde_json::json!({"tool": T, "code": "badRequest", "reason": "badRegion"})
+                        .to_string(),
+                ));
+            }
+        };
+        let inner = self.inner.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            inner.with_client(|c| {
+                let display_id = match a.display_id {
+                    Some(id) => id,
+                    None => {
+                        let list = c
+                            .call("display.list", serde_json::json!({}))
+                            .map_err(|e| display_err(T, e))?;
+                        let displays = list["displays"].as_array().ok_or_else(|| {
+                            serde_json::json!({"tool": T, "code": "notFound", "reason": "unknownDisplay"}).to_string()
+                        })?;
+                        let chosen = displays
+                            .iter()
+                            .find(|d| d["primary"].as_bool() == Some(true))
+                            .or_else(|| displays.first())
+                            .and_then(|d| d["displayId"].as_str())
+                            .ok_or_else(|| {
+                                serde_json::json!({"tool": T, "code": "notFound", "reason": "unknownDisplay"}).to_string()
+                            })?;
+                        chosen.to_string()
+                    }
+                };
+                c.call(
+                    "display.pick",
+                    serde_json::json!({"displayId": display_id}),
+                )
+                .map_err(|e| display_err(T, e))?;
+                let mut p = serde_json::json!({"displayId": display_id, "region": region_val});
                 if let Some(f) = a.format {
                     p["format"] = f.into();
                 }
@@ -1206,7 +1406,10 @@ const BASE_TOOLS: &[ToolEntry] = &[
     ("monio_run_script", "batch", &[], false),
 ];
 #[cfg(feature = "window")]
-const WINDOW_TOOLS: &[ToolEntry] = &[("monio_list_windows", "window", &["window.list"], true)];
+const WINDOW_TOOLS: &[ToolEntry] = &[
+    ("monio_list_windows", "window", &["window.list"], true),
+    ("monio_manage_window", "window", &["window.manage"], false),
+];
 #[cfg(not(feature = "window"))]
 const WINDOW_TOOLS: &[ToolEntry] = &[];
 #[cfg(feature = "ui-tree")]
@@ -1254,6 +1457,7 @@ const DISPLAY_TOOLS: &[ToolEntry] = &[
         &["screen.display.read"],
         false,
     ),
+    ("monio_zoom", "display", &["screen.display.read"], false),
 ];
 #[cfg(not(feature = "display"))]
 const DISPLAY_TOOLS: &[ToolEntry] = &[];

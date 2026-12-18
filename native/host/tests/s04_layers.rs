@@ -276,8 +276,8 @@ fn mcp_tool_list_is_the_compiled_default_set_plus_what_is_named() {
     }
     let cli = monio_cli();
     let h = host_all_granted();
-    // Tools that are compiled but off until named: the acting ones, display screenshots, G11 batch/script, menu, scroll-capture, and cursor.
-    let acting: Vec<&str> = GROUPS
+    // Tools that are compiled but off until named: the acting ones, display screenshots/zoom, G11 batch/script, menu, scroll-capture, and cursor.
+    let mut acting: Vec<&str> = GROUPS
         .iter()
         .filter(|g| {
             matches!(
@@ -287,6 +287,7 @@ fn mcp_tool_list_is_the_compiled_default_set_plus_what_is_named() {
         })
         .flat_map(|g| g.mcp_tools.iter().copied())
         .collect();
+    acting.push("monio_manage_window");
     // Default launch: every compiled tool except the acting (input-control) tools, which need a name in --tools.
     let mut want_default: Vec<String> = GROUPS
         .iter()

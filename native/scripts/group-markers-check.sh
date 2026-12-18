@@ -30,7 +30,7 @@ need() {
 }
 ACT='CGEventPostToPid|AXUIElementPerformAction|AXUIElementSetAttributeValue'
 OS="CGWindowListCopyWindowInfo|AXUIElementCopyAttributeValue|AXUIElementCreateApplication|$ACT"
-CODE='HelperWindows|SyntheticWindows|HelperUiTree|SyntheticUiTree|SnapshotStore|HelperInput|SyntheticInput'
+CODE='HelperWindows|SyntheticWindows|HelperWindowManage|SyntheticWindowManage|HelperUiTree|SyntheticUiTree|SnapshotStore|HelperInput|SyntheticInput'
 # Group `record` (R4): the recorder and its helper carry these; no other product may (the cua profile must not contain them).
 REC='MonioRecorder|MonioRecordHelper|AVAssetWriter'
 CODE="$CODE|HelperRecorder|SyntheticRecorder"
@@ -43,10 +43,10 @@ deny "$CUT/release/monio-host" "$OS|$CODE" "host --no-default-features"
 deny "$SB/debug/monio-capture-helper" "$OS" "monio-capture-helper"
 deny "$FULL/debug/monio-host" "$DISPCODE" "host default features (no display)"
 deny "$SB/debug/monio-window-helper" "$ACT" "monio-window-helper (no input actions)"
-for h in monio-capture-helper monio-window-helper monio-ui-tree-helper monio-input-helper; do
+for h in monio-capture-helper monio-window-helper monio-window-manage-helper monio-ui-tree-helper monio-input-helper; do
   [ -f "$SB/debug/$h" ] && deny "$SB/debug/$h" "$REC" "$h (no recorder symbols)"
 done
-for h in monio-capture-helper monio-window-helper monio-ui-tree-helper monio-input-helper monio-record-helper; do
+for h in monio-capture-helper monio-window-helper monio-window-manage-helper monio-ui-tree-helper monio-input-helper monio-record-helper; do
   [ -f "$SB/debug/$h" ] && deny "$SB/debug/$h" "$SHOT|DisplayHelperCore" "$h (no display screenshot code)"
 done
 need "$DISP/debug/monio-host" "HelperDisplay" "host --features display (control)"
@@ -92,8 +92,14 @@ if [ -f "$SB/debug/monio-scroll-helper" ]; then
   deny "$SB/debug/monio-scroll-helper" "AVAssetWriter|CGRequestScreenCaptureAccess" "monio-scroll-helper (no recorder or permission prompt)"
 fi
 need "$FULL/debug/monio-host" "HelperWindows" "host default features (window)"
+need "$FULL/debug/monio-host" "HelperWindowManage" "host default features (window manage)"
 need "$FULL/debug/monio-host" "HelperInput" "host default features (input-control)"
 need "$SB/debug/monio-window-helper" "CGWindowListCopyWindowInfo" "monio-window-helper"
+if [ -f "$SB/debug/monio-window-manage-helper" ]; then
+  need "$SB/debug/monio-window-manage-helper" "AXUIElementSetAttributeValue" "monio-window-manage-helper (AX set attribute)"
+  need "$SB/debug/monio-window-manage-helper" "AXIsProcessTrusted" "monio-window-manage-helper (AX preflight)"
+  deny "$SB/debug/monio-window-manage-helper" "AVAssetWriter|SCScreenshotManager|CGRequestScreenCaptureAccess|CGWindowListCopyWindowInfo" "monio-window-manage-helper (no recorder, display, permission prompt, or CGWindowList)"
+fi
 if [ -f "$SB/debug/monio-ui-tree-helper" ]; then
   need "$SB/debug/monio-ui-tree-helper" "AXUIElementCopyAttributeValue" "monio-ui-tree-helper"
   deny "$SB/debug/monio-ui-tree-helper" "$ACT" "monio-ui-tree-helper (no input actions)"

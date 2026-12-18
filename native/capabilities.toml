@@ -59,11 +59,11 @@ capabilities = ["ui.act"]
 risk = "act"
 
 [group.window]
-# window.list is read-only (no titles for unapproved windows); window.manage (frame, raise) is the act part.
+# window.list is read-only (no titles for unapproved windows); window.manage (focus, setFrame, launchApp, killApp) is the act part.
 capabilities = ["window.list", "window.manage"]
 cargo_feature = "window"
-rpc_methods = ["window.list"]
-mcp_tools = ["monio_list_windows"]
+rpc_methods = ["window.list", "window.manage"]
+mcp_tools = ["monio_list_windows", "monio_manage_window"]
 risk = "act"
 
 # record: owns `screen.record` (the capability was registered here before R0; it stays here, not in `screen`). Cargo
@@ -107,7 +107,7 @@ risk = "act"
 capabilities = ["screen.display.read"]
 cargo_feature = "display"
 rpc_methods = ["display.list", "display.pick", "display.capture"]
-mcp_tools = ["monio_list_displays", "monio_screenshot_display"]
+mcp_tools = ["monio_list_displays", "monio_screenshot_display", "monio_zoom"]
 risk = "read"
 
 # batch (G11): `batch.run` and `batch.script` run RPC calls in order. Always compiled and owns NO capability: each
