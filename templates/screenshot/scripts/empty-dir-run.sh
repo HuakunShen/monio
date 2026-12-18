@@ -13,6 +13,7 @@ REPO="$(cd "$HERE/../.." && pwd)"                 # the monio checkout (worktree
 OUT_ROOT="${OUT_ROOT:-/Volumes/Portable2TB/build/monio-s07-empty}"
 CARGO_TARGET="${CARGO_TARGET:-/Volumes/Portable2TB/build/monio-s07-cargo}"
 RUNTIME_ROOT="${RUNTIME_ROOT:-/Volumes/Portable2TB/tmp/s07-rt}"
+export MONIO_OCR_TMP="${MONIO_OCR_TMP:-/Users/hk/.xross-tmp}"  # OCR fixtures (disk policy: not the system temp dir)
 for p in "$OUT_ROOT" "$CARGO_TARGET" "$RUNTIME_ROOT"; do
   case "$p" in /Volumes/Portable2TB/*) ;; *) echo "FAIL: $p must be under /Volumes/Portable2TB (disk policy)"; exit 1 ;; esac
 done
@@ -102,7 +103,7 @@ EXP_W=$((300 * SCALE)); EXP_H=$((200 * SCALE))
 echo "--- run: --synthetic --auto-select 100,100,300,200 (primary display scale ${SCALE}x, expect ${EXP_W}x${EXP_H})"
 RUNOUT="$DIR/run.stdout"; RUNERR="$DIR/run.stderr"
 MONIO_RUNTIME_ROOT="$RUNTIME_ROOT" "$APP/Contents/MacOS/ScreenshotTemplate" \
-  --synthetic --auto-select 100,100,300,200 --out "$DIR/shot.png" --digest-out "$DIR/digest.json" --quit-after-pick \
+  --synthetic --auto-select 100,100,300,200 --out "$DIR/shot.png" --digest-out "$DIR/digest.json" --ocr-out "$DIR/ocr.json" --quit-after-pick \
   >"$RUNOUT" 2>"$RUNERR"
 RC=$?
 echo "stdout: $(cat "$RUNOUT")"; [ -s "$RUNERR" ] && { echo "stderr:"; cat "$RUNERR"; }
@@ -126,6 +127,26 @@ check "headless digest of shot.png equals digest.json" python3 -I - "$DIR/digest
 import json, sys
 a, b = (json.load(open(p)) for p in sys.argv[1:3])
 assert a == b, "digests differ"
+PY
+check "ocr.json (in-app OCR of the shot) parses and has the fields" python3 -I - "$DIR/ocr.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+need = ["lines", "fullText", "languageHint", "durationMs"]
+assert all(k in d for k in need), [k for k in need if k not in d]
+assert isinstance(d["lines"], list)
+for l in d["lines"]:
+  assert set(["text", "confidence", "box"]) <= set(l), l
+  assert set(["x", "y", "width", "height"]) <= set(l["box"]), l["box"]
+PY
+OCR_HEADLESS_RC=0
+# perl alarm: SIGALRM after 60 s terminates the app (exec keeps the pid), so a hang fails instead of blocking.
+perl -e 'alarm shift; exec @ARGV or die "exec: $!"' 60 "$APP/Contents/MacOS/ScreenshotTemplate" --headless-ocr "$DIR/shot.png" --ocr-out "$DIR/ocr-headless.json" 2>"$DIR/ocr-headless.stderr" || OCR_HEADLESS_RC=$?
+check "headless OCR of shot.png exits 0 (got $OCR_HEADLESS_RC)" test "$OCR_HEADLESS_RC" = 0
+check "headless OCR has the same lines as the in-app OCR" python3 -I - "$DIR/ocr.json" "$DIR/ocr-headless.json" <<'PY'
+import json, sys
+a, b = (json.load(open(p)) for p in sys.argv[1:3])
+assert a["lines"] == b["lines"], "OCR lines differ between the app and the headless path"
+assert a["fullText"] == b["fullText"]
 PY
 HOST_PID="$(python3 -I -c 'import json,sys; print(json.loads(open(sys.argv[1]).read())["hostPid"])' "$RUNOUT" 2>/dev/null || echo 0)"
 echo "host pid reported by the app: $HOST_PID"

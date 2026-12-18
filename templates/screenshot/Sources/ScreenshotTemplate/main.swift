@@ -1,4 +1,4 @@
-// App shell (not a copy-me file): flag parsing, headless digest, window, and the app delegate.
+// App shell (not a copy-me file): flag parsing, headless digest and OCR, window, and the app delegate.
 import AppKit
 import SwiftUI
 
@@ -20,6 +20,23 @@ if let path = launch.headlessDigest {
     exit(0)
   } catch {
     stderrLine("digest failed: \(error)")
+    exit(4)
+  }
+}
+
+// Consumer 3 without any UI: no NSApplication, no host. Writes --ocr-out, or prints to stdout.
+if let path = launch.headlessOCR {
+  do {
+    let result = try OCRConsumer.recognize(pngAt: URL(fileURLWithPath: path))
+    let data = try OCRConsumer.json(result)
+    if let out = launch.ocrOut {
+      try data.write(to: URL(fileURLWithPath: out))
+    } else {
+      print(String(decoding: data, as: UTF8.self))
+    }
+    exit(0)
+  } catch {
+    stderrLine("ocr failed: \(error)")
     exit(4)
   }
 }

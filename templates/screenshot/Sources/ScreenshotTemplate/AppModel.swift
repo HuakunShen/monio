@@ -101,6 +101,18 @@ final class AppModel: ObservableObject {
         report["reason"] = "write: \(error)"
       }
     }
+    if code == 0, let ocrOut = options.ocrOut, let shot = store.latest {
+      do {
+        let result = try OCRConsumer.recognize(shot: shot)
+        try OCRConsumer.json(result).write(to: URL(fileURLWithPath: ocrOut))
+        report["ocr"] = ocrOut
+        report["ocrLines"] = result.lines.count
+      } catch {
+        code = 4
+        report["outcome"] = "failed"
+        report["reason"] = "ocr: \(error)"
+      }
+    }
     if options.quitAfterPick {
       host.stop()  // exit() does not run deinit, so stop the child explicitly
       let data = (try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])) ?? Data()
