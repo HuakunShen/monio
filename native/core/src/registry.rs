@@ -172,6 +172,19 @@ pub const GROUPS: &[Group] = &[
             "monio_cursor_click",
             "monio_cursor_hide",
         ]),
+    g(
+        "annotation",
+        &["screen.annotate"],
+        Some("annotation"),
+        "act",
+    )
+    .methods(&[
+        "annotation.draw",
+        "annotation.update",
+        "annotation.remove",
+        "annotation.clear",
+        "annotation.pointer",
+    ]),
     g("mcp", &[], None, "none"),
 ];
 

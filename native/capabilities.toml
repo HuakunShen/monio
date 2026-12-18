@@ -157,6 +157,13 @@ rpc_methods = ["cursor.show", "cursor.move", "cursor.click", "cursor.hide", "cur
 mcp_tools = ["monio_cursor_move", "monio_cursor_click", "monio_cursor_hide"]
 risk = "none"
 
+# annotation (A0-A1): click-through transparent vector annotation overlay. Cargo feature `annotation` off by default.
+[group.annotation]
+capabilities = ["screen.annotate"]
+cargo_feature = "annotation"
+rpc_methods = ["annotation.draw", "annotation.update", "annotation.remove", "annotation.clear", "annotation.pointer"]
+risk = "act"
+
 [group.mcp]
 capabilities = []
 risk = "none"

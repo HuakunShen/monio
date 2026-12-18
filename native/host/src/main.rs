@@ -75,6 +75,11 @@ fn main() {
     let mut display_helper: Option<String> = None;
     let mut menu_helper: Option<String> = None;
     let mut cursor_helper: Option<String> = None;
+    #[cfg_attr(
+        not(feature = "annotation"),
+        allow(unused_variables, unused_assignments)
+    )]
+    let mut annotation_helper: Option<String> = None;
     let mut auto_cursor = false;
     let mut no_auto_cursor = false;
     let mut encode_helper: Option<String> = None;
@@ -217,6 +222,18 @@ fn main() {
                     std::process::exit(2);
                 }
                 cursor_helper = a.next();
+            }
+            "--annotation-helper" => {
+                if !cfg!(feature = "annotation") {
+                    eprintln!(
+                        "--annotation-helper: group annotation is not compiled into this host"
+                    );
+                    std::process::exit(2);
+                }
+                #[allow(unused_assignments)]
+                {
+                    annotation_helper = a.next();
+                }
             }
             "--auto-cursor" => {
                 if !cfg!(feature = "cursor") {
@@ -547,6 +564,31 @@ fn main() {
             desktop.auto_cursor = false;
         }
     }
+    #[cfg(feature = "annotation")]
+    {
+        use monio_native_core::annotation::{AnnotationProvider, SyntheticAnnotation};
+        if let Some(p) = &annotation_helper {
+            if !std::path::Path::new(p).is_file() {
+                eprintln!("cannot find annotation helper {p}");
+                std::process::exit(3);
+            }
+            desktop.annotation = Some(std::sync::Arc::new(
+                monio_native_host::annotation::HelperAnnotation::new(p),
+            ) as std::sync::Arc<dyn AnnotationProvider>);
+        } else if synthetic {
+            desktop.annotation = Some(std::sync::Arc::new(SyntheticAnnotation::new())
+                as std::sync::Arc<dyn AnnotationProvider>);
+        } else if let Some(p) = discover_sibling_helper(
+            "monio-cursor-helper",
+            cursor_helper.as_deref().or(input_helper.as_deref()),
+        ) {
+            desktop.annotation = Some(std::sync::Arc::new(
+                monio_native_host::annotation::HelperAnnotation::new(p),
+            ) as std::sync::Arc<dyn AnnotationProvider>);
+        } else {
+            desktop.annotation = None;
+        }
+    }
     #[cfg(feature = "encode")]
     {
         use monio_native_core::encode::{EncoderProvider, SyntheticEncoder};
@@ -671,7 +713,12 @@ fn main() {
     }
 }
 
-#[cfg(any(feature = "window", feature = "cursor", feature = "scroll-capture"))]
+#[cfg(any(
+    feature = "window",
+    feature = "cursor",
+    feature = "annotation",
+    feature = "scroll-capture"
+))]
 fn discover_sibling_helper(name: &str, hint_helper: Option<&str>) -> Option<std::path::PathBuf> {
     let mut candidates = Vec::new();
     if let Some(p) = hint_helper
@@ -688,7 +735,12 @@ fn discover_sibling_helper(name: &str, hint_helper: Option<&str>) -> Option<std:
     candidates.into_iter().find(|p| is_executable_file(p))
 }
 
-#[cfg(any(feature = "window", feature = "cursor", feature = "scroll-capture"))]
+#[cfg(any(
+    feature = "window",
+    feature = "cursor",
+    feature = "annotation",
+    feature = "scroll-capture"
+))]
 fn is_executable_file(path: &std::path::Path) -> bool {
     if !path.is_file() {
         return false;

@@ -69,6 +69,9 @@ pub struct DesktopBackends {
     /// Automatically show/move/click the agent cursor during `input.act`.
     #[cfg(feature = "cursor")]
     pub auto_cursor: bool,
+    /// Group `annotation` (A0-A1): click-through transparent vector annotation overlay provider.
+    #[cfg(feature = "annotation")]
+    pub annotation: Option<Arc<dyn monio_native_core::annotation::AnnotationProvider>>,
     /// Group `encode` (G16): video/audio streaming encoder provider.
     #[cfg(feature = "encode")]
     pub encode: Option<Arc<dyn monio_native_core::encode::EncoderProvider>>,
@@ -155,6 +158,14 @@ fn group_state(sh: &Shared, id: &str) -> &'static str {
         #[cfg(feature = "cursor")]
         "cursor" => {
             if sh.cursor.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
+        #[cfg(feature = "annotation")]
+        "annotation" => {
+            if sh.annotation.available() {
                 "available"
             } else {
                 "backendUnavailable"
@@ -309,6 +320,10 @@ fn describe(sh: &Shared) -> Value {
             if g.id == "cursor" {
                 sh.cursor.describe(&mut v);
             }
+            #[cfg(feature = "annotation")]
+            if g.id == "annotation" {
+                sh.annotation.describe(&mut v);
+            }
             #[cfg(feature = "encode")]
             if g.id == "encode" {
                 sh.encode.describe(&mut v);
@@ -440,6 +455,8 @@ impl RunningHost {
         self.shared.hook.host_exit();
         #[cfg(feature = "cursor")]
         self.shared.cursor.shutdown();
+        #[cfg(feature = "annotation")]
+        self.shared.annotation.shutdown();
         #[cfg(feature = "encode")]
         self.shared.encode.shutdown();
         #[cfg(feature = "obs")]
@@ -539,6 +556,8 @@ struct Shared {
     hook: crate::input_hook::InputHookHost,
     #[cfg(feature = "cursor")]
     cursor: crate::cursor::CursorHost,
+    #[cfg(feature = "annotation")]
+    annotation: crate::annotation::AnnotationHost,
     #[cfg(feature = "encode")]
     encode: crate::encode::EncodeHost,
     #[cfg(feature = "scroll-capture")]
@@ -612,6 +631,8 @@ pub fn start_with(
     #[cfg(feature = "cursor")]
     let cursor =
         crate::cursor::CursorHost::new_with_auto(desktop.cursor.clone(), desktop.auto_cursor);
+    #[cfg(feature = "annotation")]
+    let annotation = crate::annotation::AnnotationHost::new(desktop.annotation.clone());
     #[cfg(feature = "encode")]
     let encode = crate::encode::EncodeHost::with_host_id(&hub.host_epoch, desktop.encode.clone());
     #[cfg(feature = "scroll-capture")]
@@ -664,6 +685,8 @@ pub fn start_with(
         hook,
         #[cfg(feature = "cursor")]
         cursor,
+        #[cfg(feature = "annotation")]
+        annotation,
         #[cfg(feature = "encode")]
         encode,
         #[cfg(feature = "scroll-capture")]
@@ -836,6 +859,8 @@ fn stop_now(sh: &Arc<Shared>, s: &Arc<Session>) {
     sh.hook.session_ended(&s.id);
     #[cfg(feature = "cursor")]
     sh.cursor.on_session_end(&s.id);
+    #[cfg(feature = "annotation")]
+    sh.annotation.on_session_end(&s.id);
     #[cfg(feature = "encode")]
     sh.encode.on_session_end(&s.id);
     #[cfg(feature = "scroll-capture")]
@@ -2294,6 +2319,21 @@ fn dispatch(
             }
             Ok(res)
         }
+        #[cfg(feature = "annotation")]
+        "annotation.draw" | "annotation.update" | "annotation.remove" | "annotation.clear"
+        | "annotation.pointer" => {
+            let s = need_session(session)?;
+            require(&s, "screen.annotate", method)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
+            }
+            let res = sh.annotation.dispatch(&s.id, method, &p)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                sh.annotation.on_session_end(&s.id);
+                return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
+            }
+            Ok(res)
+        }
         #[cfg(feature = "encode")]
         "encode.capabilities"
         | "encode.start"
@@ -3741,6 +3781,8 @@ mod tests {
             hook: crate::input_hook::InputHookHost::new(None),
             #[cfg(feature = "cursor")]
             cursor: crate::cursor::CursorHost::new(None),
+            #[cfg(feature = "annotation")]
+            annotation: crate::annotation::AnnotationHost::new(None),
             #[cfg(feature = "encode")]
             encode: crate::encode::EncodeHost::new(None),
             #[cfg(feature = "scroll-capture")]

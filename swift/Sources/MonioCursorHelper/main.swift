@@ -159,8 +159,154 @@ final class AppKitCursorBackend: CursorBackend, @unchecked Sendable {
   }
 }
 
+final class AppKitAnnotationBackend: AnnotationBackend, @unchecked Sendable {
+  @MainActor private let canvas: AnnotationCanvas
+
+  @MainActor
+  init(canvas: AnnotationCanvas) {
+    self.canvas = canvas
+  }
+
+  func upsert(_ cmd: AnnotationWireCommand) throws -> AnnotationWireReceipt {
+    try onMain {
+      guard let kind = AnnotationShapeKind(rawValue: cmd.shape) else {
+        throw CursorHelperError(code: "badRequest", msg: "unsupported shape kind")
+      }
+      let geo: AnnotationGeometry
+      switch cmd.geometry {
+      case .rect(let x, let y, let w, let h):
+        geo = .rect(AnnotationRect(x: x, y: y, width: w, height: h))
+      case .segment(let x1, let y1, let x2, let y2):
+        geo = .segment(from: AnnotationPoint(x1, y1), to: AnnotationPoint(x2, y2))
+      case .point(let x, let y):
+        geo = .point(AnnotationPoint(x, y))
+      case .polyline(let pts):
+        geo = .polyline(pts.map { AnnotationPoint($0[0], $0[1]) })
+      }
+      let style = AnnotationStyle(
+        colorHex: cmd.style.colorHex,
+        strokePt: cmd.style.strokePt,
+        opacity: cmd.style.opacity
+      )
+      let expiresAt = cmd.ttlMs.map { Date().addingTimeInterval(Double($0) / 1000.0) }
+      let item: AnnotationItem
+      do {
+        item = try AnnotationItem(
+          id: cmd.annotationId,
+          sessionId: cmd.sessionId,
+          layerId: cmd.layerId,
+          revision: cmd.revision,
+          kind: kind,
+          geometry: geo,
+          style: style,
+          expiresAt: expiresAt
+        )
+      } catch let err as AnnotationValidationError {
+        throw Self.mapError(err)
+      }
+      do {
+        let outcome = try self.canvas.upsert(item)
+        let deliveryState = outcome == .ignoredStale ? "ignoredStale" : "applied"
+        return AnnotationWireReceipt(
+          annotationId: cmd.annotationId,
+          layerId: cmd.layerId,
+          revision: cmd.revision,
+          deliveryState: deliveryState,
+          count: self.canvas.itemCount
+        )
+      } catch let err as AnnotationValidationError {
+        throw Self.mapError(err)
+      }
+    }
+  }
+
+  func remove(sessionId: String, layerId: String, annotationId: String) -> Bool {
+    onMain {
+      self.canvas.remove(sessionId: sessionId, layerId: layerId, id: annotationId)
+    }
+  }
+
+  func clear(sessionId: String, layerId: String?) -> Int {
+    onMain {
+      if let layerId {
+        return self.canvas.clear(sessionId: sessionId, layerId: layerId)
+      }
+      return self.canvas.clearSession(sessionId)
+    }
+  }
+
+  func clearAll() -> Int {
+    onMain {
+      let total = self.canvas.itemCount
+      self.canvas.tearDown()
+      return total
+    }
+  }
+
+  func state(sessionId: String?, layerId: String?) -> AnnotationWireState {
+    onMain {
+      if let sessionId {
+        let matching = self.canvas.items(sessionId: sessionId, layerId: layerId)
+        return AnnotationWireState(count: matching.count, panelVisible: self.canvas.panelIsVisible)
+      }
+      return AnnotationWireState(count: self.canvas.itemCount, panelVisible: self.canvas.panelIsVisible)
+    }
+  }
+
+  @MainActor
+  func shutdownImmediately() {
+    canvas.tearDown()
+  }
+
+  private func onMain<T>(_ block: @MainActor () throws -> T) throws -> T {
+    if Thread.isMainThread {
+      return try MainActor.assumeIsolated(block)
+    }
+    var result: Result<T, Error>?
+    DispatchQueue.main.sync {
+      do {
+        result = .success(try MainActor.assumeIsolated(block))
+      } catch {
+        result = .failure(error)
+      }
+    }
+    return try result!.get()
+  }
+
+  private func onMain<T>(_ block: @MainActor () -> T) -> T {
+    if Thread.isMainThread {
+      return MainActor.assumeIsolated(block)
+    }
+    var result: T?
+    DispatchQueue.main.sync {
+      result = MainActor.assumeIsolated(block)
+    }
+    return result!
+  }
+
+  private static func mapError(_ err: AnnotationValidationError) -> CursorHelperError {
+    switch err {
+    case .shapeLimitExceeded(let limit):
+      return CursorHelperError(
+        code: "resourceLimit",
+        msg: "session exceeded \(limit) active shapes",
+        reason: "maxBytesExceeded"
+      )
+    case .laserRateExceeded(let maxHz):
+      return CursorHelperError(
+        code: "resourceLimit",
+        msg: "laser update rate exceeds \(maxHz) Hz",
+        reason: "maxBytesExceeded"
+      )
+    default:
+      return CursorHelperError(code: "badRequest", msg: "invalid annotation parameters")
+    }
+  }
+}
+
 final class HelperDelegate: NSObject, NSApplicationDelegate {
   @MainActor private var backend: AppKitCursorBackend?
+  @MainActor private var annotationBackend: AppKitAnnotationBackend?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     MainActor.assumeIsolated {
@@ -168,10 +314,13 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
       cursor.style.idleHideSeconds = 4
       let backend = AppKitCursorBackend(cursor: cursor)
       self.backend = backend
+      let annotationBackend = AppKitAnnotationBackend(canvas: AnnotationCanvas())
+      self.annotationBackend = annotationBackend
 
       let outLock = NSLock()
       let router = CursorRouter(
         backend: backend,
+        annotationBackend: annotationBackend,
         send: { data in
           outLock.lock()
           defer { outLock.unlock() }
@@ -206,6 +355,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         }
         DispatchQueue.main.async {
           MainActor.assumeIsolated {
+            annotationBackend.shutdownImmediately()
             backend.shutdownImmediately()
             NSApp.terminate(nil)
           }

@@ -279,7 +279,7 @@ pub fn mac_needs(group: &str) -> &'static [(OsPermission, ProcessRole)] {
             (ScreenRecording, CaptureHelper),
             (Accessibility, InputHelper),
         ],
-        // core, audio-playback, trajectory, obs, cursor, encode, mcp: no OS permission.
+        // core, audio-playback, trajectory, obs, cursor, annotation, encode, mcp: no OS permission.
         _ => &[],
     }
 }

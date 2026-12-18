@@ -26,6 +26,7 @@ input-inject = []
 # G6/G8/G16/G17/OBS opt-in client/MCP groups (all off by default).
 menu = []
 cursor = []
+annotation = []
 encode = []
 scroll-capture = []
 obs = []

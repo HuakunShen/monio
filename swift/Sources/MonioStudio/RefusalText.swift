@@ -93,6 +93,8 @@ enum RefusalText {
     "elementOutsideWindow": "The element is outside the approved window.",
     "staleElementToken": "The element changed since it was read. Read the window again.",
     "unknownElementToken": "The host does not know that element.",
+    "staleRevision": "A newer annotation revision already exists on screen.",
+    "unsupportedHelper": "The configured overlay helper does not support this feature.",
     "secureField": "That is a secure field; its content is never read or written.",
     "foregroundRequired": "This action needs the window in front, which was not allowed.",
     "windowGeometryUnavailable": "The window's size and position cannot be read.",
