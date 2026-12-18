@@ -1,0 +1,121 @@
+# G11 batch.run evidence. SIMULATED provider (monio-host --synthetic --grant window.list); NOT a real desktop.
+$ monio --runtime-dir RT batch client/examples/batch-window-list.json
+{
+  "steps": [
+    {
+      "ok": true,
+      "result": {
+        "provider": "synthetic",
+        "simulated": true,
+        "windows": [
+          {
+            "app": "FixtureOne",
+            "approved": false,
+            "frame": {
+              "h": 240.0,
+              "w": 320.0,
+              "x": 80.0,
+              "y": 100.0
+            },
+            "onScreen": true,
+            "pid": 4101,
+            "target": "793ea2ff9e3925ec.e7e57ff8472a08206be4b237",
+            "windowId": "A"
+          },
+          {
+            "app": "FixtureOne",
+            "approved": false,
+            "frame": {
+              "h": 240.0,
+              "w": 320.0,
+              "x": 440.0,
+              "y": 100.0
+            },
+            "onScreen": true,
+            "pid": 4101,
+            "target": "793ea2ff9e3925ec.c47fa2f6a36d5ed114c0b232",
+            "windowId": "B"
+          },
+          {
+            "app": "FixtureTwo",
+            "approved": false,
+            "frame": {
+              "h": 240.0,
+              "w": 320.0,
+              "x": 800.0,
+              "y": 100.0
+            },
+            "onScreen": true,
+            "pid": 4102,
+            "target": "793ea2ff9e3925ec.c34eb9d1bae1398feaf1cb5e",
+            "windowId": "C"
+          },
+          {
+            "app": "FixtureHidden",
+            "approved": false,
+            "frame": {
+              "h": 240.0,
+              "w": 320.0,
+              "x": -4000.0,
+              "y": 100.0
+            },
+            "onScreen": false,
+            "pid": 4103,
+            "target": null,
+            "windowId": "D"
+          }
+        ]
+      }
+    },
+    {
+      "ok": true,
+      "result": {
+        "targets": [
+          {
+            "app": "FixtureOne",
+            "geometryRevision": 1,
+            "kind": "window",
+            "target": "793ea2ff9e3925ec.e7e57ff8472a08206be4b237",
+            "title": null
+          },
+          {
+            "app": "FixtureOne",
+            "geometryRevision": 1,
+            "kind": "window",
+            "target": "793ea2ff9e3925ec.c47fa2f6a36d5ed114c0b232",
+            "title": null
+          },
+          {
+            "app": "FixtureTwo",
+            "geometryRevision": 1,
+            "kind": "window",
+            "target": "793ea2ff9e3925ec.c34eb9d1bae1398feaf1cb5e",
+            "title": null
+          }
+        ]
+      }
+    },
+    {
+      "ok": true,
+      "result": {
+        "canRequest": false,
+        "capability": "window.list",
+        "evidence": "simulated",
+        "nextActions": [],
+        "owner": null,
+        "state": "granted",
+        "supported": true
+      }
+    },
+    {
+      "ok": true,
+      "result": {
+        "...": "host.describe output elided",
+        "methods_has_batch.run": true
+      }
+    }
+  ],
+  "stopOnError": true,
+  "stoppedAt": null
+}
+exit=0

@@ -68,7 +68,7 @@ pub struct DesktopBackends {
 fn group_state(sh: &Shared, id: &str) -> &'static str {
     let _ = sh;
     match id {
-        "core" | "screen" | "ui-act" => "available",
+        "core" | "screen" | "ui-act" | "batch" => "available",
         "audio-system" if cfg!(feature = "audio") => "available",
         #[cfg(feature = "window")]
         "window" => {
@@ -696,6 +696,174 @@ fn forget_session(sh: &Shared, id: &str) {
     sh.record.forget_owner(id);
 }
 
+/// Lease: an expired session is stopped (same path as EOF); a live call renews it.
+fn lease_tick(sh: &Arc<Shared>, session: &Option<Arc<Session>>, method: &str) {
+    if let Some(s) = session {
+        let now = std::time::Instant::now();
+        let mut l = s.lease_until.lock().unwrap();
+        if now > *l && s.writable.load(Ordering::SeqCst) {
+            drop(l);
+            stop_now(sh, s);
+        } else if method != "host.hello" && method != "host.health" {
+            *l = (now + sh.lease).min(s.hard_until);
+        }
+    }
+}
+
+/// The one path every request takes, whether it arrived alone or as a `batch.run` step: auth gate, stale-host
+/// refusal, then the (trajectory-wrapped) dispatch. `batch.run` itself is handled here, so its steps re-enter this
+/// function and cannot see anything a single call would not.
+#[allow(clippy::too_many_arguments)]
+fn route_request(
+    sh: &Arc<Shared>,
+    peer_info: &crate::peer::PeerInfo,
+    method: &str,
+    params: Value,
+    authed: &mut bool,
+    session: &mut Option<Arc<Session>>,
+    challenge: &mut Option<String>,
+    client_ver: &mut Option<(u32, u32)>,
+) -> Result<Value, RpcError> {
+    if !*authed && method != "host.hello" && method != "host.challenge" {
+        return Err(RpcError::new(
+            ErrorCode::NotAuthorized,
+            "auth",
+            "hello required first",
+        ));
+    }
+    if let Some(e) = stale_host_ref(sh, method, &params) {
+        // An id (or pinned hostId) of an earlier host process: refused, never silently re-bound.
+        return Err(e);
+    }
+    if method == "batch.run" {
+        return run_batch(
+            sh, peer_info, params, authed, session, challenge, client_ver,
+        );
+    }
+    #[cfg(feature = "trajectory")]
+    let r = traj_dispatch(
+        sh, peer_info, method, params, authed, session, challenge, client_ver,
+    );
+    #[cfg(not(feature = "trajectory"))]
+    let r = dispatch(
+        sh, peer_info, method, params, authed, session, challenge, client_ver,
+    );
+    r
+}
+
+/// Host ceiling on steps in one `batch.run` (a larger request is refused `tooManySteps`, never clamped).
+pub const BATCH_MAX_STEPS: usize = 32;
+/// Ceiling on the serialized step results of one batch (a quarter of the frame limit: the reply must always fit).
+const BATCH_MAX_RESULT_BYTES: usize = MAX_FRAME / 4;
+
+/// `batch.run` (G11): runs `steps` in order, each through `route_request`, i.e. EXACTLY the dispatch, grant check,
+/// approver, session / ticket / element-token validation and error codes of the same call made alone. It grants
+/// nothing itself and needs no capability of its own: a step the session lacks the grant for fails that step
+/// with the single-call error. No nesting; connection-level methods are not batchable.
+fn run_batch(
+    sh: &Arc<Shared>,
+    peer_info: &crate::peer::PeerInfo,
+    p: Value,
+    authed: &mut bool,
+    session: &mut Option<Arc<Session>>,
+    challenge: &mut Option<String>,
+    client_ver: &mut Option<(u32, u32)>,
+) -> Result<Value, RpcError> {
+    let bad = |m: &str| RpcError::new(ErrorCode::BadRequest, "batch.run", m.to_string());
+    need_session(session)?;
+    let steps = p
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad("steps must be an array"))?;
+    let stop_on_error = match p.get("stopOnError") {
+        None => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| bad("stopOnError must be a boolean"))?,
+    };
+    let limit = match p.get("maxSteps") {
+        None => BATCH_MAX_STEPS,
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= 1 => (n as usize).min(BATCH_MAX_STEPS),
+            _ => return Err(bad("maxSteps must be a positive integer")),
+        },
+    };
+    if steps.is_empty() {
+        return Err(bad("steps is empty"));
+    }
+    if steps.len() > limit {
+        return Err(RpcError::new(
+            ErrorCode::ResourceLimit,
+            "batch.run",
+            format!("{} steps exceed the limit of {limit}", steps.len()),
+        )
+        .reason("tooManySteps"));
+    }
+    // Shape first: a malformed batch runs nothing.
+    let mut parsed: Vec<(&str, Value)> = Vec::with_capacity(steps.len());
+    for st in steps {
+        let m = st
+            .get("method")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad("every step needs a string `method`"))?;
+        let sp = match st.get("params") {
+            None | Some(Value::Null) => json!({}),
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => return Err(bad("step params must be an object")),
+        };
+        parsed.push((m, sp));
+    }
+    let mut out: Vec<Value> = Vec::with_capacity(parsed.len());
+    let mut stopped_at: Option<usize> = None;
+    let mut bytes = 0usize;
+    for (i, (m, sp)) in parsed.into_iter().enumerate() {
+        let r = if m == "batch.run" {
+            Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "batch.run",
+                "a batch cannot contain a batch",
+            )
+            .reason("nestedBatch"))
+        } else if matches!(m, "host.hello" | "host.challenge" | "session.stop") {
+            Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "batch.run",
+                "connection-level methods cannot be batched",
+            )
+            .reason("notBatchable"))
+        } else {
+            lease_tick(sh, session, m);
+            route_request(sh, peer_info, m, sp, authed, session, challenge, client_ver)
+        };
+        let mut entry = match r {
+            Ok(v) => json!({"ok": true, "result": v}),
+            Err(e) => json!({"ok": false, "error": e}),
+        };
+        bytes += serde_json::to_vec(&entry).map(|b| b.len()).unwrap_or(0);
+        let failed = entry["ok"] == json!(false);
+        if bytes > BATCH_MAX_RESULT_BYTES {
+            // The step ran; its result is dropped because the reply would not fit. Always ends the batch.
+            let e = RpcError::new(
+                ErrorCode::ResourceLimit,
+                "batch.run",
+                "batch results exceed the size limit",
+            )
+            .reason("batchResultTooLarge")
+            .effect("unknown");
+            entry = json!({"ok": false, "error": e});
+            stopped_at = Some(i);
+            out.push(entry);
+            break;
+        }
+        out.push(entry);
+        if failed && stop_on_error {
+            stopped_at = Some(i);
+            break;
+        }
+    }
+    Ok(json!({"steps": out, "stoppedAt": stopped_at, "stopOnError": stop_on_error}))
+}
+
 struct Req {
     id: Value,
     method: String,
@@ -770,51 +938,17 @@ fn handle(sh: &Arc<Shared>, mut c: Stream) {
     let mut client_ver: Option<(u32, u32)> = None; // protocol version the client declared at hello
     let mut session: Option<Arc<Session>> = None;
     while let Ok(req) = rx.recv() {
-        if let Some(s) = &session {
-            // Lease: expired sessions are stopped (same path as EOF); live calls renew it.
-            let now = std::time::Instant::now();
-            let mut l = s.lease_until.lock().unwrap();
-            if now > *l && s.writable.load(Ordering::SeqCst) {
-                drop(l);
-                stop_now(sh, s);
-            } else if req.method != "host.hello" && req.method != "host.health" {
-                *l = (now + sh.lease).min(s.hard_until);
-            }
-        }
-        let res = if !authed && req.method != "host.hello" && req.method != "host.challenge" {
-            Err(RpcError::new(
-                ErrorCode::NotAuthorized,
-                "auth",
-                "hello required first",
-            ))
-        } else if let Some(e) = stale_host_ref(sh, &req.method, &req.params) {
-            // An id (or pinned hostId) of an earlier host process: refused, never silently re-bound.
-            Err(e)
-        } else {
-            #[cfg(feature = "trajectory")]
-            let r = traj_dispatch(
-                sh,
-                &peer_info,
-                &req.method,
-                req.params,
-                &mut authed,
-                &mut session,
-                &mut challenge,
-                &mut client_ver,
-            );
-            #[cfg(not(feature = "trajectory"))]
-            let r = dispatch(
-                sh,
-                &peer_info,
-                &req.method,
-                req.params,
-                &mut authed,
-                &mut session,
-                &mut challenge,
-                &mut client_ver,
-            );
-            r
-        };
+        lease_tick(sh, &session, &req.method);
+        let res = route_request(
+            sh,
+            &peer_info,
+            &req.method,
+            req.params,
+            &mut authed,
+            &mut session,
+            &mut challenge,
+            &mut client_ver,
+        );
         authed_flag.store(authed, Ordering::SeqCst);
         *slot.lock().unwrap() = session.clone();
         let fatal = !authed && req.method != "host.challenge"; // a failed hello closes the connection

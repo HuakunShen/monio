@@ -121,6 +121,11 @@ pub const GROUPS: &[Group] = &[
     g("display", &["screen.display.read"], Some("display"), "read")
         .methods(&["display.list", "display.pick", "display.capture"])
         .tools(&["monio_list_displays", "monio_screenshot_display"]),
+    // batch (G11): `batch.run` runs several RPC calls in order. Always compiled, owns no capability: every step is
+    // checked exactly as the same call made alone (host/src/server.rs `run_batch`). MCP tool off unless named.
+    g("batch", &[], None, "none")
+        .methods(&["batch.run"])
+        .tools(&["monio_batch"]),
     g("obs", &[], None, "export"),
     g("cursor", &[], None, "none"),
     g("mcp", &[], None, "none"),
