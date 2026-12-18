@@ -80,6 +80,7 @@ bwrap --unshare-all --die-with-parent \
   --setenv XDG_RUNTIME_DIR "$PRIV/rt" \
   --setenv TMPDIR /tmp \
   --setenv LSD_TEST_ARGS "${LSD_TEST_ARGS:-}" \
+  --setenv MONIO_HOST_BIN "${MONIO_HOST_BIN:-}" \
   /usr/bin/env bash "$SELF" __inside "$TESTBIN" "$PRIV" || rc=$?
 echo "exit: $rc"
 rm -rf "$PRIV"

@@ -14,8 +14,11 @@ name = "monio-host"
 path = "src/main.rs"
 
 [features]
-default = ["audio"]
+default = ["audio", "x11"]
 audio = ["monio-native-core/audio"]
+# Real X11 window capture (Linux only). On other targets the dependency is not pulled and `--x11`
+# is refused with UNSUPPORTED_ON_PLATFORM.
+x11 = ["dep:monio-native-linux"]
 
 [dependencies]
 monio-native-core.workspace = true
@@ -24,6 +27,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 libc.workspace = true
 getrandom.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+monio-native-linux = { path = "../linux", optional = true }
 
 [dev-dependencies]
 monio-native-client.workspace = true
