@@ -20,6 +20,11 @@ Put build output on the external disk (disk policy), for example:
 `<root>/monio-swift` and the app bundle in `MONIO_APP_DIR` (default: the same build root), using the same
 resolution as above.
 
+R6 trim proof: `profile-check.sh cua` also scans the record, display and editor helpers and the cua release host for
+forbidden markers, and `profile-check.sh studio` requires them present (`trim_*` keys in the profile files). Swift
+products are read from `<root>/monio-swift/$MONIO_SWIFT_CONFIG` (default `debug`). `profile-check.sh cua --negative-control`
+plants a marker in a copy and must fail. Details and limits: `native/EMBEDDING.md`, "Trim proof by artifact".
+
 Evidence from one run (S01, 2026-12-18), recorded in `native/profile-evidence/build-results.txt`:
 cua 1405744 bytes, 0 audio symbols; studio 1472528 bytes, 77 audio symbols. The dependency trees for
 cua and studio are identical (`native/profile-evidence/*-deps.txt`): the `audio` feature only gates

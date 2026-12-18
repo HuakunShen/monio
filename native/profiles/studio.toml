@@ -1,6 +1,7 @@
 id = "studio"
 cargo_features = ["audio"]
-swift_products = ["monio-capture-helper", "monio-sample-app"]
+# monio-studio (reference app, editor) and the record/display helpers are part of the studio build (R6 trim proof: present here, absent in cua).
+swift_products = ["monio-capture-helper", "monio-sample-app", "monio-studio", "monio-record-helper", "monio-display-helper"]
 app_bundle = "MonioSample.app"
 usage_NSScreenCaptureUsageDescription = "Monio Sample shows the windows you choose and can capture system audio."
 usage_NSCameraUsageDescription = "Monio Sample shows the camera you choose and can hand it to OBS."
@@ -9,3 +10,9 @@ deny = ["listener-on-lan", "virtual-driver", "obs-plugin"]
 deny_markers = []
 deny_plist_keys = []
 refused_capabilities = []
+# R6 trim proof (profile-check.sh): studio has no forbidden set; it must carry the editor, record and display code ("product:marker").
+trim_absent = []
+trim_host_absent = []
+trim_helpers = []
+trim_helpers_absent = []
+trim_require = ["monio-studio:MonioEditorCore", "monio-studio:MonioEditorRender", "monio-record-helper:AVAssetWriter", "monio-record-helper:MovieWriter", "monio-record-helper:MonioRecorder", "monio-display-helper:SCScreenshotManager", "monio-display-helper:MonioDisplayHelper"]
