@@ -123,7 +123,7 @@ fn d(mode: &str, effect: &str) -> Delivery {
 
 /// SIMULATED input for the synthetic windows A, B, C (frames as in `SyntheticWindows::lab`). Window B stands for an
 /// app that ignores background pixel events: pixel actions there need the foreground fallback. Every delivered
-/// action is appended to `log` as "<window> <op> <detail>" so tests can see what landed.
+/// action is appended to `log` as ``"<window> <op> <detail>"`` so tests can see what landed.
 pub struct SyntheticInput {
     pub trusted: AtomicBool,
     pub log: Mutex<Vec<String>>,

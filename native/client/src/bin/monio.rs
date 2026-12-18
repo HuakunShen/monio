@@ -1,7 +1,7 @@
 //! `monio`: a command-line client for a running `monio-host`. The simplest way to test a sidecar by hand:
 //!
 //!   monio --runtime-dir DIR status
-//!   monio --runtime-dir DIR permissions [capability]   (default screen.read)
+//!   monio --runtime-dir DIR permissions `[capability]`   (default screen.read)
 //!   monio [--runtime-dir DIR] permissions guide [--json] [--simulate SPEC] [--platform macos|windows|linux]
 //!         G12 first-run report: every group, which OS permission, which process holds it, how a person grants it.
 //!         With --runtime-dir the HOST measures itself (right attribution); without, this CLI process reads the OS
@@ -11,7 +11,7 @@
 //!         Opens that System Settings pane, ONLY when a person runs it in a terminal: refused when stdin is not a
 //!         TTY or MONIO_VIA_MCP / MONIO_VIA_HOST is set. Never requests a permission; not reachable over RPC or MCP.
 //!   monio --runtime-dir DIR targets
-//!   monio --runtime-dir DIR mcp [--http [PORT]] [--tools a,b]      (native MCP server, read-only; see src/mcp.rs)
+//!   monio --runtime-dir DIR mcp `[--http [PORT]]` `[--tools a,b]`      (native MCP server, read-only; see src/mcp.rs)
 //!   monio --runtime-dir DIR batch FILE.json   (G11: one `batch.run`; FILE = {"request": [capabilities to ask for],
 //!                                              "steps": [{"method", "params"}], "stopOnError", "maxSteps"};
 //!                                              exit 1 when any step failed)

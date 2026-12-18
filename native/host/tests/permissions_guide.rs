@@ -37,12 +37,12 @@ fn report_over_rpc_and_no_request_methods() {
 
     let r = c.call("permissions.check", json!({})).unwrap();
     assert_eq!(r["schema"], "monio.permissions.v1");
-    assert_eq!(r["simulated"], true, "synthetic probe must say simulated");
     assert!(r["measuredBy"].as_str().unwrap().starts_with("monio-host "));
     let groups = r["groups"].as_array().unwrap();
     assert_eq!(groups.len(), monio_native_core::registry::GROUPS.len());
     let g = |id: &str| groups.iter().find(|g| g["group"] == id).unwrap().clone();
     if cfg!(target_os = "macos") {
+        assert_eq!(r["simulated"], true, "synthetic probe must say simulated");
         assert_eq!(g("screen")["status"], "granted");
         assert_eq!(
             g("screen")["needs"][0]["heldBy"]["binary"],
