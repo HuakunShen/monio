@@ -14,7 +14,7 @@ BUILD_ROOT="${MONIO_BUILD_DIR:-${CARGO_TARGET_ROOT:-$ROOT/native/.build-profiles
 CUT="$BUILD_ROOT/monio-profile-nodesktop"
 FULL=${CARGO_TARGET_DIR:-$BUILD_ROOT/monio-native-target}
 CARGO_TARGET_DIR="$CUT" cargo build -q --release --manifest-path "$ROOT/native/Cargo.toml" -p monio-native-host --no-default-features --bin monio-host
-cargo build -q --manifest-path "$ROOT/native/Cargo.toml" -p monio-native-host --bin monio-host
+CARGO_TARGET_DIR="$FULL" cargo build -q --manifest-path "$ROOT/native/Cargo.toml" -p monio-native-host --bin monio-host
 # Positive control for group `display` (off by default): its own target dir, never shared with the default build.
 DISP="$BUILD_ROOT/monio-profile-display"
 CARGO_TARGET_DIR="$DISP" cargo build -q --manifest-path "$ROOT/native/Cargo.toml" -p monio-native-host --features display --bin monio-host
@@ -30,13 +30,13 @@ need() {
 }
 ACT='CGEventPostToPid|AXUIElementPerformAction|AXUIElementSetAttributeValue'
 OS="CGWindowListCopyWindowInfo|AXUIElementCopyAttributeValue|AXUIElementCreateApplication|$ACT"
-CODE='HelperWindows|SyntheticWindows|monio-window-helper|HelperUiTree|SyntheticUiTree|monio-ui-tree-helper|SnapshotStore'
-CODE="$CODE|HelperInput|SyntheticInput|monio-input-helper"
+CODE='HelperWindows|SyntheticWindows|HelperUiTree|SyntheticUiTree|SnapshotStore|HelperInput|SyntheticInput'
 # Group `record` (R4): the recorder and its helper carry these; no other product may (the cua profile must not contain them).
 REC='MonioRecorder|MonioRecordHelper|AVAssetWriter'
-CODE="$CODE|HelperRecorder|SyntheticRecorder|monio-record-helper"
-# Group `display` (G7): provider code, helper name, and the helper's screenshot API (SCScreenshotManager is used by no other helper).
-DISPCODE='HelperDisplay|SyntheticDisplays|monio-display-helper'
+CODE="$CODE|HelperRecorder|SyntheticRecorder"
+# Group `display` (G7): provider code and the helper's screenshot API (SCScreenshotManager is used by no other helper).
+# Static helper binary-name strings in `permissions_guide.rs` stay in the host table by design (G12).
+DISPCODE='HelperDisplay|SyntheticDisplays'
 SHOT='SCScreenshotManager'
 CODE="$CODE|$DISPCODE"
 deny "$CUT/release/monio-host" "$OS|$CODE" "host --no-default-features"
@@ -72,6 +72,16 @@ deny "$FULL/debug/monio-host" "$HOOK" "host default features (no input-hook/inje
 need "$IH/debug/monio-host" "InputHookHost" "host --features input-hook,input-inject (host code)"
 need "$IH/debug/monio-host" "CGEventTapCreate" "host --features input-hook,input-inject (monio CGEventTap)"
 need "$IH/debug/monio-host" "IsSecureEventInputEnabled" "host --features input-hook,input-inject (secure-input probe)"
+# G6/G8/G16/G17/OBS groups (all off by default): neither --no-default-features nor default host may contain them;
+# a host built with all 5 features must contain each group's markers (positive control).
+NEWGROUPS='HelperMenu|SyntheticMenu|CursorHost|SyntheticCursor|EncodeHost|HelperEncoder|SyntheticEncoder|ScrollCaptureHost|SyntheticScrollCapture|ObsHost|ObsBridge'
+NG="$BUILD_ROOT/monio-profile-newgroups"
+CARGO_TARGET_DIR="$NG" cargo build -q --manifest-path "$ROOT/native/Cargo.toml" -p monio-native-host --features menu,cursor,encode,scroll-capture,obs --bin monio-host
+deny "$CUT/release/monio-host" "$NEWGROUPS" "host --no-default-features (no menu/cursor/encode/scroll-capture/obs)"
+deny "$FULL/debug/monio-host" "$NEWGROUPS" "host default features (no menu/cursor/encode/scroll-capture/obs)"
+for mk in HelperMenu CursorHost EncodeHost ScrollCaptureHost ObsHost ObsBridge; do
+  need "$NG/debug/monio-host" "$mk" "host --features menu,cursor,encode,scroll-capture,obs ($mk)"
+done
 need "$FULL/debug/monio-host" "HelperWindows" "host default features (window)"
 need "$FULL/debug/monio-host" "HelperInput" "host default features (input-control)"
 need "$SB/debug/monio-window-helper" "CGWindowListCopyWindowInfo" "monio-window-helper"

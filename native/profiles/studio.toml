@@ -12,6 +12,7 @@ deny_plist_keys = []
 refused_capabilities = []
 # R6 trim proof (profile-check.sh): studio has no forbidden set; it must carry the editor, record and display code ("product:marker").
 trim_absent = []
+trim_swift_absent = []
 trim_host_absent = []
 trim_helpers = []
 trim_helpers_absent = []

@@ -18,4 +18,4 @@ ARGS=(--manifest-path "$ROOT/native/Cargo.toml" -p monio-native-host --no-defaul
 cargo tree "${ARGS[@]}" -e features --prefix none 2>/dev/null | grep -E "^monio-native-host" | head -3
 cargo build --release --bin monio-host "${ARGS[@]}"
 ls -l "$CARGO_TARGET_DIR/release/monio-host" | awk '{print "built", $9, $5, "bytes"}'
-echo "audio symbols: $(nm "$CARGO_TARGET_DIR/release/monio-host" | grep -ci audio)"
+echo "audio symbols: $({ nm "$CARGO_TARGET_DIR/release/monio-host" 2>/dev/null || true; } | grep -ci audio || true)"

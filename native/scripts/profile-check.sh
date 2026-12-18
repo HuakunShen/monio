@@ -5,7 +5,7 @@
 #   cua:    no record/display/editor/hook code in the shipped Swift products or in the cua release host (trim_absent,
 #           trim_host_absent); the built-but-unshipped record and display helpers must not carry editor code (trim_helpers).
 #   studio: the reference-app products DO carry the editor, record and display code (trim_require, "product:marker").
-# RPC method-name strings of uncompiled groups are NOT checked (they stay in the host by design, see native/EMBEDDING.md).
+# RPC method-name strings of uncompiled groups and G12 permissions_guide static helper-name strings stay in the host by design (see native/EMBEDDING.md).
 set -euo pipefail
 ID="$1"; MODE="${2:-}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"; P="$ROOT/native/profiles/$ID.toml"
@@ -45,11 +45,16 @@ present() {
   if [ "$n" != 0 ]; then echo "PASS  $3: $n markers"; else echo "FAIL  $3: 0 markers ($2)"; return 1; fi
 }
 TRIM_ABSENT=$(re trim_absent)
+TRIM_SWIFT="$TRIM_ABSENT"
+TRIM_SWIFT_ONLY=$(re trim_swift_absent)
+if [ -n "$TRIM_SWIFT_ONLY" ]; then
+  if [ -n "$TRIM_SWIFT" ]; then TRIM_SWIFT="$TRIM_SWIFT|$TRIM_SWIFT_ONLY"; else TRIM_SWIFT="$TRIM_SWIFT_ONLY"; fi
+fi
 TRIM_HOST=$TRIM_ABSENT; [ -n "$(re trim_host_absent)" ] && TRIM_HOST="$TRIM_HOST|$(re trim_host_absent)"
 
 # Negative control: copy a shipped product, plant the first forbidden marker in the copy, and require the check to FAIL.
 if [ "$MODE" = "--negative-control" ]; then
-  [ -n "$TRIM_ABSENT" ] || { echo "NEGATIVE CONTROL needs a profile with trim_absent (cua)"; exit 1; }
+  [ -n "$TRIM_SWIFT" ] || { echo "NEGATIVE CONTROL needs a profile with trim_absent (cua)"; exit 1; }
   NC=$(mktemp -d "${TMPDIR:-/tmp}/monio-trim-nc.XXXXXX"); trap 'rm -rf "$NC"' EXIT
   set -- $(arr swift_products); FIRST=$1
   PLANT=$(arr trim_absent | cut -d' ' -f1)
@@ -67,7 +72,7 @@ for s in subprocess.run(['strings','-a',path],capture_output=True).stdout.split(
 else: sys.exit("no strings-visible run to plant into")
 open(path,'wb').write(bytes(data))
 PY
-  if absent "$NC/$FIRST" "$TRIM_ABSENT" "negative control $ID/$FIRST (planted $PLANT)" >/dev/null; then
+  if absent "$NC/$FIRST" "$TRIM_SWIFT" "negative control $ID/$FIRST (planted $PLANT)" >/dev/null; then
     echo "NEGATIVE CONTROL BROKEN: planted $PLANT was not detected"; exit 1
   fi
   echo "NEGATIVE CONTROL OK: planted $PLANT in a copy of $FIRST and the trim check FAILED as required"; exit 0
@@ -91,8 +96,10 @@ for k in $(arr deny_plist_keys); do
 done
 
 # trim: R6 record/display/editor/hook proof on the real artifacts (see header).
-if [ -n "$TRIM_ABSENT" ]; then
-  for p in $PRODUCTS; do absent "$SD/$p" "$TRIM_ABSENT" "trim $ID/$p" || fail=1; done
+if [ -n "$TRIM_SWIFT" ]; then
+  for p in $PRODUCTS; do absent "$SD/$p" "$TRIM_SWIFT" "trim $ID/$p" || fail=1; done
+fi
+if [ -n "$TRIM_HOST" ]; then
   absent "$HOST" "$TRIM_HOST" "trim $ID host (release monio-host)" || fail=1
 fi
 HELPER_RE=$(re trim_helpers_absent)

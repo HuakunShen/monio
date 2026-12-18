@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Full native gate: fmt --check, clippy -D warnings, tests (--no-fail-fast) in two profiles with SEPARATE target dirs:
 #   default   CARGO_TARGET_DIR=${MONIO_GATE_DIR}-default   (--workspace, no extra features)
-#   featured  CARGO_TARGET_DIR=${MONIO_GATE_DIR}-feat      (--features record,trajectory,display,input-hook,input-inject)
+#   featured  CARGO_TARGET_DIR=${MONIO_GATE_DIR}-feat      (--features record,trajectory,display,input-hook,input-inject,menu,cursor,encode,scroll-capture,obs)
 # Before each test run it builds `monio` (client bin) and `monio-host` with the SAME feature set, so no test
-# runs against a stale binary. After the default build it runs the TypeScript client tests and (on macOS) builds
-# `monio-record-helper` into $MONIO_SWIFT_BUILD and runs Swift MonioHostClientTests + MonioHostHandleTests against
-# the freshly built default `monio-host`. Exits non-zero on any failure or on a monio-host process left over.
+# runs against a stale binary. After the default build it runs the TypeScript client tests and (on macOS) runs
+# Swift MonioHostClientTests + MonioHostHandleTests against the default `monio-host`, builds `monio-record-helper`
+# and `monio-encode-helper` into $MONIO_SWIFT_BUILD for the featured Rust suite, and then runs Studio/manifest/helper
+# Swift tests against the featured `monio-host`. Exits non-zero on any failure or on a monio-host process left over.
 # Env: MONIO_GATE_DIR (default /Volumes/Portable2TB/build/monio-gate), MONIO_GATE_TMPDIR (default /Users/hk/.xross-tmp),
 #      MONIO_BUILD_DIR (default /Volumes/Portable2TB/build; used for Swift scratch path),
 #      MONIO_SWIFT_BUILD (default ${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-swift).
@@ -13,11 +14,12 @@ set -o pipefail   # no -u: macOS bash 3.2 rejects empty array expansion under -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"   # native/
 REPO="$(cd "$ROOT/.." && pwd)"             # repo root
 GATE="${MONIO_GATE_DIR:-/Volumes/Portable2TB/build/monio-gate}"
-FEAT="record,trajectory,display,input-hook,input-inject"
+FEAT="record,trajectory,display,input-hook,input-inject,menu,cursor,encode,scroll-capture,obs"
 export TMPDIR="${MONIO_GATE_TMPDIR:-/Users/hk/.xross-tmp}"
 mkdir -p "$TMPDIR" || { echo "GATE FAIL: cannot create TMPDIR $TMPDIR"; exit 1; }
 SWIFT_BUILD="${MONIO_SWIFT_BUILD:-${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-swift}"
 HELPER="$SWIFT_BUILD/debug/monio-record-helper"
+ENCODE_HELPER="$SWIFT_BUILD/debug/monio-encode-helper"
 echo "gate: TMPDIR=$TMPDIR SWIFT_BUILD=$SWIFT_BUILD"
 
 fail=0
@@ -51,10 +53,20 @@ if [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>&1; then
     step "swift build record helper" swift build --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" --product monio-record-helper
     if [ -f "$HELPER" ]; then export MONIO_RECORD_HELPER="$HELPER"; fi
   fi
+  if [ -z "${MONIO_ENCODE_HELPER:-}" ]; then
+    step "swift build encode helper" swift build --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" --product monio-encode-helper
+    if [ -f "$ENCODE_HELPER" ]; then export MONIO_ENCODE_HELPER="$ENCODE_HELPER"; fi
+  fi
 fi
-echo "gate: MONIO_RECORD_HELPER=${MONIO_RECORD_HELPER:-unset}"
+echo "gate: MONIO_RECORD_HELPER=${MONIO_RECORD_HELPER:-unset} MONIO_ENCODE_HELPER=${MONIO_ENCODE_HELPER:-unset}"
 
 run_profile feat "$FEAT" -p monio-native-core -p monio-native-host -p monio-native-client
+FEAT_HOST="${GATE}-feat/debug/monio-host"
+if [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>&1; then
+  step "swift studio & helper tests" env MONIO_HOST_BIN="$FEAT_HOST" TMPDIR="$TMPDIR" \
+    swift test --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" \
+    --filter "MonioStudioTests|MonioRecordManifestTests|MonioRecorderTests|MonioMenuHelperTests|MonioEncodeHelperTests"
+fi
 
 # Only ORPHANS (parent pid 1) that were not there before count as leaks: hosts that another session or lane
 # started in the meantime have live parents. Allow a few seconds for a clean shutdown first.
