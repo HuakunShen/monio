@@ -25,6 +25,10 @@ the host never starts either by itself. Everything here is SIMULATED (synthetic 
 synthetic providers); the REAL recorder helper is not merged. Embedder duties, retention and `.partial` recovery are in
 `EMBEDDING.md` ("Recording and trajectory").
 
+## Gate (one command)
+
+`native/scripts/gate.sh` runs fmt --check, clippy -D warnings and tests (`--no-fail-fast`) for two profiles, each with its own target dir: default (`--workspace`) and featured (`--features record,trajectory,display,input-hook,input-inject`). Before each test run it builds `monio` and `monio-host` with the same features. It sets `TMPDIR` (default `/Users/hk/.xross-tmp`, override `MONIO_GATE_TMPDIR`) and `MONIO_RECORD_HELPER` when the Swift helper exists. Target dirs: `${MONIO_GATE_DIR:-/Volumes/Portable2TB/build/monio-gate}-default` and `-feat`. It exits non-zero on any failure or a `monio-host` left running by the run.
+
 ## Status (honest)
 
 | Area (task) | Result |
