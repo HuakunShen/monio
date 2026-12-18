@@ -56,6 +56,26 @@ final class WindowStyleTests: XCTestCase {
         XCTAssertTrue(window.titlebarAppearsTransparent)
         XCTAssertEqual(window.titleVisibility, .hidden)
         XCTAssertTrue(window.styleMask.contains(.fullSizeContentView))
+        XCTAssertEqual(window.titlebarSeparatorStyle, .none)
+        XCTAssertFalse(window.isMovableByWindowBackground)
+    }
+
+    func testApplyHideStandardButtonsHidesTrafficLightsAndSeparator() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+
+        MonioWindowStyle.apply(to: window, hideStandardButtons: true)
+
+        XCTAssertEqual(window.titlebarSeparatorStyle, .none)
+        XCTAssertFalse(window.isMovableByWindowBackground)
+        XCTAssertNil(window.toolbar)
+        XCTAssertEqual(window.standardWindowButton(.closeButton)?.isHidden, true)
+        XCTAssertEqual(window.standardWindowButton(.miniaturizeButton)?.isHidden, true)
+        XCTAssertEqual(window.standardWindowButton(.zoomButton)?.isHidden, true)
     }
 }
 

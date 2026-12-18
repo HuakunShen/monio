@@ -31,6 +31,7 @@ struct StudioApp: App {
     }
     .defaultSize(width: 1100, height: 760)
     .windowResizability(.contentMinSize)
+    .windowStyle(.hiddenTitleBar)
     .commands {
       CommandGroup(replacing: .newItem) {}
       CommandMenu("Go") {
@@ -69,7 +70,12 @@ struct WindowHook: NSViewRepresentable {
       guard let window, !done else { return }
       done = true
       window.minSize = NSSize(width: 900, height: 600)
+      MonioWindowStyle.apply(to: window, hideStandardButtons: true)
       if options.appearanceGiven { window.appearance = NSAppearance(named: options.dark ? .darkAqua : .aqua) }
+      DispatchQueue.main.async { [weak window] in
+        guard let window else { return }
+        MonioWindowStyle.apply(to: window, hideStandardButtons: true)
+      }
       if options.printWindowID {
         let number = window.windowNumber
         DispatchQueue.main.async {

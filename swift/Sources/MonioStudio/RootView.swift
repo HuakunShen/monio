@@ -13,13 +13,18 @@ struct RootView: View {
       HStack(spacing: 0) {
         SidebarView(state: state, permissions: state.permissions)
           .frame(width: 224)
-          .padding(.leading, MonioTheme.Spacing.xs)
-          .padding(.vertical, MonioTheme.Spacing.xs)
-        pageView
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .padding(.leading, 10)
+          .padding(.vertical, 10)
+        VStack(spacing: 0) {
+          StudioTopDragBar(state: state, host: state.host)
+          pageView
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
+      .ignoresSafeArea(.container, edges: .top)
     }
-    .monioWindowChrome()
+    .monioWindowChrome(hideStandardButtons: true)
     .frame(minWidth: 900, minHeight: 600)
   }
 
@@ -46,17 +51,28 @@ struct SidebarView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: MonioTheme.Spacing.xs) {
-      HStack(spacing: MonioTheme.Spacing.xs) {
-        Image(systemName: "cursorarrow.motionlines")
-          .font(.system(size: 15, weight: .bold))
-          .foregroundStyle(.white)
-          .frame(width: 28, height: 28)
-          .background(MonioTheme.Brand.gradient, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        Text("Monio Studio").font(.headline)
+      VStack(alignment: .leading, spacing: 10) {
+        HStack(spacing: 8) {
+          MonioWindowControls()
+          MonioWindowDragArea()
+            .frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20)
+        }
+        .padding(.horizontal, 4)
+
+        HStack(spacing: MonioTheme.Spacing.xs) {
+          Image(systemName: "cursorarrow.motionlines")
+            .font(.system(size: 15, weight: .bold))
+            .foregroundStyle(.white)
+            .frame(width: 28, height: 28)
+            .background(MonioTheme.Brand.gradient, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+          Text("Monio Studio").font(.headline)
+          Spacer(minLength: 0)
+        }
+        .padding(.horizontal, MonioTheme.Spacing.xs)
+        .background(MonioWindowDragArea())
       }
-      .padding(.top, 34)  // below the traffic lights
+      .padding(.top, 2)
       .padding(.bottom, MonioTheme.Spacing.sm)
-      .padding(.horizontal, MonioTheme.Spacing.xs)
 
       ForEach(StudioPage.allCases) { page in
         SidebarRow(page: page, selected: state.page == page) { state.go(page) }
@@ -102,5 +118,71 @@ struct SidebarRow: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
+  }
+}
+
+/// Sleek frameless top drag bar replacing the system titlebar in the detail pane.
+private struct StudioTopDragBar: View {
+  @ObservedObject var state: StudioState
+  @ObservedObject var host: HostStatusModel
+  @State private var hovering = false
+
+  private var isLive: Bool {
+    if case .running = host.state { return true }
+    return false
+  }
+
+  private var isBusy: Bool {
+    switch host.state {
+    case .starting, .checking: true
+    default: false
+    }
+  }
+
+  private var chipTint: Color {
+    if isLive { return .green }
+    if isBusy { return .orange }
+    return .secondary
+  }
+
+  private var chipTitle: String {
+    if isLive { return "Host live" }
+    if isBusy { return "Host starting" }
+    return "Host idle"
+  }
+
+  var body: some View {
+    ZStack {
+      MonioWindowDragArea()
+      MonioDragHandlePill(hovering: hovering)
+      HStack {
+        Spacer(minLength: 0)
+        Button {
+          state.go(.overview)
+        } label: {
+          HStack(spacing: 6) {
+            Circle()
+              .fill(chipTint)
+              .frame(width: 6, height: 6)
+            Text(chipTitle)
+              .font(.caption2.weight(.medium))
+              .foregroundStyle(.secondary)
+          }
+          .padding(.horizontal, 9)
+          .padding(.vertical, 4)
+          .background(.ultraThinMaterial, in: Capsule(style: .continuous))
+          .overlay(
+            Capsule(style: .continuous)
+              .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+          )
+        }
+        .buttonStyle(.plain)
+        .help("Open Overview (Command-1)")
+      }
+      .padding(.trailing, MonioTheme.Spacing.md)
+    }
+    .frame(height: 34)
+    .contentShape(Rectangle())
+    .onHover { hovering = $0 }
   }
 }

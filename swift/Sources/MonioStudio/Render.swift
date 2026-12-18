@@ -4,6 +4,7 @@
 // not the live blur.
 
 import AppKit
+import MonioDesignKit
 import SwiftUI
 
 @MainActor
@@ -23,6 +24,7 @@ enum StudioRender {
       contentRect: NSRect(origin: .zero, size: size),
       styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
     window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    MonioWindowStyle.apply(to: window, hideStandardButtons: true)
     let root = RootView(state: state).preferredColorScheme(dark ? .dark : .light)
     let hosting = NSHostingView(rootView: root)
     hosting.frame = NSRect(origin: .zero, size: size)

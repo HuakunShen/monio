@@ -65,7 +65,7 @@ struct PageScaffold<Content: View>: View {
       }
       .frame(maxWidth: MonioTheme.contentMaxWidth, alignment: .leading)
       .padding(.horizontal, MonioTheme.Spacing.lg)
-      .padding(.top, 44)  // clears the transparent titlebar
+      .padding(.top, MonioTheme.Spacing.xs)  // sits cleanly beneath the custom drag strip
       .padding(.bottom, MonioTheme.Spacing.lg)
       .frame(maxWidth: .infinity, alignment: .leading)
     }
