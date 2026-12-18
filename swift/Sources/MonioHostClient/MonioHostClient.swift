@@ -742,6 +742,22 @@ public struct HostDisplayInfo: Sendable, Equatable {
   public let pixelWidth: Int
   public let pixelHeight: Int
   public let approved: Bool
+
+  public init(
+    displayId: String,
+    primary: Bool,
+    scale: Double,
+    pixelWidth: Int,
+    pixelHeight: Int,
+    approved: Bool
+  ) {
+    self.displayId = displayId
+    self.primary = primary
+    self.scale = scale
+    self.pixelWidth = pixelWidth
+    self.pixelHeight = pixelHeight
+    self.approved = approved
+  }
 }
 
 public struct HostSnapshot: Sendable {
@@ -754,6 +770,28 @@ public struct HostSnapshot: Sendable {
   public let capturedAtMonotonicNs: UInt64
   public let sha256: String
   public let bytes: Data
+
+  public init(
+    snapshotId: String,
+    width: Int,
+    height: Int,
+    stride: Int,
+    encoding: String,
+    colorSpace: String,
+    capturedAtMonotonicNs: UInt64,
+    sha256: String,
+    bytes: Data
+  ) {
+    self.snapshotId = snapshotId
+    self.width = width
+    self.height = height
+    self.stride = stride
+    self.encoding = encoding
+    self.colorSpace = colorSpace
+    self.capturedAtMonotonicNs = capturedAtMonotonicNs
+    self.sha256 = sha256
+    self.bytes = bytes
+  }
 
   #if canImport(CoreGraphics)
   public func makeCGImage() -> CGImage? {
