@@ -160,7 +160,11 @@ impl Capturer {
             .map_err(|e| x(&e))?;
 
         let shm_ok = opts.use_shm
-            && conn.extension_information(shm::X11_EXTENSION_NAME).ok().flatten().is_some()
+            && conn
+                .extension_information(shm::X11_EXTENSION_NAME)
+                .ok()
+                .flatten()
+                .is_some()
             && shm::query_version(&conn)
                 .ok()
                 .and_then(|c| c.reply().ok())
@@ -242,7 +246,10 @@ impl Capturer {
             // Sleep until the next thing could happen: more events, the rate limit, or the idle resend.
             let mut wait = POLL_SLICE;
             if dirty && !hidden && !due {
-                wait = wait.min(self.min_interval.saturating_sub(now.duration_since(last_capture.unwrap())));
+                wait = wait.min(
+                    self.min_interval
+                        .saturating_sub(now.duration_since(last_capture.unwrap())),
+                );
             }
             self.wait_readable(wait.max(Duration::from_millis(1)));
         }
@@ -262,7 +269,12 @@ impl Capturer {
         let started = Instant::now();
         // Clear the damage first: anything that changes while we read marks the window dirty again.
         let _ = damage::subtract(&self.conn, self.damage, x11rb::NONE, x11rb::NONE);
-        let Ok(geom) = self.conn.get_geometry(self.win).map_err(|_| ()).and_then(|c| c.reply().map_err(|_| ())) else {
+        let Ok(geom) = self
+            .conn
+            .get_geometry(self.win)
+            .map_err(|_| ())
+            .and_then(|c| c.reply().map_err(|_| ()))
+        else {
             return Grab::Gone;
         };
         let (w, h) = (usize::from(geom.width), usize::from(geom.height));
@@ -314,7 +326,12 @@ impl Capturer {
     }
 
     /// The BGRX bytes of the pixmap and the row stride.
-    fn read_pixmap(&mut self, pixmap: xproto::Pixmap, w: usize, h: usize) -> Option<(Vec<u8>, usize)> {
+    fn read_pixmap(
+        &mut self,
+        pixmap: xproto::Pixmap,
+        w: usize,
+        h: usize,
+    ) -> Option<(Vec<u8>, usize)> {
         let len = w * h * 4;
         if self.shm_ok {
             if self.shm.as_ref().is_none_or(|s| s.cap < len) {
@@ -354,10 +371,19 @@ impl Capturer {
                 }
             }
         }
-        let reply = xproto::get_image(&self.conn, ImageFormat::Z_PIXMAP, pixmap, 0, 0, w as u16, h as u16, !0)
-            .ok()?
-            .reply()
-            .ok()?;
+        let reply = xproto::get_image(
+            &self.conn,
+            ImageFormat::Z_PIXMAP,
+            pixmap,
+            0,
+            0,
+            w as u16,
+            h as u16,
+            !0,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
         if reply.data.len() < len {
             return None;
         }

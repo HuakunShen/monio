@@ -300,11 +300,7 @@ mod with_annotation {
 
     #[test]
     fn unsupported_helper_without_annotation_capability_is_refused() {
-        let dir = PathBuf::from(format!(
-            "/Volumes/Portable2TB/build/ann-old-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("ann-old");
         let script = dir.join("fake-old-helper.sh");
         std::fs::write(
             &script,

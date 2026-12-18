@@ -10,7 +10,7 @@ description = "Monio native host Linux providers (LS-0 skeleton: empty, Linux-on
 # pulls nothing on macOS or Windows (MF-11 rule 3). x11rb is pure Rust, MIT OR Apache-2.0, pinned
 # exactly and built with no default features (no libX11, no unsafe-code feature).
 [target.'cfg(target_os = "linux")'.dependencies]
-x11rb = { version = "=0.13.2", default-features = false, features = ["composite", "damage", "randr", "shm"] }
+x11rb = { version = "=0.13.2", default-features = false, features = ["composite", "damage", "randr", "shape", "shm", "xfixes"] }
 monio-native-core.workspace = true
 libc.workspace = true
 # PNG encoder for window frames (MIT OR Apache-2.0, pure Rust).
@@ -30,8 +30,11 @@ serde_json.workspace = true
 # LS-D fixture binaries (review 09 R-04, R-06): window A/B, executable C, the XID-reuse client and a
 # minimal reparenting WM. They need a display, so they are behind `x11-fixtures` and off by default.
 [features]
+default = ["display", "annotation"]
+display = ["monio-native-core/display"]
+annotation = ["monio-native-core/annotation"]
 test-bins = []
-x11-fixtures = []
+x11-fixtures = ["display", "annotation"]
 
 [[bin]]
 name = "monio-linux-sample"
@@ -72,4 +75,12 @@ required-features = ["x11-fixtures"]
 
 [[test]]
 name = "x11_host_e2e"
+required-features = ["x11-fixtures"]
+
+[[test]]
+name = "x11_display_e2e"
+required-features = ["x11-fixtures"]
+
+[[test]]
+name = "x11_annotation_e2e"
 required-features = ["x11-fixtures"]

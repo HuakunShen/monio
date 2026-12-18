@@ -38,6 +38,10 @@ for line in sys.stdin:
 static ENV: Mutex<()> = Mutex::new(()); // the fake reads its log path from the environment
 
 fn fake(tag: &str) -> (HelperProvider, std::path::PathBuf) {
+    // Serialize script creation, chmod, env mutation, and child spawn together so
+    // another test thread's concurrent fork() cannot inherit a writable fd to the
+    // script and trigger Linux ETXTBSY ("Text file busy") on execve.
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
     let d = std::path::PathBuf::from(std::env::var("TMPDIR").unwrap_or("/tmp".into()))
         .join(format!("hp-{}-{tag}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
@@ -46,8 +50,7 @@ fn fake(tag: &str) -> (HelperProvider, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     let log = d.join("cmds.log");
-    // SAFETY: tests in this file run in one process and set the env before spawning.
-    let _g = ENV.lock().unwrap();
+    // SAFETY: tests in this file run in one process and hold ENV across set_var + spawn.
     unsafe { std::env::set_var("FAKE_LOG", &log) };
     let p = HelperProvider::spawn(&script).unwrap(); // the child copies the env at spawn
     (p, log)

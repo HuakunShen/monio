@@ -130,7 +130,10 @@ fn full_resolution_frames_of_an_off_screen_window_arrive_intact_on_the_data_chan
         bad == 0
     });
     assert_eq!(bad, 0);
-    assert!(size > 256 * 1024, "this frame cannot travel on the control channel ({size} bytes)");
+    assert!(
+        size > 256 * 1024,
+        "this frame cannot travel on the control channel ({size} bytes)"
+    );
 }
 
 #[test]
@@ -181,8 +184,14 @@ fn the_host_refuses_a_wayland_session_hint_even_with_a_working_x_display() {
         &["--runtime-dir", rt.to_str().unwrap(), "--x11"],
         &[("WAYLAND_DISPLAY", "wayland-0")],
     );
-    let st = h.wait_exit(Duration::from_secs(20)).expect("the host exits");
+    let st = h
+        .wait_exit(Duration::from_secs(20))
+        .expect("the host exits");
     assert_eq!(st.code(), Some(3), "{:?}", h.seen);
-    assert!(h.seen.iter().any(|l| l.contains("NOT_PLAIN_X11")), "{:?}", h.seen);
+    assert!(
+        h.seen.iter().any(|l| l.contains("NOT_PLAIN_X11")),
+        "{:?}",
+        h.seen
+    );
     assert!(!rt.join("host.sock").exists(), "no listener was published");
 }

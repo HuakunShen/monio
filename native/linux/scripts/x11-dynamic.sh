@@ -9,8 +9,8 @@ cd "$HERE/../.."
 export CARGO_HOME="${CARGO_HOME:-/media/hk/Data2/cargo-home}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?set CARGO_TARGET_DIR under /media/hk/Data2/cargo-targets}"
 case "$CARGO_TARGET_DIR" in /media/hk/Data2/*) ;; *) echo "CARGO_TARGET_DIR must be under /media/hk/Data2" >&2; exit 1 ;; esac
-TESTS=("$@"); [ ${#TESTS[@]} -gt 0 ] || TESTS=(x11_capture x11_host_e2e)
-cargo build -p monio-native-host --bin monio-host
+TESTS=("$@"); [ ${#TESTS[@]} -gt 0 ] || TESTS=(x11_capture x11_host_e2e x11_display_e2e x11_annotation_e2e)
+cargo build -p monio-native-host --features display,annotation --bin monio-host
 export MONIO_HOST_BIN="$CARGO_TARGET_DIR/debug/monio-host"
 rc=0
 for t in "${TESTS[@]}"; do

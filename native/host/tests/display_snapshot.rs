@@ -45,7 +45,6 @@ mod with_display {
     };
     use monio_native_core::error::{ErrorCode, RpcError};
     use serde_json::json;
-    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
@@ -506,12 +505,7 @@ mod with_display {
 
     #[test]
     fn helper_v2_binary_fd_pipe_delivers_over_32mib_and_recovers_on_eof() {
-        let dir = PathBuf::from(format!(
-            "/Volumes/Portable2TB/build/dsnap-v2-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("dsnap-v2");
         let script = dir.join("fake_v2.py");
         // Python v2 helper speaking --v2-binary-fd <fd> with 20B big-endian MDS2 frame header!
         std::fs::write(

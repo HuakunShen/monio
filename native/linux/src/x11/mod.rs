@@ -13,20 +13,29 @@
 //! therefore reports `screen.read` as granted with evidence `osQuery` (the connection works) and
 //! never claims anything it does not implement.
 
+#[cfg(feature = "annotation")]
+pub mod annotation;
 mod capture;
+#[cfg(feature = "display")]
+pub mod display;
 pub mod encode;
 mod session;
 mod shm;
 mod windows;
+
+#[cfg(feature = "annotation")]
+pub use annotation::X11AnnotationProvider;
+#[cfg(feature = "display")]
+pub use display::{X11DisplayOptions, X11DisplayProvider};
 
 use monio_native_core::capture::{Provider, Sink, SourceDesc};
 use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_core::permissions::{Evidence, State, Status};
 use std::any::Any;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, Setup, Window};
 use x11rb::rust_connection::RustConnection;
@@ -84,7 +93,11 @@ impl std::fmt::Display for Refusal {
                 write!(f, "{}: {m}", self.code())
             }
             Refusal::CompositeMissing => {
-                write!(f, "{}: the X server has no Composite extension", self.code())
+                write!(
+                    f,
+                    "{}: the X server has no Composite extension",
+                    self.code()
+                )
             }
         }
     }
@@ -248,10 +261,18 @@ impl Provider for X11Provider {
         "image/png"
     }
     fn check_permission(&self, capability: &str) -> Option<Status> {
-        let implemented = matches!(capability, "screen.read" | "metadata.list" | "target.select");
+        let implemented = matches!(
+            capability,
+            "screen.read" | "metadata.list" | "target.select"
+        );
         if !implemented {
             // Not something this provider can do at all: say so, do not leave it to the generic probe.
-            return Some(status(capability, false, State::Unsupported, Evidence::Inferred));
+            return Some(status(
+                capability,
+                false,
+                State::Unsupported,
+                Evidence::Inferred,
+            ));
         }
         let alive = self.with_ctl(|c| c.alive()).unwrap_or(false);
         Some(if alive {
@@ -314,7 +335,11 @@ impl Provider for X11Provider {
         };
         let win = u32::from_str_radix(id, 16).map_err(|_| stale("not an X window id"))?;
         // Re-read the list: the window must still exist as the same incarnation (XID reuse).
-        if !self.list().iter().any(|d| d.id == id && d.incarnation == incarnation) {
+        if !self
+            .list()
+            .iter()
+            .any(|d| d.id == id && d.incarnation == incarnation)
+        {
             return Err(stale("window is gone or was replaced"));
         }
         let guard = capture::start(&self.display, &self.opts, self.stats.clone(), win, sink)?;

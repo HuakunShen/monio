@@ -46,8 +46,14 @@ impl Proc {
             .unwrap_or_else(|e| panic!("spawn {bin}: {e}"));
         let (tx, rx) = mpsc::channel();
         for pipe in [
-            child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
-            child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn std::io::Read + Send>),
         ]
         .into_iter()
         .flatten()
@@ -85,7 +91,10 @@ impl Proc {
                         return line;
                     }
                 }
-                Err(_) => panic!("no line with {prefix:?} within {TIMEOUT:?}; saw {:?}", self.seen),
+                Err(_) => panic!(
+                    "no line with {prefix:?} within {TIMEOUT:?}; saw {:?}",
+                    self.seen
+                ),
             }
         }
     }

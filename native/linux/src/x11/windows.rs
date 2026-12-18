@@ -133,10 +133,20 @@ pub(crate) fn describe(conn: &RustConnection, at: &Atoms, client: Window) -> Opt
     let pid = property(conn, client, at.net_wm_pid, AtomEnum::CARDINAL, 1)
         .and_then(|r| r.value32().and_then(|mut v| v.next()))
         .unwrap_or(0);
-    let machine = property(conn, client, AtomEnum::WM_CLIENT_MACHINE, AtomEnum::STRING, 64)
-        .map(|r| clean(&String::from_utf8_lossy(&r.value), 64))
-        .unwrap_or_default();
-    let app = if class.is_empty() { instance.clone() } else { class.clone() };
+    let machine = property(
+        conn,
+        client,
+        AtomEnum::WM_CLIENT_MACHINE,
+        AtomEnum::STRING,
+        64,
+    )
+    .map(|r| clean(&String::from_utf8_lossy(&r.value), 64))
+    .unwrap_or_default();
+    let app = if class.is_empty() {
+        instance.clone()
+    } else {
+        class.clone()
+    };
     Some(WinInfo {
         id: client,
         title: title_of(conn, at, client),

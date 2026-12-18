@@ -23,7 +23,12 @@ impl Source for RealSource {
     }
 }
 
-fn measure(display: &str) -> (XOutcome, Option<(x11rb::rust_connection::RustConnection, usize)>) {
+fn measure(
+    display: &str,
+) -> (
+    XOutcome,
+    Option<(x11rb::rust_connection::RustConnection, usize)>,
+) {
     let (conn, screen) = match x11rb::connect(Some(display)) {
         Ok(c) => c,
         Err(e) => return (XOutcome::Failed(e.to_string()), None),
@@ -61,11 +66,12 @@ fn measure(display: &str) -> (XOutcome, Option<(x11rb::rust_connection::RustConn
     )
 }
 
-fn randr_outputs(
-    conn: &x11rb::rust_connection::RustConnection,
-    root: u32,
-) -> Option<Vec<String>> {
-    let res = conn.randr_get_screen_resources_current(root).ok()?.reply().ok()?;
+fn randr_outputs(conn: &x11rb::rust_connection::RustConnection, root: u32) -> Option<Vec<String>> {
+    let res = conn
+        .randr_get_screen_resources_current(root)
+        .ok()?
+        .reply()
+        .ok()?;
     let mut names = Vec::new();
     for o in res.outputs {
         let info = conn.randr_get_output_info(o, 0).ok()?.reply().ok()?;
@@ -76,6 +82,17 @@ fn randr_outputs(
 
 /// `Ok` only for plain X11 with Composite and a readable pixel layout.
 pub(crate) fn admit(display: &str) -> Result<(), Refusal> {
+    admit_plain_x11(display, true, true)
+}
+
+/// Plain-X11 gate shared by window capture, display snapshot, and annotation overlay.
+/// Explicitly refuses Wayland hints, XWayland markers, untrusted connections, and
+/// undetermined sessions via [`probe::decide`].
+pub(crate) fn admit_plain_x11(
+    display: &str,
+    require_composite: bool,
+    require_pixel_format: bool,
+) -> Result<(), Refusal> {
     let (x, conn) = measure(display);
     if let XOutcome::Failed(e) = &x {
         return Err(Refusal::ConnectFailed(e.clone()));
@@ -83,22 +100,29 @@ pub(crate) fn admit(display: &str) -> Result<(), Refusal> {
     let facts = probe::probe(&RealSource { x });
     match probe::decide(&facts) {
         Decision::X11 => {}
+        Decision::X11WithoutComposite if !require_composite => {}
+        Decision::X11WithoutComposite => return Err(Refusal::CompositeMissing),
         Decision::X11Untrusted => {
             return Err(Refusal::NotPlainX11("untrusted X connection".into()));
         }
-        Decision::X11WithoutComposite => return Err(Refusal::CompositeMissing),
         Decision::XWaylandOnly => {
             return Err(Refusal::NotPlainX11(
                 "XWayland: Wayland-native windows are not visible here; the portal path is not built".into(),
             ));
         }
         Decision::Portal | Decision::PortalWithoutWindows | Decision::None => {
-            return Err(Refusal::NotPlainX11(format!("session probe: {:?}", probe::decide(&facts))));
+            return Err(Refusal::NotPlainX11(format!(
+                "session probe: {:?}",
+                probe::decide(&facts)
+            )));
         }
         Decision::NotDetermined(reason) => return Err(Refusal::NotPlainX11(reason.into())),
     }
-    let (conn, screen) = conn.expect("connection exists when the outcome is Opened");
-    let root = &conn.setup().roots[screen];
-    super::check_window_format(conn.setup(), screen, root.root_visual, root.root_depth)
-        .map_err(Refusal::PixelFormat)
+    if require_pixel_format {
+        let (conn, screen) = conn.expect("connection exists when the outcome is Opened");
+        let root = &conn.setup().roots[screen];
+        super::check_window_format(conn.setup(), screen, root.root_visual, root.root_depth)
+            .map_err(Refusal::PixelFormat)?;
+    }
+    Ok(())
 }

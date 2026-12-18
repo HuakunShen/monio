@@ -390,7 +390,7 @@ fn main() {
     let provider: std::sync::Arc<dyn monio_native_core::capture::Provider> = if synthetic {
         SyntheticProvider::lab(Duration::from_millis(10))
     } else if x11 {
-        x11_provider(x11_display, x11_full, x11_no_shm)
+        x11_provider(x11_display.clone(), x11_full, x11_no_shm)
     } else if let Some(ref h) = helper {
         match monio_native_host::helper::HelperProvider::spawn_with(
             std::path::Path::new(h),
@@ -521,7 +521,21 @@ fn main() {
                 }
             }
         } else {
-            None
+            #[cfg(all(target_os = "linux", feature = "x11"))]
+            {
+                monio_native_linux::x11::X11DisplayProvider::connect(
+                    monio_native_linux::x11::X11DisplayOptions {
+                        display: x11_display.clone(),
+                        use_shm: !x11_no_shm,
+                    },
+                )
+                .ok()
+                .map(|d| std::sync::Arc::new(d) as std::sync::Arc<dyn DisplayProvider>)
+            }
+            #[cfg(not(all(target_os = "linux", feature = "x11")))]
+            {
+                None
+            }
         };
     }
     #[cfg(feature = "record")]
@@ -613,7 +627,17 @@ fn main() {
                 monio_native_host::annotation::HelperAnnotation::new(p),
             ) as std::sync::Arc<dyn AnnotationProvider>);
         } else {
-            desktop.annotation = None;
+            #[cfg(all(target_os = "linux", feature = "x11"))]
+            {
+                desktop.annotation =
+                    monio_native_linux::x11::X11AnnotationProvider::connect(x11_display.clone())
+                        .ok()
+                        .map(|a| std::sync::Arc::new(a) as std::sync::Arc<dyn AnnotationProvider>);
+            }
+            #[cfg(not(all(target_os = "linux", feature = "x11")))]
+            {
+                desktop.annotation = None;
+            }
         }
     }
     #[cfg(feature = "encode")]
@@ -667,6 +691,8 @@ fn main() {
         desktop.obs_enabled = synthetic || enable_obs;
     }
     let _ = (
+        &x11_display,
+        x11_no_shm,
         &window_helper,
         &window_manage_helper,
         &ui_tree_helper,
