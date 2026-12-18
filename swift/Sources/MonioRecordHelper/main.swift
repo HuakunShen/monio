@@ -7,11 +7,13 @@ import Foundation
 
 var sourceName = "synthetic"
 var launchDir: String?
+var workerV2 = false
 var args = CommandLine.arguments.dropFirst().makeIterator()
 while let a = args.next() {
   switch a {
   case "--source": sourceName = args.next() ?? ""
   case "--recordings-dir": launchDir = args.next()
+  case "--worker-v2": workerV2 = true
   default: FileHandle.standardError.write(Data("monio-record-helper: unknown argument \(a)\n".utf8)); exit(2)
   }
 }
@@ -22,7 +24,7 @@ guard let source = HelperSource(rawValue: sourceName) else {
 signal(SIGPIPE, SIG_IGN)  // a closed stdout must not kill the helper before it finalizes
 signal(SIGTERM, SIG_IGN)
 let outLock = NSLock()
-let core = RecordHelperCore(source: source, launchDir: launchDir, send: { d in
+let sendData: @Sendable (Data) -> Void = { d in
   outLock.lock(); defer { outLock.unlock() }
   d.withUnsafeBytes { p in
     var off = 0
@@ -32,7 +34,37 @@ let core = RecordHelperCore(source: source, launchDir: launchDir, send: { d in
       off += n
     }
   }
-})
+}
+
+if workerV2 {
+  let worker = RecordWorkerCore(defaultSource: source, launchDir: launchDir, send: sendData)
+  let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+  term.setEventHandler { worker.shutdown(reason: "hostExit"); exit(0) }
+  term.resume()
+
+  let reader = Thread {
+    var splitter = LineSplitter()
+    var buf = [UInt8](repeating: 0, count: 16 * 1024)
+    while true {
+      let n = read(0, &buf, buf.count)
+      if n < 0 && errno == EINTR { continue }
+      if n <= 0 { break }
+      for item in splitter.feed(Data(buf[0..<n])) {
+        switch item {
+        case .line(let l): worker.handle(line: l)
+        case .tooLong: worker.lineTooLong()
+        }
+      }
+    }
+    worker.shutdown(reason: "hostExit")
+    exit(0)
+  }
+  reader.stackSize = 1 << 20
+  reader.start()
+  dispatchMain()
+}
+
+let core = RecordHelperCore(source: source, launchDir: launchDir, send: sendData)
 
 let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
 term.setEventHandler { core.shutdown(reason: "hostExit"); exit(0) }

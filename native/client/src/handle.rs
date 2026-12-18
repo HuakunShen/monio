@@ -47,6 +47,23 @@ pub struct HostOptions {
     pub args: Vec<String>,
 }
 
+impl HostOptions {
+    /// Creates launch options for `host_bin` and `runtime_dir` with no extra flags.
+    pub fn new(host_bin: impl Into<PathBuf>, runtime_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            host_bin: host_bin.into(),
+            runtime_dir: runtime_dir.into(),
+            args: Vec::new(),
+        }
+    }
+
+    /// Appends extra CLI flags to pass to `monio-host`.
+    pub fn with_args(mut self, args: impl IntoIterator<Item = String>) -> Self {
+        self.args.extend(args);
+        self
+    }
+}
+
 struct State {
     child: Option<Child>,
     pid: u32,

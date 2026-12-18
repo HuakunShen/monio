@@ -165,6 +165,64 @@ final class MonioHostClientTests: XCTestCase {
     XCTAssertEqual(out?.prefix(2), Data([0xFF, 0xD8]))
   }
 
+  func testDisplaySnapshotV1AndCGImage() throws {
+    let buildRoot = ProcessInfo.processInfo.environment["MONIO_BUILD_DIR"] ?? "/Volumes/Portable2TB/build"
+    let candidates = [
+      ProcessInfo.processInfo.environment["MONIO_HOST_BIN"],
+      "\(buildRoot)/native/debug/monio-host",
+      "\(buildRoot)/monio-target/debug/monio-host",
+    ].compactMap { $0 }
+    guard let bin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+      throw XCTSkip("no monio-host binary found")
+    }
+    let tmpRoot = ProcessInfo.processInfo.environment["MONIO_TEST_TMP"]
+      ?? ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp"
+    let rt = "\(tmpRoot)/mhcsnap-\(UUID().uuidString.prefix(8))"
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: bin)
+    p.arguments = ["--runtime-dir", rt, "--synthetic", "--approve", "all", "--grant", "screen.display.read"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try p.run()
+    defer { p.terminate(); p.waitUntilExit(); try? FileManager.default.removeItem(atPath: rt) }
+
+    var ready = false
+    for _ in 0..<100 {
+      if FileManager.default.fileExists(atPath: rt + "/host.sock"),
+         FileManager.default.fileExists(atPath: rt + "/host.token") {
+        ready = true
+        break
+      }
+      Thread.sleep(forTimeInterval: 0.05)
+    }
+    XCTAssertTrue(ready, "monio-host did not start")
+
+    let c = try MonioHostClient.connect(runtimeDir: rt, name: "swift-snap")
+    defer { c.close() }
+    guard c.features.contains("display.snapshot.v1") else {
+      throw XCTSkip("monio-host built without display feature")
+    }
+    let open = try c.openSessionGranted(request: ["metadata.list", "screen.display.read"])
+    XCTAssertTrue(open.granted.contains("screen.display.read"))
+    let (displays, layoutGen) = try c.displayList()
+    XCTAssertFalse(displays.isEmpty)
+    try c.displayPick(displayId: "1")
+
+    // Capture full 2880x1800 synthetic display (~20 MiB BGRA8) -> verify makeCGImage() preserves dimensions.
+    let snap = try c.displaySnapshot(displayId: "1", encoding: .bgra8Premul, layoutGeneration: layoutGen)
+    XCTAssertEqual(snap.width, 2880)
+    XCTAssertEqual(snap.height, 1800)
+    XCTAssertEqual(snap.bytes.count, 2880 * 1800 * 4)
+    let img = try XCTUnwrap(snap.makeCGImage())
+    XCTAssertEqual(img.width, 2880)
+    XCTAssertEqual(img.height, 1800)
+
+    let pngSnap = try c.displaySnapshot(displayId: "1", region: (0, 0, 320, 240), encoding: .png, layoutGeneration: layoutGen)
+    XCTAssertEqual(pngSnap.width, 320)
+    XCTAssertEqual(pngSnap.height, 240)
+    XCTAssertNotNil(pngSnap.makeCGImage())
+  }
+
   /// REAL: only with MONIO_REAL_HOST_DIR set to the runtime dir of a monio-host running the real helper with --helper-jpeg.
   func testRealHelperJPEG() throws {
     guard let real = ProcessInfo.processInfo.environment["MONIO_REAL_HOST_DIR"] else { throw XCTSkip("set MONIO_REAL_HOST_DIR") }

@@ -44,17 +44,34 @@ fn window_is_refused_when_not_compiled_in() {
             .unwrap()
             .contains(&json!("window.list"))
     );
+    assert!(
+        !desc["methods"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("window.manage"))
+    );
     let r = c
-        .call("session.open", json!({"request": ["window.list"]}))
+        .call(
+            "session.open",
+            json!({"request": ["window.list", "window.manage"]}),
+        )
         .unwrap();
     assert_eq!(r["granted"], json!([]), "{r}");
     assert_eq!(r["deniedReasons"]["window.list"], "notCompiledIn");
+    assert_eq!(r["deniedReasons"]["window.manage"], "notCompiledIn");
     match c.call("window.list", json!({})) {
         Err(ClientError::Rpc(e)) => {
             assert_eq!(e.code, ErrorCode::Unsupported);
             assert_eq!(e.reason.as_deref(), Some("notCompiledIn"));
         }
         other => panic!("window.list must be refused, got {other:?}"),
+    }
+    match c.call("window.manage", json!({"op": "focus", "windowId": "A"})) {
+        Err(ClientError::Rpc(e)) => {
+            assert_eq!(e.code, ErrorCode::Unsupported);
+            assert_eq!(e.reason.as_deref(), Some("notCompiledIn"));
+        }
+        other => panic!("window.manage must be refused, got {other:?}"),
     }
     drop(c);
     drop(h);

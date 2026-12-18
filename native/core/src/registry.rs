@@ -55,8 +55,8 @@ pub const GROUPS: &[Group] = &[
         Some("window"),
         "act",
     )
-    .methods(&["window.list"])
-    .tools(&["monio_list_windows"]),
+    .methods(&["window.list", "window.manage"])
+    .tools(&["monio_list_windows", "monio_manage_window"]),
     g(
         "trajectory",
         &["trajectory.record", "artifact.export"],
@@ -119,8 +119,18 @@ pub const GROUPS: &[Group] = &[
     // display (G7): screenshot of a whole display or a region. Distinct from `screen.read` (frames of an approved
     // window). Risk `read`; the host additionally requires a per-session display approval (`display.pick`).
     g("display", &["screen.display.read"], Some("display"), "read")
-        .methods(&["display.list", "display.pick", "display.capture"])
-        .tools(&["monio_list_displays", "monio_screenshot_display"]),
+        .methods(&[
+            "display.list",
+            "display.pick",
+            "display.capture",
+            "display.snapshot",
+            "display.snapshotRelease",
+        ])
+        .tools(&[
+            "monio_list_displays",
+            "monio_screenshot_display",
+            "monio_zoom",
+        ]),
     // batch (G11): `batch.run` and `batch.script` run RPC calls in order. Always compiled, owns no capability: every
     // step is checked exactly as the same call made alone (host/src/server.rs `run_batch` / `run_script`). MCP tools
     // off unless named.
@@ -168,6 +178,19 @@ pub const GROUPS: &[Group] = &[
             "monio_cursor_click",
             "monio_cursor_hide",
         ]),
+    g(
+        "annotation",
+        &["screen.annotate"],
+        Some("annotation"),
+        "act",
+    )
+    .methods(&[
+        "annotation.draw",
+        "annotation.update",
+        "annotation.remove",
+        "annotation.clear",
+        "annotation.pointer",
+    ]),
     g("mcp", &[], None, "none"),
 ];
 
@@ -353,11 +376,21 @@ mod tests {
         assert_eq!(d.risk, "read");
         assert_eq!(
             d.rpc_methods.to_vec(),
-            vec!["display.list", "display.pick", "display.capture"]
+            vec![
+                "display.list",
+                "display.pick",
+                "display.capture",
+                "display.snapshot",
+                "display.snapshotRelease"
+            ]
         );
         assert_eq!(
             d.mcp_tools.to_vec(),
-            vec!["monio_list_displays", "monio_screenshot_display"]
+            vec![
+                "monio_list_displays",
+                "monio_screenshot_display",
+                "monio_zoom"
+            ]
         );
         assert_eq!(group_of("screen.display.read").unwrap().id, "display");
         assert_eq!(group_of("screen.read").unwrap().id, "screen");

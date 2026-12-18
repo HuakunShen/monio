@@ -1,6 +1,7 @@
 //! monio-host: sidecar. Usage:
 //!   monio-host --runtime-dir DIR [--synthetic] [--approve none|all|App1,App2] [--grant cap,cap] [--require-challenge]
 //!   [--window-helper PATH]  group `window`: REAL window list via swift `monio-window-helper` (with `--helper`)
+//!   [--window-manage-helper PATH] group `window`: REAL window/app management via swift `monio-window-manage-helper`
 //!   [--ui-tree-helper PATH] group `ui-tree`: REAL accessibility snapshots via swift `monio-ui-tree-helper`
 //!   [--input-helper PATH]   group `input-control`: REAL background input via swift `monio-input-helper`
 //!   [--display-helper PATH] group `display` (cargo feature `display`): REAL display screenshots via swift `monio-display-helper`
@@ -85,11 +86,17 @@ fn main() {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut token: Option<String> = None;
     let mut window_helper: Option<String> = None;
+    let mut window_manage_helper: Option<String> = None;
     let mut ui_tree_helper: Option<String> = None;
     let mut input_helper: Option<String> = None;
     let mut display_helper: Option<String> = None;
     let mut menu_helper: Option<String> = None;
     let mut cursor_helper: Option<String> = None;
+    #[cfg_attr(
+        not(feature = "annotation"),
+        allow(unused_variables, unused_assignments)
+    )]
+    let mut annotation_helper: Option<String> = None;
     let mut auto_cursor = false;
     let mut no_auto_cursor = false;
     let mut encode_helper: Option<String> = None;
@@ -189,6 +196,15 @@ fn main() {
                 }
                 window_helper = a.next();
             }
+            "--window-manage-helper" => {
+                if !cfg!(feature = "window") {
+                    eprintln!(
+                        "--window-manage-helper: group window is not compiled into this host"
+                    );
+                    std::process::exit(2);
+                }
+                window_manage_helper = a.next();
+            }
             "--ui-tree-helper" => {
                 if !cfg!(feature = "ui-tree") {
                     eprintln!("--ui-tree-helper: group ui-tree is not compiled into this host");
@@ -223,6 +239,18 @@ fn main() {
                     std::process::exit(2);
                 }
                 cursor_helper = a.next();
+            }
+            "--annotation-helper" => {
+                if !cfg!(feature = "annotation") {
+                    eprintln!(
+                        "--annotation-helper: group annotation is not compiled into this host"
+                    );
+                    std::process::exit(2);
+                }
+                #[allow(unused_assignments)]
+                {
+                    annotation_helper = a.next();
+                }
             }
             "--auto-cursor" => {
                 if !cfg!(feature = "cursor") {
@@ -267,6 +295,8 @@ fn main() {
             | "--record-max-seconds"
             | "--record-max-bytes"
             | "--record-min-free-bytes"
+            | "--record-max-concurrent"
+            | "--record-source"
             | "--record-indicator" => {
                 if !cfg!(feature = "record") {
                     eprintln!("{x}: group record is not compiled into this host");
@@ -382,29 +412,59 @@ fn main() {
     let mut desktop = monio_native_host::DesktopBackends::default();
     #[cfg(feature = "window")]
     {
-        use monio_native_core::window::{SyntheticWindows, WindowProvider};
-        desktop.windows = if synthetic {
-            Some(std::sync::Arc::new(SyntheticWindows::lab()) as std::sync::Arc<dyn WindowProvider>)
-        } else if let Some(p) = &window_helper {
-            match monio_native_host::line_helper::HelperWindows::spawn(std::path::Path::new(p)) {
-                Ok(w) => Some(std::sync::Arc::new(w)),
-                Err(e) => {
-                    eprintln!("cannot start window helper {p}: {e}");
-                    std::process::exit(3);
-                }
-            }
-        } else {
-            #[cfg(windows)]
-            {
-                Some(std::sync::Arc::new(
-                    monio_native_windows::desktop::Win32WindowProvider,
-                ) as std::sync::Arc<dyn WindowProvider>)
-            }
-            #[cfg(not(windows))]
-            {
-                None
-            }
+        use monio_native_core::window::{
+            SyntheticWindowManage, SyntheticWindows, WindowManageProvider, WindowProvider,
         };
+        if synthetic {
+            let synth_windows = std::sync::Arc::new(SyntheticWindows::lab());
+            desktop.windows = Some(synth_windows.clone() as std::sync::Arc<dyn WindowProvider>);
+            desktop.window_manage = Some(std::sync::Arc::new(SyntheticWindowManage::with_windows(
+                synth_windows,
+            ))
+                as std::sync::Arc<dyn WindowManageProvider>);
+        } else {
+            desktop.windows = if let Some(p) = &window_helper {
+                match monio_native_host::line_helper::HelperWindows::spawn(std::path::Path::new(p))
+                {
+                    Ok(w) => Some(std::sync::Arc::new(w)),
+                    Err(e) => {
+                        eprintln!("cannot start window helper {p}: {e}");
+                        std::process::exit(3);
+                    }
+                }
+            } else {
+                #[cfg(windows)]
+                {
+                    Some(std::sync::Arc::new(
+                        monio_native_windows::desktop::Win32WindowProvider,
+                    ) as std::sync::Arc<dyn WindowProvider>)
+                }
+                #[cfg(not(windows))]
+                {
+                    None
+                }
+            };
+            desktop.window_manage = if let Some(p) = &window_manage_helper {
+                match monio_native_host::line_helper::HelperWindowManage::spawn(
+                    std::path::Path::new(p),
+                ) {
+                    Ok(m) => Some(std::sync::Arc::new(m)),
+                    Err(e) => {
+                        eprintln!("cannot start window manage helper {p}: {e}");
+                        std::process::exit(3);
+                    }
+                }
+            } else if let Some(p) = discover_sibling_helper(
+                "monio-window-manage-helper",
+                window_helper.as_deref().or(helper.as_deref()),
+            ) {
+                monio_native_host::line_helper::HelperWindowManage::spawn(&p)
+                    .ok()
+                    .map(|m| std::sync::Arc::new(m) as std::sync::Arc<dyn WindowManageProvider>)
+            } else {
+                None
+            };
+        }
     }
     #[cfg(feature = "ui-tree")]
     {
@@ -456,7 +516,7 @@ fn main() {
             Some(std::sync::Arc::new(SyntheticDisplays::lab())
                 as std::sync::Arc<dyn DisplayProvider>)
         } else if let Some(p) = &display_helper {
-            match monio_native_host::line_helper::HelperDisplay::spawn(std::path::Path::new(p)) {
+            match monio_native_host::line_helper::HelperDisplay::spawn_v2(std::path::Path::new(p)) {
                 Ok(d) => Some(std::sync::Arc::new(d)),
                 Err(e) => {
                     eprintln!("cannot start display helper {p}: {e}");
@@ -543,6 +603,31 @@ fn main() {
             desktop.auto_cursor = false;
         }
     }
+    #[cfg(feature = "annotation")]
+    {
+        use monio_native_core::annotation::{AnnotationProvider, SyntheticAnnotation};
+        if let Some(p) = &annotation_helper {
+            if !std::path::Path::new(p).is_file() {
+                eprintln!("cannot find annotation helper {p}");
+                std::process::exit(3);
+            }
+            desktop.annotation = Some(std::sync::Arc::new(
+                monio_native_host::annotation::HelperAnnotation::new(p),
+            ) as std::sync::Arc<dyn AnnotationProvider>);
+        } else if synthetic {
+            desktop.annotation = Some(std::sync::Arc::new(SyntheticAnnotation::new())
+                as std::sync::Arc<dyn AnnotationProvider>);
+        } else if let Some(p) = discover_sibling_helper(
+            "monio-cursor-helper",
+            cursor_helper.as_deref().or(input_helper.as_deref()),
+        ) {
+            desktop.annotation = Some(std::sync::Arc::new(
+                monio_native_host::annotation::HelperAnnotation::new(p),
+            ) as std::sync::Arc<dyn AnnotationProvider>);
+        } else {
+            desktop.annotation = None;
+        }
+    }
     #[cfg(feature = "encode")]
     {
         use monio_native_core::encode::{EncoderProvider, SyntheticEncoder};
@@ -595,6 +680,7 @@ fn main() {
     }
     let _ = (
         &window_helper,
+        &window_manage_helper,
         &ui_tree_helper,
         &input_helper,
         &display_helper,
@@ -666,7 +752,13 @@ fn main() {
     }
 }
 
-#[cfg(any(feature = "cursor", feature = "scroll-capture"))]
+#[cfg(any(
+    feature = "window",
+    feature = "cursor",
+    feature = "annotation",
+    feature = "record",
+    feature = "scroll-capture"
+))]
 fn discover_sibling_helper(name: &str, hint_helper: Option<&str>) -> Option<std::path::PathBuf> {
     let mut candidates = Vec::new();
     if let Some(p) = hint_helper
@@ -683,7 +775,13 @@ fn discover_sibling_helper(name: &str, hint_helper: Option<&str>) -> Option<std:
     candidates.into_iter().find(|p| is_executable_file(p))
 }
 
-#[cfg(any(feature = "cursor", feature = "scroll-capture"))]
+#[cfg(any(
+    feature = "window",
+    feature = "cursor",
+    feature = "annotation",
+    feature = "record",
+    feature = "scroll-capture"
+))]
 fn is_executable_file(path: &std::path::Path) -> bool {
     if !path.is_file() {
         return false;
@@ -707,10 +805,12 @@ fn is_executable_file(path: &std::path::Path) -> bool {
 struct RecordFlags {
     provider: Option<String>,
     helper: Option<String>,
+    source: Option<String>,
     dir: Option<String>,
     max_seconds: Option<u64>,
     max_bytes: Option<u64>,
     min_free: Option<u64>,
+    max_concurrent: Option<u32>,
     indicator: Option<String>,
 }
 
@@ -732,10 +832,27 @@ impl RecordFlags {
             }
         };
         match flag {
-            "--record-provider" if v == "synthetic" => self.provider = Some(v),
+            "--record-provider" if v == "synthetic" || v == "real" => self.provider = Some(v),
             "--record-provider" => {
-                eprintln!("--record-provider: only `synthetic` (SIMULATED) exists in this build");
+                eprintln!("--record-provider: expected `synthetic` or `real`");
                 std::process::exit(2);
+            }
+            "--record-source"
+                if matches!(v.as_str(), "synthetic" | "screen" | "window" | "auto") =>
+            {
+                self.source = Some(v)
+            }
+            "--record-source" => {
+                eprintln!("--record-source: expected synthetic|screen|window|auto");
+                std::process::exit(2);
+            }
+            "--record-max-concurrent" => {
+                let n = num(&v);
+                if !(1..=2).contains(&n) {
+                    eprintln!("--record-max-concurrent must be 1 or 2");
+                    std::process::exit(2);
+                }
+                self.max_concurrent = Some(n as u32);
             }
             "--record-helper" if v.starts_with('/') => self.helper = Some(v),
             "--record-helper" => {
@@ -783,45 +900,95 @@ impl RecordFlags {
         if let Some(n) = self.min_free {
             limits.min_free_bytes = n;
         }
+        if let Some(n) = self.max_concurrent {
+            limits.max_concurrent = n;
+        }
         let clock = Arc::new(SystemClock);
-        let synthetic = self.provider.is_some();
-        if synthetic && self.helper.is_some() {
-            eprintln!("--record-helper and --record-provider are exclusive");
+        let synthetic_mode = self.provider.as_deref() == Some("synthetic");
+        let real_mode = self.provider.as_deref() == Some("real");
+        if synthetic_mode && self.helper.is_some() {
+            eprintln!("--record-helper and --record-provider synthetic are exclusive");
             std::process::exit(2);
         }
-        if let Some(h) = &self.helper
+        let resolved_helper = self.helper.clone().or_else(|| {
+            real_mode.then(|| {
+                discover_sibling_helper("monio-record-helper", None)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| {
+                        eprintln!(
+                            "--record-provider real requested but monio-record-helper not found"
+                        );
+                        std::process::exit(3);
+                    })
+            })
+        });
+        if let Some(h) = &resolved_helper
             && !std::path::Path::new(h).is_file()
         {
             eprintln!("cannot find record helper {h}");
             std::process::exit(3);
         }
-        let helper = self.helper.clone();
+        let use_v2_worker = real_mode || limits.max_concurrent > 1;
+        let source_name = self.source.clone().unwrap_or_else(|| {
+            if real_mode {
+                "auto".into()
+            } else {
+                "synthetic".into()
+            }
+        });
+        let (provider, backend, provider_name, simulated) = if let Some(h) = resolved_helper {
+            if use_v2_worker {
+                let is_sim = source_name == "synthetic";
+                let wb = Arc::new(
+                    monio_native_host::record_helper::WorkerRecordBackend::new(
+                        h,
+                        limits.max_concurrent,
+                    )
+                    .with_source(source_name),
+                );
+                (
+                    None,
+                    Some(wb as Arc<dyn monio_native_core::record::ConcurrentRecordBackend>),
+                    if is_sim {
+                        "helper-v2-synthetic"
+                    } else {
+                        "screencapturekit"
+                    },
+                    is_sim,
+                )
+            } else {
+                (
+                    Some(
+                        Arc::new(Mutex::new(monio_native_host::HelperRecorder::new(h)))
+                            as monio_native_host::SharedRecorder,
+                    ),
+                    None,
+                    "helper-synthetic",
+                    true,
+                )
+            }
+        } else if synthetic_mode {
+            (
+                Some(Arc::new(Mutex::new(SyntheticRecorder::new(clock.clone())))
+                    as monio_native_host::SharedRecorder),
+                None,
+                "synthetic",
+                true,
+            )
+        } else {
+            (None, None, "none", false)
+        };
         monio_native_host::RecordConfig {
             dir: self.dir.map(std::path::PathBuf::from),
             limits,
             indicator: self.indicator.map(|_| {
                 Arc::new(|e| eprintln!("monio-host record-indicator {e:?}")) as IndicatorHook
             }),
-            provider: if let Some(h) = helper {
-                // REAL helper process, spawned lazily at record.start; its sources are SYNTHETIC until slice R5.
-                Some(
-                    Arc::new(Mutex::new(monio_native_host::HelperRecorder::new(h)))
-                        as monio_native_host::SharedRecorder,
-                )
-            } else {
-                synthetic.then(|| {
-                    Arc::new(Mutex::new(SyntheticRecorder::new(clock.clone())))
-                        as monio_native_host::SharedRecorder
-                })
-            },
-            provider_name: if self.helper.is_some() {
-                "helper-synthetic"
-            } else if synthetic {
-                "synthetic"
-            } else {
-                "none"
-            },
-            simulated: synthetic || self.helper.is_some(),
+            detailed_indicator: None,
+            provider,
+            backend,
+            provider_name,
+            simulated,
             clock,
         }
     }

@@ -39,6 +39,8 @@ pub enum Approve {
 pub struct DesktopBackends {
     #[cfg(feature = "window")]
     pub windows: Option<Arc<dyn monio_native_core::window::WindowProvider>>,
+    #[cfg(feature = "window")]
+    pub window_manage: Option<Arc<dyn monio_native_core::window::WindowManageProvider>>,
     #[cfg(feature = "ui-tree")]
     pub ui: Option<Arc<dyn monio_native_core::uitree::UiTreeProvider>>,
     #[cfg(feature = "input-control")]
@@ -67,6 +69,9 @@ pub struct DesktopBackends {
     /// Automatically show/move/click the agent cursor during `input.act`.
     #[cfg(feature = "cursor")]
     pub auto_cursor: bool,
+    /// Group `annotation` (A0-A1): click-through transparent vector annotation overlay provider.
+    #[cfg(feature = "annotation")]
+    pub annotation: Option<Arc<dyn monio_native_core::annotation::AnnotationProvider>>,
     /// Group `encode` (G16): video/audio streaming encoder provider.
     #[cfg(feature = "encode")]
     pub encode: Option<Arc<dyn monio_native_core::encode::EncoderProvider>>,
@@ -90,7 +95,7 @@ fn group_state(sh: &Shared, id: &str) -> &'static str {
         "audio-system" if cfg!(feature = "audio") => "available",
         #[cfg(feature = "window")]
         "window" => {
-            if sh.desktop.windows.is_some() {
+            if sh.desktop.windows.is_some() || sh.desktop.window_manage.is_some() {
                 "available"
             } else {
                 "backendUnavailable"
@@ -158,6 +163,14 @@ fn group_state(sh: &Shared, id: &str) -> &'static str {
                 "backendUnavailable"
             }
         }
+        #[cfg(feature = "annotation")]
+        "annotation" => {
+            if sh.annotation.available() {
+                "available"
+            } else {
+                "backendUnavailable"
+            }
+        }
         #[cfg(feature = "encode")]
         "encode" => {
             if sh.encode.available() {
@@ -211,6 +224,14 @@ fn missing_reason(sh: &Shared, capability: &str) -> Option<&'static str> {
             {
                 Some("consentNeeded")
             }
+            #[cfg(feature = "window")]
+            "available" if capability == "window.list" && sh.desktop.windows.is_none() => {
+                Some("backendUnavailable")
+            }
+            #[cfg(feature = "window")]
+            "available" if capability == "window.manage" && sh.desktop.window_manage.is_none() => {
+                Some("backendUnavailable")
+            }
             "available" => None,
             // Say which part is missing: indicatorMissing, storageUnavailable or backendUnavailable.
             #[cfg(feature = "record")]
@@ -239,7 +260,18 @@ fn describe(sh: &Shared) -> Value {
                     v["provider"] = json!(w.name());
                     v["simulated"] = json!(w.is_simulated());
                 }
-                v["detail"] = json!("window.list only; window.manage is not built yet");
+                if let Some(m) = &sh.desktop.window_manage {
+                    v["manageProvider"] = json!(m.name());
+                    v["accessibility"] = json!(m.trusted());
+                    if sh.desktop.windows.is_none() {
+                        v["simulated"] = json!(m.is_simulated());
+                    }
+                    v["detail"] = json!(
+                        "window.list and window.manage (focus, setFrame, launchApp, killApp)"
+                    );
+                } else {
+                    v["detail"] = json!("window.list available; window.manage backendUnavailable");
+                }
             }
             #[cfg(feature = "input-control")]
             if g.id == "input-control"
@@ -287,6 +319,10 @@ fn describe(sh: &Shared) -> Value {
             #[cfg(feature = "cursor")]
             if g.id == "cursor" {
                 sh.cursor.describe(&mut v);
+            }
+            #[cfg(feature = "annotation")]
+            if g.id == "annotation" {
+                sh.annotation.describe(&mut v);
             }
             #[cfg(feature = "encode")]
             if g.id == "encode" {
@@ -419,6 +455,8 @@ impl RunningHost {
         self.shared.hook.host_exit();
         #[cfg(feature = "cursor")]
         self.shared.cursor.shutdown();
+        #[cfg(feature = "annotation")]
+        self.shared.annotation.shutdown();
         #[cfg(feature = "encode")]
         self.shared.encode.shutdown();
         #[cfg(feature = "obs")]
@@ -465,6 +503,21 @@ struct Session {
     data_streams: Mutex<Vec<(u64, Stream)>>,
 }
 
+enum TicketKind {
+    Subscription(String),
+    #[cfg(feature = "display")]
+    Snapshot {
+        snapshot_id: String,
+        owner_pid: Option<i32>,
+    },
+}
+
+struct TicketEntry {
+    session_id: String,
+    kind: TicketKind,
+    expires_at: std::time::Instant,
+}
+
 struct Shared {
     streams: Mutex<HashMap<u64, Stream>>,
     next_conn: AtomicU64,
@@ -480,8 +533,8 @@ struct Shared {
     require_challenge: bool,
     peer_requirement: Option<String>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
-    /// One-time data-channel tickets: ticket -> (session id, subscription id, expiry).
-    tickets: Mutex<HashMap<String, (String, String, std::time::Instant)>>,
+    /// One-time data-channel tickets: ticket -> TicketEntry.
+    tickets: Mutex<HashMap<String, TicketEntry>>,
     #[cfg(all(windows, test))]
     test_bypass_data_gate_nc: AtomicBool,
     probe: Box<dyn PermissionProbe>,
@@ -518,6 +571,8 @@ struct Shared {
     hook: crate::input_hook::InputHookHost,
     #[cfg(feature = "cursor")]
     cursor: crate::cursor::CursorHost,
+    #[cfg(feature = "annotation")]
+    annotation: crate::annotation::AnnotationHost,
     #[cfg(feature = "encode")]
     encode: crate::encode::EncodeHost,
     #[cfg(feature = "scroll-capture")]
@@ -591,6 +646,8 @@ pub fn start_with(
     #[cfg(feature = "cursor")]
     let cursor =
         crate::cursor::CursorHost::new_with_auto(desktop.cursor.clone(), desktop.auto_cursor);
+    #[cfg(feature = "annotation")]
+    let annotation = crate::annotation::AnnotationHost::new(desktop.annotation.clone());
     #[cfg(feature = "encode")]
     let encode = crate::encode::EncodeHost::with_host_id(&hub.host_epoch, desktop.encode.clone());
     #[cfg(feature = "scroll-capture")]
@@ -643,6 +700,8 @@ pub fn start_with(
         hook,
         #[cfg(feature = "cursor")]
         cursor,
+        #[cfg(feature = "annotation")]
+        annotation,
         #[cfg(feature = "encode")]
         encode,
         #[cfg(feature = "scroll-capture")]
@@ -795,6 +854,12 @@ fn reply(c: &mut Stream, id: &Value, r: Result<Value, RpcError>) -> bool {
 /// generation counter is bumped by the `session.stop` handler). Idempotent; never blocks.
 fn stop_now(sh: &Arc<Shared>, s: &Arc<Session>) {
     s.writable.store(false, Ordering::SeqCst);
+    sh.tickets
+        .lock()
+        .unwrap()
+        .retain(|_, entry| entry.session_id != s.id);
+    #[cfg(feature = "display")]
+    sh.display.forget_session(&s.id);
     s.released
         .fetch_add(sh.hub.release_session(&s.id), Ordering::SeqCst);
     for (_, d) in s.data_streams.lock().unwrap().drain(..) {
@@ -811,6 +876,8 @@ fn stop_now(sh: &Arc<Shared>, s: &Arc<Session>) {
     sh.hook.session_ended(&s.id);
     #[cfg(feature = "cursor")]
     sh.cursor.on_session_end(&s.id);
+    #[cfg(feature = "annotation")]
+    sh.annotation.on_session_end(&s.id);
     #[cfg(feature = "encode")]
     sh.encode.on_session_end(&s.id);
     #[cfg(feature = "scroll-capture")]
@@ -1021,6 +1088,7 @@ fn handle(sh: &Arc<Shared>, mut c: Stream) {
         return; // not the signed embedder we were told to serve
     }
     let peer_info = crate::peer::peer_info(&c);
+    let peer_info_reader = peer_info.clone();
     let _ = c.set_write_timeout(Some(Duration::from_secs(5))); // a non-reader cannot pin us
     let slot: Arc<Mutex<Option<Arc<Session>>>> = Arc::new(Mutex::new(None));
     let authed_flag = Arc::new(AtomicBool::new(false));
@@ -1058,7 +1126,7 @@ fn handle(sh: &Arc<Shared>, mut c: Stream) {
                 if method == "data.attach" && !flag.load(Ordering::SeqCst) {
                     // This connection becomes a data connection: the reader thread serves it to the end.
                     let params = req.get("params").cloned().unwrap_or(json!({}));
-                    serve_data(&sh, &mut rc, &id, &params, &flag);
+                    serve_data(&sh, &mut rc, &id, &params, &flag, &peer_info_reader);
                     break;
                 }
                 if method == "session.stop" {
@@ -1109,9 +1177,15 @@ fn handle(sh: &Arc<Shared>, mut c: Stream) {
     }
 }
 
-/// Data connection: a JSON header frame, then exactly `len` raw bytes, per request. Pull model, so a slow
-/// reader never queues frames (the hub already keeps only the latest) and never touches the control channel.
-fn serve_data(sh: &Arc<Shared>, c: &mut Stream, id: &Value, p: &Value, authed: &AtomicBool) {
+/// Data connection: a JSON header frame, then raw bytes or snapshot chunks per request.
+fn serve_data(
+    sh: &Arc<Shared>,
+    c: &mut Stream,
+    id: &Value,
+    p: &Value,
+    authed: &AtomicBool,
+    peer_info: &crate::peer::PeerInfo,
+) {
     let fail = |c: &mut Stream, e: RpcError| {
         let _ = wire::write_frame(
             c,
@@ -1136,25 +1210,86 @@ fn serve_data(sh: &Arc<Shared>, c: &mut Stream, id: &Value, p: &Value, authed: &
     if let Some(e) = stale_host_ref(sh, "data.attach", p) {
         return fail(c, e);
     }
-    // Single use: removed whether or not it turns out valid.
-    let entry = sh.tickets.lock().unwrap().remove(ticket);
-    let Some((sid, sub_id, exp)) = entry.filter(|e| e.2 > std::time::Instant::now()) else {
-        return fail(c, bad());
+    // Validate snapshot binding & peer identity BEFORE atomically consuming a valid ticket so an unauthorized
+    // caller cannot burn or hijack another session's snapshot ticket.
+    let (entry, s) = {
+        let mut tickets = sh.tickets.lock().unwrap();
+        let now = std::time::Instant::now();
+        let Some(peek) = tickets.get(ticket).filter(|e| e.expires_at > now) else {
+            return fail(c, bad());
+        };
+        let Some(sess) = sh.sessions.lock().unwrap().get(&peek.session_id).cloned() else {
+            return fail(c, bad());
+        };
+        if !sess.writable.load(Ordering::SeqCst) {
+            return fail(
+                c,
+                RpcError::new(ErrorCode::Stopped, "data.attach", "session stopped"),
+            );
+        }
+        #[cfg(feature = "display")]
+        if let TicketKind::Snapshot {
+            snapshot_id,
+            owner_pid,
+        } = &peek.kind
+        {
+            if p.get("snapshotId").and_then(Value::as_str) != Some(snapshot_id.as_str()) {
+                return fail(c, bad());
+            }
+            if let (Some(op), Some(cp)) = (*owner_pid, peer_info.pid)
+                && op != cp
+            {
+                return fail(
+                    c,
+                    RpcError::new(
+                        ErrorCode::NotAuthorized,
+                        "data.attach",
+                        "snapshot ticket belongs to a different peer process",
+                    )
+                    .reason("peerMismatch"),
+                );
+            }
+            let want_proof = monio_native_core::protocol::proof(
+                &sh.token,
+                "snapshot",
+                &[snapshot_id.as_str(), ticket],
+            );
+            let got_proof = p.get("proof").and_then(Value::as_str).unwrap_or("");
+            if !ct_eq(got_proof, &want_proof) {
+                return fail(
+                    c,
+                    RpcError::new(
+                        ErrorCode::NotAuthorized,
+                        "data.attach",
+                        "missing or invalid snapshot holder proof",
+                    ),
+                );
+            }
+        }
+        let _ = peer_info;
+        let consumed = tickets.remove(ticket).unwrap();
+        (consumed, sess)
     };
-    let Some(s) = sh.sessions.lock().unwrap().get(&sid).cloned() else {
-        return fail(c, bad());
+    let sub_id = match &entry.kind {
+        TicketKind::Subscription(id) => Some(id.clone()),
+        #[cfg(feature = "display")]
+        TicketKind::Snapshot { .. } => None,
     };
-    let sub = sh.hub.subscription(&sub_id);
+    #[cfg(feature = "display")]
+    let snap_id = match &entry.kind {
+        TicketKind::Snapshot { snapshot_id, .. } => Some(snapshot_id.clone()),
+        TicketKind::Subscription(_) => None,
+    };
+    let sub = sub_id.as_deref().and_then(|id| sh.hub.subscription(id));
     #[cfg(feature = "audio")]
-    let asub = sh.hub.audio.get(&sub_id);
+    let asub = sub_id.as_deref().and_then(|id| sh.hub.audio.get(id));
     #[cfg(feature = "audio")]
-    let unbound = sub.is_none() && asub.is_none();
+    let unbound_sub = sub_id.is_some() && sub.is_none() && asub.is_none();
     #[cfg(not(feature = "audio"))]
-    let unbound = sub.is_none();
-    if unbound {
+    let unbound_sub = sub_id.is_some() && sub.is_none();
+    if unbound_sub {
         return fail(c, bad());
     }
-    let _ = exp;
     if !s.writable.load(Ordering::SeqCst) {
         return fail(
             c,
@@ -1200,9 +1335,17 @@ fn serve_data(sh: &Arc<Shared>, c: &mut Stream, id: &Value, p: &Value, authed: &
         );
     }
     authed.store(true, Ordering::SeqCst); // cancels the pre-auth deadline
+    #[cfg(feature = "display")]
+    let attach_res = if let Some(sid) = &snap_id {
+        json!({"ok": true, "kind": "snapshot", "snapshotId": sid})
+    } else {
+        json!({"ok": true})
+    };
+    #[cfg(not(feature = "display"))]
+    let attach_res = json!({"ok": true});
     if !wire::write_frame(
         c,
-        &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"result":{"ok":true}})).unwrap(),
+        &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"result":attach_res})).unwrap(),
     )
     .is_ok()
     {
@@ -1214,14 +1357,107 @@ fn serve_data(sh: &Arc<Shared>, c: &mut Stream, id: &Value, p: &Value, authed: &
         };
         let rid = req.get("id").cloned().unwrap_or(Value::Null);
         let rp = req.get("params").cloned().unwrap_or(json!({}));
+        let rmethod = req.get("method").and_then(Value::as_str).unwrap_or("");
         // Keep the control session's lease alive while it is being read through the data channel.
         {
             let mut l = s.lease_until.lock().unwrap();
             *l = (std::time::Instant::now() + sh.lease).min(s.hard_until);
         }
+        #[cfg(feature = "display")]
+        if let Some(sid) = &snap_id {
+            if rmethod != "data.readSnapshot" {
+                let e = RpcError::new(
+                    ErrorCode::BadRequest,
+                    "data.read",
+                    "this data channel is bound to a snapshot",
+                );
+                let _ = wire::write_frame(
+                    c,
+                    &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":rid,"error":e.to_json()}))
+                        .unwrap(),
+                );
+                return;
+            }
+            let Some(transfer) = sh.display.take_snapshot(&s.id, sid) else {
+                let e = RpcError::new(
+                    ErrorCode::NotFound,
+                    "data.readSnapshot",
+                    "snapshot expired, released, or already read",
+                );
+                let _ = wire::write_frame(
+                    c,
+                    &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":rid,"error":e.to_json()}))
+                        .unwrap(),
+                );
+                return;
+            };
+            let chunk_size = monio_native_core::display::SNAPSHOT_CHUNK_BYTES;
+            let hdr = json!({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "snapshotId": transfer.snapshot_id,
+                    "length": transfer.buffer.bytes.len(),
+                    "width": transfer.buffer.width,
+                    "height": transfer.buffer.height,
+                    "stride": transfer.buffer.stride,
+                    "encoding": transfer.buffer.encoding.name(),
+                    "colorSpace": transfer.buffer.color_space,
+                    "capturedAtMonotonicNs": transfer.buffer.captured_at_monotonic_ns.to_string(),
+                    "chunkSize": chunk_size,
+                    "sha256": transfer.sha256,
+                }
+            });
+            let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
+            if wire::write_frame(c, &serde_json::to_vec(&hdr).unwrap()).is_err() {
+                return;
+            }
+            let total = transfer.buffer.bytes.len();
+            let mut offset = 0usize;
+            while offset < total {
+                if !s.writable.load(Ordering::SeqCst) {
+                    return;
+                }
+                let end = (offset + chunk_size).min(total);
+                let slice = &transfer.buffer.bytes[offset..end];
+                let count = slice.len() as u32;
+                if std::io::Write::write_all(c, &(offset as u64).to_be_bytes()).is_err()
+                    || std::io::Write::write_all(c, &count.to_be_bytes()).is_err()
+                    || std::io::Write::write_all(c, slice).is_err()
+                {
+                    return;
+                }
+                offset = end;
+            }
+            if !s.writable.load(Ordering::SeqCst) {
+                return;
+            }
+            // Terminal end frame: offset = total length, count = 0.
+            if std::io::Write::write_all(c, &(total as u64).to_be_bytes()).is_err()
+                || std::io::Write::write_all(c, &0u32.to_be_bytes()).is_err()
+                || std::io::Write::flush(c).is_err()
+            {
+                return;
+            }
+            drop(transfer);
+            return;
+        }
+        if rmethod == "data.readSnapshot" {
+            let e = RpcError::new(
+                ErrorCode::BadRequest,
+                "data.readSnapshot",
+                "this data channel is not bound to a snapshot",
+            );
+            let _ = wire::write_frame(
+                c,
+                &serde_json::to_vec(&json!({"jsonrpc":"2.0","id":rid,"error":e.to_json()}))
+                    .unwrap(),
+            );
+            return;
+        }
         #[cfg(feature = "audio")]
         {
-            if req.get("method").and_then(Value::as_str) == Some("data.readAudio") {
+            if rmethod == "data.readAudio" {
                 // Audio is a FIFO, never latest-wins; a ticket for pictures cannot read audio and vice versa.
                 let r = match &asub {
                     Some(a) => {
@@ -1559,6 +1795,8 @@ fn dispatch(
                             if sim { ".simulated" } else { "" }
                         ));
                     }
+                    #[cfg(feature = "display")]
+                    f.push("display.snapshot.v1".into());
                     f
                 },
                 limits: Limits {
@@ -1839,7 +2077,7 @@ fn dispatch(
             }
             let mut t = sh.tickets.lock().unwrap();
             let now = std::time::Instant::now();
-            t.retain(|_, v| v.2 > now);
+            t.retain(|_, v| v.expires_at > now);
             if t.len() >= MAX_TICKETS {
                 return Err(RpcError::new(
                     ErrorCode::ResourceLimit,
@@ -1850,7 +2088,11 @@ fn dispatch(
             let ticket = format!("{}.{}", sh.hub.host_epoch, random_hex(24));
             t.insert(
                 ticket.clone(),
-                (s.id.clone(), sid.to_string(), now + Duration::from_secs(10)),
+                TicketEntry {
+                    session_id: s.id.clone(),
+                    kind: TicketKind::Subscription(sid.to_string()),
+                    expires_at: now + Duration::from_secs(10),
+                },
             );
             Ok(json!({"ticket": ticket, "maxFrameBytes": MAX_DATA_FRAME, "expiresInMs": 10_000}))
         }
@@ -1914,7 +2156,7 @@ fn dispatch(
             }
             let mut t = sh.tickets.lock().unwrap();
             let now = std::time::Instant::now();
-            t.retain(|_, v| v.2 > now);
+            t.retain(|_, v| v.expires_at > now);
             if t.len() >= MAX_TICKETS {
                 return Err(RpcError::new(
                     ErrorCode::ResourceLimit,
@@ -1926,7 +2168,11 @@ fn dispatch(
             let ticket = format!("{}.{}", sh.hub.host_epoch, random_hex(24));
             t.insert(
                 ticket.clone(),
-                (s.id.clone(), sid.to_string(), now + Duration::from_secs(10)),
+                TicketEntry {
+                    session_id: s.id.clone(),
+                    kind: TicketKind::Subscription(sid.to_string()),
+                    expires_at: now + Duration::from_secs(10),
+                },
             );
             Ok(json!({"ticket": ticket, "maxFrameBytes": MAX_DATA_FRAME, "expiresInMs": 10_000}))
         }
@@ -2082,10 +2328,14 @@ fn dispatch(
                 .collect();
             Ok(json!({"windows": v, "provider": wp.name(), "simulated": wp.is_simulated()}))
         }
+        #[cfg(feature = "window")]
+        "window.manage" => window_manage_call(sh, session, &p),
         #[cfg(feature = "display")]
-        "display.list" | "display.pick" | "display.capture" => {
-            display_call(sh, session, method, &p)
-        }
+        "display.list"
+        | "display.pick"
+        | "display.capture"
+        | "display.snapshot"
+        | "display.snapshotRelease" => display_call(sh, session, peer_info, method, &p),
         #[cfg(feature = "ui-tree")]
         "ui.snapshot" => {
             use monio_native_core::uitree::{UiLimits, enforce, parents};
@@ -2184,7 +2434,41 @@ fn dispatch(
         #[cfg(feature = "record")]
         "record.start" => {
             let s = need_session(session)?;
-            let resolve = |t: &str| -> Result<String, RpcError> {
+            let resolve = |t: &str| -> Result<(String, &'static str), RpcError> {
+                if let Some(did) = t.strip_prefix("display:") {
+                    #[cfg(feature = "display")]
+                    {
+                        if !s.caps.contains("screen.display.read") {
+                            return Err(RpcError::new(
+                                ErrorCode::NotAuthorized,
+                                "record.start",
+                                "capability screen.display.read was not granted to this session",
+                            )
+                            .reason("notGranted")
+                            .next("session.open"));
+                        }
+                        if !sh.display.is_approved_display(&s.id, did) {
+                            return Err(RpcError::new(
+                                ErrorCode::NotAuthorized,
+                                "record.start",
+                                "display not approved for this session",
+                            )
+                            .reason("displayNotApproved")
+                            .next("display.pick"));
+                        }
+                        return Ok((did.to_string(), "display"));
+                    }
+                    #[cfg(not(feature = "display"))]
+                    {
+                        let _ = did;
+                        return Err(RpcError::new(
+                            ErrorCode::Unsupported,
+                            "record.start",
+                            "display targets require display feature",
+                        )
+                        .reason("notCompiledIn"));
+                    }
+                }
                 let r = TargetRef(t.into());
                 if !s.approved.lock().unwrap().contains(&r) {
                     return Err(RpcError::new(
@@ -2195,7 +2479,7 @@ fn dispatch(
                     .reason("targetNotApproved")
                     .next("targets.pick"));
                 }
-                Ok(sh.hub.resolve(&s.id, &r)?.id)
+                Ok((sh.hub.resolve(&s.id, &r)?.id, "window"))
             };
             let r = sh.record.start_recording(&record_caller(&s), &p, &resolve);
             if let Some(id) = r.as_ref().ok().and_then(|v| v["recordingId"].as_str()) {
@@ -2263,6 +2547,21 @@ fn dispatch(
             let res = sh.cursor.dispatch(&s.id, method, &p)?;
             if !s.writable.load(Ordering::SeqCst) {
                 sh.cursor.on_session_end(&s.id);
+                return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
+            }
+            Ok(res)
+        }
+        #[cfg(feature = "annotation")]
+        "annotation.draw" | "annotation.update" | "annotation.remove" | "annotation.clear"
+        | "annotation.pointer" => {
+            let s = need_session(session)?;
+            require(&s, "screen.annotate", method)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
+            }
+            let res = sh.annotation.dispatch(&s.id, method, &p)?;
+            if !s.writable.load(Ordering::SeqCst) {
+                sh.annotation.on_session_end(&s.id);
                 return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
             }
             Ok(res)
@@ -2411,10 +2710,279 @@ fn negotiate_version(p: &Value, hello: Option<(u32, u32)>) -> Result<(u32, u32),
 }
 
 /// Group `display` (G7): capability, write gate, then the group's own refusals (see `crate::display`).
+#[cfg(feature = "window")]
+fn window_manage_call(
+    sh: &Arc<Shared>,
+    session: &Option<Arc<Session>>,
+    p: &Value,
+) -> Result<Value, RpcError> {
+    use monio_native_core::window::{WindowFrame, WindowManageOp};
+    const M: &str = "window.manage";
+    let s = need_session(session)?;
+    require(&s, "window.manage", M)?;
+    let stopped = || RpcError::new(ErrorCode::Stopped, M, "session stopped");
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let wmp = sh.desktop.window_manage.as_ref().ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::Unsupported,
+            M,
+            "no window manage provider in this host",
+        )
+        .reason("backendUnavailable")
+    })?;
+    let bad = |msg: &str| RpcError::new(ErrorCode::BadRequest, M, msg).reason("badParams");
+    let op = p
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("missing string `op`"))?;
+
+    let opt_non_empty_str = |key: &str| -> Result<Option<String>, RpcError> {
+        match p.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .ok_or_else(|| bad(&format!("`{key}` must be a non-empty string")))
+                .map(Some),
+        }
+    };
+    let opt_pid = || -> Result<Option<i32>, RpcError> {
+        match p.get("pid") {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_i64()
+                .filter(|&n| (1..=i32::MAX as i64).contains(&n))
+                .map(|n| Some(n as i32))
+                .ok_or_else(|| bad("`pid` must be a positive integer")),
+        }
+    };
+
+    let target_arg = opt_non_empty_str("target")?;
+    let window_id_arg = opt_non_empty_str("windowId")?;
+    let pid_arg = opt_pid()?;
+
+    let resolve_approved_window =
+        |target: Option<&str>, window_id: Option<&str>| -> Result<String, RpcError> {
+            let not_approved = || {
+                RpcError::new(
+                    ErrorCode::NotAuthorized,
+                    M,
+                    "window not approved for this session",
+                )
+                .reason("targetNotApproved")
+                .next("targets.pick")
+            };
+            if let Some(t_str) = target {
+                let r = TargetRef(t_str.into());
+                if !s.approved.lock().unwrap().contains(&r) {
+                    return Err(not_approved());
+                }
+                let d = sh.hub.resolve(&s.id, &r)?;
+                if let Some(wid) = window_id
+                    && wid != d.id
+                {
+                    return Err(bad("target and windowId refer to different windows"));
+                }
+                return Ok(d.id);
+            }
+            let wid = window_id.ok_or_else(|| bad("target or windowId is required"))?;
+            let approved = s.approved.lock().unwrap().clone();
+            if let Some((r, _)) = sh.hub.list(&s.id).into_iter().find(|(_, d)| d.id == wid) {
+                if approved.contains(&r) {
+                    return Ok(wid.to_string());
+                }
+                return Err(not_approved());
+            }
+            if let Some(wp) = &sh.desktop.windows {
+                if wp.windows()?.into_iter().any(|w| w.id == wid) {
+                    return Err(not_approved());
+                }
+                return Err(RpcError::new(ErrorCode::NotFound, M, "window not found")
+                    .reason("targetNotFound")
+                    .next("window.list"));
+            }
+            Err(not_approved())
+        };
+
+    let resolve_pid_for_window = |wid: &str| -> Option<i32> {
+        sh.desktop
+            .windows
+            .as_ref()
+            .and_then(|wp| wp.windows().ok())
+            .and_then(|ws| ws.into_iter().find(|w| w.id == wid))
+            .map(|w| w.pid)
+    };
+
+    let is_pid_permitted = |pid: i32| -> bool {
+        let approved = s.approved.lock().unwrap().clone();
+        let approved_native_ids: HashSet<String> = sh
+            .hub
+            .list(&s.id)
+            .into_iter()
+            .filter(|(r, _)| approved.contains(r))
+            .map(|(_, d)| d.id)
+            .collect();
+        if let Some(wp) = &sh.desktop.windows
+            && let Ok(ws) = wp.windows()
+        {
+            if ws
+                .iter()
+                .any(|w| w.pid == pid && approved_native_ids.contains(&w.id))
+            {
+                return true;
+            }
+            if let Approve::Apps(apps) = &sh.approve {
+                return ws.iter().any(|w| w.pid == pid && apps.contains(&w.app));
+            }
+        }
+        matches!(sh.approve, Approve::All)
+    };
+
+    let wm_op = match op {
+        "focus" => {
+            if target_arg.is_some() || window_id_arg.is_some() {
+                let wid = resolve_approved_window(target_arg.as_deref(), window_id_arg.as_deref())?;
+                let pid = pid_arg.or_else(|| resolve_pid_for_window(&wid));
+                WindowManageOp::Focus {
+                    window_id: Some(wid),
+                    pid,
+                }
+            } else if let Some(pid) = pid_arg {
+                if !is_pid_permitted(pid) {
+                    return Err(RpcError::new(
+                        ErrorCode::ConsentNeeded,
+                        M,
+                        "process not approved by host policy",
+                    )
+                    .next("showHostConsent"));
+                }
+                WindowManageOp::Focus {
+                    window_id: None,
+                    pid: Some(pid),
+                }
+            } else {
+                return Err(bad("focus requires target, windowId, or pid"));
+            }
+        }
+        "setFrame" => {
+            let wid = resolve_approved_window(target_arg.as_deref(), window_id_arg.as_deref())?;
+            let f_obj = p
+                .get("frame")
+                .and_then(Value::as_object)
+                .ok_or_else(|| bad("setFrame requires `frame: {x, y, w, h}`"))?;
+            let f_num = |k: &str| -> Result<f64, RpcError> {
+                f_obj
+                    .get(k)
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| bad(&format!("frame.{k} must be a number")))
+            };
+            let frame = WindowFrame {
+                x: f_num("x")?,
+                y: f_num("y")?,
+                w: f_num("w")?,
+                h: f_num("h")?,
+            };
+            frame.validate()?;
+            let pid = pid_arg.or_else(|| resolve_pid_for_window(&wid));
+            WindowManageOp::SetFrame {
+                window_id: wid,
+                pid,
+                frame,
+            }
+        }
+        "launchApp" => {
+            let bundle_id = opt_non_empty_str("bundleId")?;
+            let app_path = opt_non_empty_str("appPath")?;
+            if bundle_id.is_none() && app_path.is_none() {
+                return Err(bad("launchApp requires bundleId or appPath"));
+            }
+            let permitted = match &sh.approve {
+                Approve::All => true,
+                Approve::None => false,
+                Approve::Apps(apps) => {
+                    let b_ok = bundle_id.as_ref().is_some_and(|b| apps.contains(b));
+                    let p_ok = app_path.as_ref().is_some_and(|ap| {
+                        apps.contains(ap)
+                            || std::path::Path::new(ap)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|stem| apps.iter().any(|a| a == stem))
+                    });
+                    b_ok || p_ok
+                }
+            };
+            if !permitted {
+                return Err(RpcError::new(
+                    ErrorCode::ConsentNeeded,
+                    M,
+                    "host policy does not approve launching this app",
+                )
+                .next("showHostConsent"));
+            }
+            WindowManageOp::LaunchApp {
+                bundle_id,
+                app_path,
+            }
+        }
+        "killApp" => {
+            let bundle_id = opt_non_empty_str("bundleId")?;
+            let force = match p.get("force") {
+                None | Some(Value::Null) => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| bad("`force` must be a boolean"))?,
+            };
+            if pid_arg.is_none() && bundle_id.is_none() {
+                return Err(bad("killApp requires pid or bundleId"));
+            }
+            if pid_arg == Some(std::process::id() as i32) {
+                return Err(bad("cannot kill host process"));
+            }
+            let permitted = match &sh.approve {
+                Approve::All => true,
+                Approve::None => false,
+                Approve::Apps(apps) => {
+                    let p_ok = pid_arg.is_some_and(is_pid_permitted);
+                    let b_ok = bundle_id.as_ref().is_some_and(|b| apps.contains(b));
+                    p_ok || b_ok
+                }
+            };
+            if !permitted {
+                return Err(RpcError::new(
+                    ErrorCode::ConsentNeeded,
+                    M,
+                    "host policy does not approve terminating this app",
+                )
+                .next("showHostConsent"));
+            }
+            WindowManageOp::KillApp {
+                pid: pid_arg,
+                bundle_id,
+                force,
+            }
+        }
+        _ => return Err(bad("op must be focus|setFrame|launchApp|killApp")),
+    };
+
+    let res = wmp.manage(&wm_op)?;
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let mut out = serde_json::to_value(&res)
+        .map_err(|e| RpcError::new(ErrorCode::Internal, M, format!("serialize result: {e}")))?;
+    out["provider"] = json!(wmp.name());
+    out["simulated"] = json!(wmp.is_simulated());
+    Ok(out)
+}
+
 #[cfg(feature = "display")]
 fn display_call(
     sh: &Arc<Shared>,
     session: &Option<Arc<Session>>,
+    peer_info: &crate::peer::PeerInfo,
     method: &str,
     p: &Value,
 ) -> Result<Value, RpcError> {
@@ -2424,7 +2992,81 @@ fn display_call(
     if !s.writable.load(Ordering::SeqCst) {
         return Err(stopped());
     }
+    if method == "display.snapshot" {
+        if data_channel_disabled_on_windows(sh) {
+            return Err(RpcError::new(
+                ErrorCode::Unsupported,
+                method,
+                "snapshot binary channel requires W-S5b process-bound tickets on Windows",
+            ));
+        }
+        let meta = sh.display.stage_snapshot(&sh.hub.host_epoch, &s.id, p)?;
+        if !s.writable.load(Ordering::SeqCst) {
+            sh.display.release_snapshot(&s.id, &meta.snapshot_id);
+            return Err(stopped());
+        }
+        let ticket = format!("{}.{}", sh.hub.host_epoch, random_hex(24));
+        {
+            let mut t = sh.tickets.lock().unwrap();
+            let now = std::time::Instant::now();
+            t.retain(|_, v| v.expires_at > now);
+            if t.len() >= MAX_TICKETS {
+                drop(t);
+                sh.display.release_snapshot(&s.id, &meta.snapshot_id);
+                return Err(RpcError::new(
+                    ErrorCode::ResourceLimit,
+                    method,
+                    "too many outstanding tickets",
+                ));
+            }
+            t.insert(
+                ticket.clone(),
+                TicketEntry {
+                    session_id: s.id.clone(),
+                    kind: TicketKind::Snapshot {
+                        snapshot_id: meta.snapshot_id.clone(),
+                        owner_pid: peer_info.pid,
+                    },
+                    expires_at: now + Duration::from_millis(meta.attach_within_ms),
+                },
+            );
+        }
+        if !s.writable.load(Ordering::SeqCst) {
+            sh.tickets.lock().unwrap().remove(&ticket);
+            sh.display.release_snapshot(&s.id, &meta.snapshot_id);
+            return Err(stopped());
+        }
+        return Ok(json!({
+            "snapshotId": meta.snapshot_id,
+            "hostId": sh.hub.host_epoch,
+            "displayId": meta.display_id,
+            "layoutGeneration": meta.layout_generation,
+            "region": {"x": meta.region.x, "y": meta.region.y, "w": meta.region.w, "h": meta.region.h},
+            "width": meta.width,
+            "height": meta.height,
+            "stride": meta.stride,
+            "encoding": meta.encoding.name(),
+            "colorSpace": meta.color_space,
+            "length": meta.length,
+            "capturedAtMonotonicNs": meta.captured_at_monotonic_ns.to_string(),
+            "sha256": meta.sha256,
+            "ticket": ticket,
+            "attachWithinMs": meta.attach_within_ms,
+            "provider": meta.provider,
+            "simulated": meta.simulated,
+        }));
+    }
     let r = sh.display.call(method, &s.id, &sh.approve, p);
+    if method == "display.snapshotRelease"
+        && let Some(sid) = p.get("snapshotId").and_then(Value::as_str)
+    {
+        sh.tickets.lock().unwrap().retain(|_, v| match &v.kind {
+            TicketKind::Snapshot { snapshot_id, .. } => {
+                !(v.session_id == s.id && snapshot_id == sid)
+            }
+            TicketKind::Subscription(_) => true,
+        });
+    }
     // Stop wins: an image taken while the session was being stopped is dropped, never delivered.
     if !s.writable.load(Ordering::SeqCst) {
         return Err(stopped());
@@ -3440,6 +4082,8 @@ mod tests {
             hook: crate::input_hook::InputHookHost::new(None),
             #[cfg(feature = "cursor")]
             cursor: crate::cursor::CursorHost::new(None),
+            #[cfg(feature = "annotation")]
+            annotation: crate::annotation::AnnotationHost::new(None),
             #[cfg(feature = "encode")]
             encode: crate::encode::EncodeHost::new(None),
             #[cfg(feature = "scroll-capture")]

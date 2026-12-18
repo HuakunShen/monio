@@ -168,6 +168,7 @@ pub enum ProcessRole {
     DisplayHelper,
     RecordHelper,
     WindowHelper,
+    WindowManageHelper,
     UiTreeHelper,
     InputHelper,
     MenuHelper,
@@ -183,6 +184,7 @@ impl ProcessRole {
             ProcessRole::DisplayHelper => "monio-display-helper",
             ProcessRole::RecordHelper => "monio-record-helper",
             ProcessRole::WindowHelper => "monio-window-helper",
+            ProcessRole::WindowManageHelper => "monio-window-manage-helper",
             ProcessRole::UiTreeHelper => "monio-ui-tree-helper",
             ProcessRole::InputHelper => "monio-input-helper",
             ProcessRole::MenuHelper => "monio-menu-helper",
@@ -267,7 +269,7 @@ pub fn mac_needs(group: &str) -> &'static [(OsPermission, ProcessRole)] {
         "input-control" => &[(Accessibility, InputHelper)],
         "ui-tree" => &[(Accessibility, UiTreeHelper)],
         "ui-act" => &[(Accessibility, InputHelper)],
-        "window" => &[(Accessibility, WindowHelper)],
+        "window" => &[(Accessibility, WindowManageHelper)],
         "record" => &[(ScreenRecording, RecordHelper)],
         "display" => &[(ScreenRecording, DisplayHelper)],
         "input-hook" => &[(InputMonitoring, Host), (Accessibility, Host)],
@@ -277,7 +279,7 @@ pub fn mac_needs(group: &str) -> &'static [(OsPermission, ProcessRole)] {
             (ScreenRecording, CaptureHelper),
             (Accessibility, InputHelper),
         ],
-        // core, audio-playback, trajectory, obs, cursor, encode, mcp: no OS permission.
+        // core, audio-playback, trajectory, obs, cursor, annotation, encode, mcp: no OS permission.
         _ => &[],
     }
 }

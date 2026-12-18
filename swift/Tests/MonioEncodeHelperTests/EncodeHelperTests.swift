@@ -36,6 +36,7 @@ final class EncodeHelperTests: XCTestCase {
     let p0 = firstBatch[0]
     XCTAssertEqual(p0.seq, 0)
     XCTAssertEqual(p0.codec, "h264")
+    XCTAssertEqual(p0.track, "video")
     XCTAssertTrue(p0.keyframe)
     XCTAssertTrue(p0.nalTypes.contains(7), "expected SPS (7), got \(p0.nalTypes)")
     XCTAssertTrue(p0.nalTypes.contains(8), "expected PPS (8), got \(p0.nalTypes)")
@@ -94,6 +95,7 @@ final class EncodeHelperTests: XCTestCase {
     let caps = send(router, ["id": 1, "cmd": "capabilities"])
     XCTAssertEqual(caps["id"] as? Int, 1)
     XCTAssertEqual(caps["codecs"] as? [String], ["h264"])
+    XCTAssertEqual(caps["audioCodecs"] as? [String], ["opus", "aac"])
     XCTAssertEqual(caps["hardware"] as? Bool, true)
     XCTAssertEqual(caps["maxWidth"] as? Int, 7680)
     XCTAssertEqual(caps["maxHeight"] as? Int, 4320)
@@ -195,6 +197,9 @@ final class EncodeHelperTests: XCTestCase {
       ["id": 5, "cmd": "start", "width": true, "height": 180, "fps": 30],
       ["id": 6, "cmd": "start", "width": 320, "height": 180, "fps": 30, "bitrateKbps": 0],
       ["id": 7, "cmd": "start", "width": 320, "height": 180, "fps": 30, "keyframeInterval": 0],
+      ["id": 8, "cmd": "start", "width": 320, "height": 180, "fps": 30, "audioCodec": "mp3"],
+      ["id": 9, "cmd": "start", "width": 320, "height": 180, "fps": 30, "audioCodec": 123],
+      ["id": 14, "cmd": "start", "width": 320, "height": 180, "fps": 30, "audioCodec": ""],
     ]
     for req in badStarts {
       let resp = send(router, req)
@@ -202,8 +207,11 @@ final class EncodeHelperTests: XCTestCase {
       XCTAssertEqual(resp["reason"] as? String, "badParams", "\(req)")
     }
 
-    // Start properly then check bad encode_synthetic count
-    XCTAssertEqual(send(router, ["id": 10, "cmd": "start", "width": 160, "height": 90, "fps": 30])["started"] as? Bool, true)
+    // Start properly with explicit null audioCodec then check bad encode_synthetic count
+    XCTAssertEqual(
+      send(router, ["id": 10, "cmd": "start", "width": 160, "height": 90, "fps": 30, "audioCodec": NSNull()])["started"] as? Bool,
+      true
+    )
     for badCount in [0, -1, 31, true] as [Any] {
       let resp = send(router, ["id": 11, "cmd": "encode_synthetic", "count": badCount])
       XCTAssertEqual(resp["error"] as? String, "badRequest")
@@ -274,5 +282,58 @@ final class EncodeHelperTests: XCTestCase {
     XCTAssertTrue(pkts[0].keyframe)
 
     XCTAssertEqual(send(router, ["id": 5, "cmd": "stop"])["stopped"] as? Bool, true)
+  }
+
+  func testRealAudioToolboxOpusAndAacEncoding() throws {
+    for codec in ["opus", "aac"] {
+      let encoder = VideoToolboxH264Encoder()
+      let router = EncodeRouter(encoder: encoder)
+
+      let started = send(router, [
+        "id": 1,
+        "cmd": "start",
+        "width": 320,
+        "height": 180,
+        "fps": 30,
+        "bitrateKbps": 1000,
+        "keyframeInterval": 60,
+        "audioCodec": codec,
+      ])
+      XCTAssertEqual(started["started"] as? Bool, true, "failed to start with audioCodec=\(codec)")
+
+      let (replyId, packets) = try decodePackets(router, ["id": 2, "cmd": "encode_synthetic", "count": 3])
+      XCTAssertEqual(replyId, 2)
+
+      let videoPackets = packets.filter { $0.track == "video" }
+      let audioPackets = packets.filter { $0.track == "audio" }
+
+      XCTAssertEqual(videoPackets.count, 3, "expected 3 H.264 video packets for \(codec)")
+      XCTAssertGreaterThanOrEqual(audioPackets.count, 3, "expected >=3 compressed \(codec) packets for 3 frames at 30fps")
+
+      XCTAssertEqual(videoPackets[0].codec, "h264")
+      XCTAssertTrue(videoPackets[0].keyframe)
+      XCTAssertTrue(videoPackets[0].nalTypes.contains(5))
+
+      for (idx, pkt) in packets.enumerated() {
+        XCTAssertEqual(pkt.seq, UInt64(idx), "seq must be monotonic across video+audio for \(codec)")
+      }
+
+      var prevAudioPts: UInt64?
+      for ap in audioPackets {
+        XCTAssertEqual(ap.track, "audio")
+        XCTAssertEqual(ap.codec, codec)
+        XCTAssertTrue(ap.keyframe)
+        XCTAssertTrue(ap.nalTypes.isEmpty)
+        let bytes = try XCTUnwrap(Data(base64Encoded: ap.dataB64))
+        XCTAssertFalse(bytes.isEmpty, "compressed \(codec) packet must be non-empty")
+        let pts = try XCTUnwrap(UInt64(ap.ptsNs))
+        if let prev = prevAudioPts {
+          XCTAssertGreaterThan(pts, prev, "audio ptsNs must strictly increase for \(codec)")
+        }
+        prevAudioPts = pts
+      }
+
+      XCTAssertEqual(send(router, ["id": 3, "cmd": "stop"])["stopped"] as? Bool, true)
+    }
   }
 }

@@ -2,11 +2,15 @@
 //! JSON-RPC 2.0), authenticated sessions bound to a control connection, and the
 //! capture hub. No TCP, no network, no models.
 #![allow(clippy::result_large_err)]
+#[cfg(feature = "annotation")]
+pub mod annotation;
 pub mod approval;
 #[cfg(feature = "cursor")]
 pub mod cursor;
 #[cfg(feature = "display")]
 pub mod display;
+#[cfg(feature = "display")]
+pub mod display_transport;
 #[cfg(feature = "encode")]
 pub mod encode;
 pub mod helper;
@@ -19,6 +23,8 @@ pub mod input_hook;
     feature = "display",
     feature = "menu",
     feature = "cursor",
+    feature = "display",
+    feature = "annotation",
     feature = "encode",
     feature = "scroll-capture"
 ))]

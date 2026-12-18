@@ -37,6 +37,7 @@ const ROWS: &[(&str, Option<&str>)] = &[
     ("scroll-capture", Some("scroll.capture")),
     ("obs", Some("obs.status")),
     ("cursor", Some("cursor.state")),
+    ("annotation", Some("annotation.clear")),
     ("mcp", None),
 ];
 
@@ -57,6 +58,7 @@ fn compiled(id: &str) -> bool {
         "scroll-capture" => cfg!(feature = "scroll-capture"),
         "obs" => cfg!(feature = "obs"),
         "cursor" => cfg!(feature = "cursor"),
+        "annotation" => cfg!(feature = "annotation"),
         // Registry groups this build does not implement at all (no cargo feature yet).
         "audio-mic" | "audio-playback" | "camera" | "input-observe" | "trajectory" | "record"
         | "mcp" => false,
@@ -99,7 +101,8 @@ fn probe_params(method: &str, target: &str) -> Value {
         | "display.list"
         | "encode.capabilities"
         | "obs.status"
-        | "cursor.state" => json!({}),
+        | "cursor.state"
+        | "annotation.clear" => json!({}),
         "input.act" => json!({"op": "click", "target": target, "x": 1, "y": 1}),
         "action.commit" => {
             json!({"opId": "s04-probe", "target": target, "color": "blue", "generation": 1})
@@ -122,6 +125,7 @@ fn success_key(method: &str) -> &'static str {
         "scroll.capture" => "dataB64",
         "obs.status" => "publications",
         "cursor.state" => "visible",
+        "annotation.clear" => "cleared",
         other => panic!("no success key for {other}"),
     }
 }
@@ -276,8 +280,8 @@ fn mcp_tool_list_is_the_compiled_default_set_plus_what_is_named() {
     }
     let cli = monio_cli();
     let h = host_all_granted();
-    // Tools that are compiled but off until named: the acting ones, display screenshots, G11 batch/script, menu, scroll-capture, and cursor.
-    let acting: Vec<&str> = GROUPS
+    // Tools that are compiled but off until named: the acting ones, display screenshots/zoom, G11 batch/script, menu, scroll-capture, and cursor.
+    let mut acting: Vec<&str> = GROUPS
         .iter()
         .filter(|g| {
             matches!(
@@ -287,6 +291,7 @@ fn mcp_tool_list_is_the_compiled_default_set_plus_what_is_named() {
         })
         .flat_map(|g| g.mcp_tools.iter().copied())
         .collect();
+    acting.push("monio_manage_window");
     // Default launch: every compiled tool except the acting (input-control) tools, which need a name in --tools.
     let mut want_default: Vec<String> = GROUPS
         .iter()

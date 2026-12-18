@@ -33,11 +33,15 @@ pub struct LineHelper {
 
 impl LineHelper {
     pub fn spawn(path: &Path, stage: &'static str) -> std::io::Result<Self> {
-        let mut child = Command::new(path)
+        let child = Command::new(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()?;
+        Self::from_child(child, stage)
+    }
+
+    pub fn from_child(mut child: Child, stage: &'static str) -> std::io::Result<Self> {
         let stdin = child
             .stdin
             .take()
@@ -188,13 +192,16 @@ impl Drop for LineHelper {
 }
 
 #[cfg(feature = "window")]
-pub use window::HelperWindows;
+pub use window::{HelperWindowManage, HelperWindows};
 
 #[cfg(feature = "window")]
 mod window {
     use super::LineHelper;
-    use monio_native_core::error::RpcError;
-    use monio_native_core::window::{WindowInfo, WindowProvider};
+    use monio_native_core::error::{ErrorCode, RpcError};
+    use monio_native_core::window::{
+        WindowFrame, WindowInfo, WindowManageOp, WindowManageProvider, WindowManageResult,
+        WindowProvider,
+    };
     use serde_json::{Value, json};
     use std::path::Path;
     use std::time::Duration;
@@ -240,6 +247,98 @@ mod window {
                     })
                 })
                 .collect())
+        }
+    }
+
+    /// REAL macOS window/app management through `monio-window-manage-helper` (AXUIElement + NSWorkspace).
+    /// Never prompts: the helper checks `AXIsProcessTrusted()` and refuses with `consentNeeded` when absent.
+    pub struct HelperWindowManage(LineHelper);
+    impl HelperWindowManage {
+        pub fn spawn(path: &Path) -> std::io::Result<Self> {
+            LineHelper::spawn(path, "window.manage").map(Self)
+        }
+    }
+    impl WindowManageProvider for HelperWindowManage {
+        fn name(&self) -> &'static str {
+            "ax+nsworkspace"
+        }
+        fn is_simulated(&self) -> bool {
+            false
+        }
+        fn trusted(&self) -> Option<bool> {
+            self.0
+                .call("trusted", json!({}), Duration::from_secs(3))
+                .ok()
+                .and_then(|v| v["accessibility"].as_bool())
+        }
+        fn manage(&self, op: &WindowManageOp) -> Result<WindowManageResult, RpcError> {
+            let (cmd, args, timeout) = match op {
+                WindowManageOp::Focus { window_id, pid } => (
+                    "focus",
+                    json!({ "windowId": window_id, "pid": pid }),
+                    Duration::from_secs(5),
+                ),
+                WindowManageOp::SetFrame {
+                    window_id,
+                    pid,
+                    frame,
+                } => {
+                    frame.validate()?;
+                    (
+                        "setFrame",
+                        json!({
+                            "windowId": window_id,
+                            "pid": pid,
+                            "frame": { "x": frame.x, "y": frame.y, "w": frame.w, "h": frame.h }
+                        }),
+                        Duration::from_secs(5),
+                    )
+                }
+                WindowManageOp::LaunchApp {
+                    bundle_id,
+                    app_path,
+                } => (
+                    "launchApp",
+                    json!({ "bundleId": bundle_id, "appPath": app_path }),
+                    Duration::from_secs(10),
+                ),
+                WindowManageOp::KillApp {
+                    pid,
+                    bundle_id,
+                    force,
+                } => (
+                    "killApp",
+                    json!({ "pid": pid, "bundleId": bundle_id, "force": force }),
+                    Duration::from_secs(5),
+                ),
+            };
+            let v = self.0.call(cmd, args, timeout).map_err(|e| {
+                if e.code == ErrorCode::StaleTarget {
+                    RpcError::new(ErrorCode::NotFound, "window.manage", e.message)
+                        .reason("targetNotFound")
+                        .next("window.list")
+                } else {
+                    e
+                }
+            })?;
+            let frame = v.get("frame").and_then(|f| {
+                Some(WindowFrame {
+                    x: f.get("x")?.as_f64()?,
+                    y: f.get("y")?.as_f64()?,
+                    w: f.get("w")?.as_f64()?,
+                    h: f.get("h")?.as_f64()?,
+                })
+            });
+            Ok(WindowManageResult {
+                op: v["op"].as_str().unwrap_or(cmd).to_string(),
+                ok: v["ok"].as_bool().unwrap_or(true),
+                window_id: v["windowId"].as_str().map(String::from),
+                pid: v["pid"].as_i64().map(|p| p as i32),
+                bundle_id: v["bundleId"].as_str().map(String::from),
+                frame,
+                launched: v["launched"].as_bool(),
+                terminated: v["terminated"].as_bool(),
+            })
         }
     }
 }
@@ -384,6 +483,9 @@ mod display {
     impl HelperDisplay {
         pub fn spawn(path: &Path) -> std::io::Result<Self> {
             LineHelper::spawn(path, "display.capture").map(Self)
+        }
+        pub fn spawn_v2(path: &Path) -> std::io::Result<crate::display_transport::HelperDisplayV2> {
+            crate::display_transport::HelperDisplayV2::spawn(path)
         }
     }
     impl DisplayProvider for HelperDisplay {

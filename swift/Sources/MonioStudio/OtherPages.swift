@@ -10,6 +10,8 @@ struct CapturePage: View {
   @ObservedObject var state: StudioState
   @ObservedObject var permissions: PermissionsModel
   @ObservedObject var capture: CaptureModel
+  @State private var showOverlayPlayground = false
+  @StateObject private var playgroundModel = AnnotationPlaygroundModel()
 
   private var plan: CaptureSourcePlan { state.captureSource }
   private var real: Bool { plan.isReal }
@@ -43,11 +45,29 @@ struct CapturePage: View {
             } label: { Label("Select region", systemImage: "viewfinder") }
               .buttonStyle(.brand)
               .disabled(capture.phase == .picking)
+            Button {
+              showOverlayPlayground = true
+            } label: { Label("Overlay Playground", systemImage: "scribble") }
+              .buttonStyle(.soft)
             if !real && !capture.forceSynthetic {
               Button("Open Settings") { NSWorkspace.shared.open(MonioPermission.screenRecording.settingsURL) }
                 .buttonStyle(.soft)
             }
             statusText
+          }
+          .sheet(isPresented: $showOverlayPlayground) {
+            VStack(spacing: 0) {
+              HStack {
+                Text("Screen Annotation Playground").font(.headline)
+                Spacer()
+                Button("Close") { showOverlayPlayground = false }.buttonStyle(.soft)
+              }
+              .padding(MonioTheme.Spacing.md)
+              Divider()
+              AnnotationPlaygroundPage(model: playgroundModel)
+            }
+            .onDisappear { playgroundModel.setLive(false) }
+            .frame(minWidth: 680, minHeight: 540)
           }
         }
       }

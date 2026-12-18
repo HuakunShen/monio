@@ -56,16 +56,44 @@ pub fn prepare_endpoint(runtime_dir: &Path) -> std::io::Result<(PathBuf, Lock)> 
             ));
         }
     }
-    if socket.exists() {
+    if let Ok(md) = std::fs::symlink_metadata(&socket) {
+        if md.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "socket path is occupied by a symlink",
+            ));
+        }
         // We hold the lock, so any leftover socket is dead by construction.
         std::fs::remove_file(&socket)?;
+    }
+    let tmp = runtime_dir.join("host.tmp");
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        std::fs::remove_file(&tmp)?;
     }
     Ok((socket, lock))
 }
 
 pub fn bind_listener(_lock: &mut Lock, socket: &Path) -> std::io::Result<Listener> {
-    let listener = UnixListener::bind(socket)?;
-    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+    let tmp = socket.with_file_name("host.tmp");
+    if std::fs::symlink_metadata(&tmp).is_ok() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let listener = UnixListener::bind(&tmp)?;
+    if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if std::fs::symlink_metadata(socket).is_ok_and(|md| md.file_type().is_symlink()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "socket path is occupied by a symlink",
+        ));
+    }
+    if let Err(e) = std::fs::rename(&tmp, socket) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(listener)
 }
 

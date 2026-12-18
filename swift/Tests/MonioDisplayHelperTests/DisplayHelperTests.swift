@@ -255,4 +255,30 @@ final class RealDisplayCaptureTests: XCTestCase {
     XCTAssertEqual(out.last["error"] as? String, nil, "\(out.last)")
     XCTAssertEqual([out.last["width"] as? Int, out.last["height"] as? Int], [64, 64])
   }
+
+  func testHelloAndV2BinarySnapshotRoundTrip() throws {
+    let out = Out()
+    var frames: [(UInt64, Data)] = []
+    let core = DisplayHelperCore(
+      capturer: FakeCapturer(),
+      permission: Perm(granted: true),
+      encoder: ImageIOEncoder(),
+      send: { out.add($0) },
+      binarySend: { reqId, data in frames.append((reqId, data)) }
+    )
+    send(core, ["id": 1, "cmd": "hello"])
+    XCTAssertEqual(out.last["version"] as? Int, 2)
+    XCTAssertEqual(out.last["capabilities"] as? [String], ["display.capture", "display.snapshot.v1"])
+
+    send(core, ["id": 2, "cmd": "snapshot", "requestId": 77, "displayId": "1", "region": r(0, 0, 10, 10), "encoding": "bgra8-premul"])
+    XCTAssertEqual(out.last["error"] as? String, nil)
+    XCTAssertEqual(out.last["length"] as? Int, 400)
+    XCTAssertEqual(frames.count, 1)
+    XCTAssertEqual(frames[0].0, 77)
+    XCTAssertEqual(frames[0].1.count, 400)
+
+    send(core, ["id": 3, "cmd": "snapshot", "requestId": 78, "displayId": "1", "region": r(0, 0, 10, 10), "encoding": "png"])
+    XCTAssertEqual(out.last["encoding"] as? String, "png")
+    XCTAssertEqual(frames.count, 2)
+  }
 }

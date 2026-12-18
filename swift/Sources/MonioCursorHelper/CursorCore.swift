@@ -6,6 +6,8 @@
 //   {"id": 4, "cmd": "appearance", "appearance": {"color": "7EAFFF", "label": "Clicking"}}
 //   {"id": 5, "cmd": "hide"}
 //   {"id": 6, "cmd": "state"}
+//   {"id": 7, "cmd": "hello"} -> {"id": 7, "version": 2, "capabilities": ["cursor", "annotation"]}
+//   {"id": 8, "cmd": "annotation.draw"|"annotation.update"|"annotation.remove"|"annotation.clear"|"annotation.clearAll"|"annotation.state", ...}
 import Foundation
 
 struct CursorHelperError: Error, Equatable {
@@ -213,13 +215,167 @@ private struct CursorErrorResponse: Codable {
   let msg: String
 }
 
+private struct HelloResponse: Codable {
+  let id: Int64
+  let version: Int
+  let capabilities: [String]
+}
+
+struct AnnotationWireStyle: Codable, Equatable, Sendable {
+  var colorHex: String
+  var strokePt: Double
+  var opacity: Double
+}
+
+enum AnnotationWireGeometry: Equatable, Sendable {
+  case rect(x: Double, y: Double, w: Double, h: Double)
+  case segment(x1: Double, y1: Double, x2: Double, y2: Double)
+  case point(x: Double, y: Double)
+  case polyline([[Double]])
+}
+
+struct AnnotationWireCommand: Equatable, Sendable {
+  let annotationId: String
+  let sessionId: String
+  let layerId: String
+  let revision: UInt64
+  let shape: String
+  let geometry: AnnotationWireGeometry
+  let style: AnnotationWireStyle
+  let ttlMs: UInt64?
+}
+
+struct AnnotationWireReceipt: Equatable, Sendable {
+  let annotationId: String
+  let layerId: String
+  let revision: UInt64
+  let deliveryState: String
+  let count: Int
+}
+
+struct AnnotationWireState: Equatable, Sendable {
+  let count: Int
+  let panelVisible: Bool
+}
+
+protocol AnnotationBackend: AnyObject {
+  func upsert(_ cmd: AnnotationWireCommand) throws -> AnnotationWireReceipt
+  func remove(sessionId: String, layerId: String, annotationId: String) -> Bool
+  func clear(sessionId: String, layerId: String?) -> Int
+  func clearAll() -> Int
+  func state(sessionId: String?, layerId: String?) -> AnnotationWireState
+}
+
+final class FakeAnnotationBackend: AnnotationBackend {
+  private struct Entry {
+    var cmd: AnnotationWireCommand
+    var expiresAt: Date?
+  }
+  private var entries: [String: Entry] = [:]
+
+  private func key(_ sessionId: String, _ layerId: String, _ id: String) -> String {
+    "\(sessionId)\u{1F}\(layerId)\u{1F}\(id)"
+  }
+
+  private func pruneExpired(now: Date = Date()) {
+    entries = entries.filter { _, entry in
+      guard let exp = entry.expiresAt else { return true }
+      return exp > now
+    }
+  }
+
+  func upsert(_ cmd: AnnotationWireCommand) throws -> AnnotationWireReceipt {
+    let now = Date()
+    pruneExpired(now: now)
+    let k = key(cmd.sessionId, cmd.layerId, cmd.annotationId)
+    if let existing = entries[k], existing.cmd.revision >= cmd.revision {
+      return AnnotationWireReceipt(
+        annotationId: cmd.annotationId,
+        layerId: cmd.layerId,
+        revision: existing.cmd.revision,
+        deliveryState: "ignoredStale",
+        count: entries.count
+      )
+    }
+    let expiresAt = cmd.ttlMs.map { now.addingTimeInterval(Double($0) / 1000.0) }
+    entries[k] = Entry(cmd: cmd, expiresAt: expiresAt)
+    return AnnotationWireReceipt(
+      annotationId: cmd.annotationId,
+      layerId: cmd.layerId,
+      revision: cmd.revision,
+      deliveryState: "applied",
+      count: entries.count
+    )
+  }
+
+  func remove(sessionId: String, layerId: String, annotationId: String) -> Bool {
+    pruneExpired()
+    return entries.removeValue(forKey: key(sessionId, layerId, annotationId)) != nil
+  }
+
+  func clear(sessionId: String, layerId: String?) -> Int {
+    pruneExpired()
+    let before = entries.count
+    entries = entries.filter { _, entry in
+      !(entry.cmd.sessionId == sessionId && (layerId == nil || entry.cmd.layerId == layerId))
+    }
+    return before - entries.count
+  }
+
+  func clearAll() -> Int {
+    let count = entries.count
+    entries.removeAll()
+    return count
+  }
+
+  func state(sessionId: String?, layerId: String?) -> AnnotationWireState {
+    pruneExpired()
+    let matching = entries.values.filter { entry in
+      (sessionId == nil || entry.cmd.sessionId == sessionId)
+        && (layerId == nil || entry.cmd.layerId == layerId)
+    }
+    return AnnotationWireState(count: matching.count, panelVisible: !entries.isEmpty)
+  }
+}
+
+private struct AnnotationReceiptResponse: Codable {
+  let id: Int64
+  let annotationId: String
+  let layerId: String
+  let revision: UInt64
+  let deliveryState: String
+  let count: Int
+}
+
+private struct AnnotationRemoveResponse: Codable {
+  let id: Int64
+  let removed: Bool
+}
+
+private struct AnnotationClearResponse: Codable {
+  let id: Int64
+  let cleared: Int
+}
+
+private struct AnnotationStateResponse: Codable {
+  let id: Int64
+  let count: Int
+  let panelVisible: Bool
+}
+
 final class CursorRouter {
   private let backend: CursorBackend
+  private let annotationBackend: AnnotationBackend?
   private let send: (Data) -> Void
   private let encoder: JSONEncoder
 
-  init(backend: CursorBackend, send: @escaping (Data) -> Void = { _ in }) {
+  init(
+    backend: CursorBackend,
+    annotationBackend: AnnotationBackend? = nil,
+    send: @escaping (Data) -> Void = { _ in }
+  ) {
     self.backend = backend
+    self.annotationBackend = annotationBackend
     self.send = send
     let enc = JSONEncoder()
     enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -246,6 +402,14 @@ final class CursorRouter {
     }
 
     do {
+      if cmd == "hello" {
+        var caps = ["cursor"]
+        if annotationBackend != nil { caps.append("annotation") }
+        return encode(HelloResponse(id: id, version: 2, capabilities: caps))
+      }
+      if cmd.hasPrefix("annotation.") {
+        return try routeAnnotation(id: id, cmd: cmd, obj: obj)
+      }
       let state: CursorStatePayload
       switch cmd {
       case "show":
@@ -348,6 +512,197 @@ final class CursorRouter {
       return nil
     }
     return num.int64Value
+  }
+
+  private func routeAnnotation(id: Int64, cmd: String, obj: [String: Any]) throws -> Data {
+    guard let ann = annotationBackend else {
+      throw CursorHelperError(code: "unsupported", msg: "annotation backend not enabled", reason: nil)
+    }
+    switch cmd {
+    case "annotation.draw", "annotation.update":
+      let parsed = try parseAnnotationCommand(obj)
+      let receipt = try ann.upsert(parsed)
+      return encode(
+        AnnotationReceiptResponse(
+          id: id,
+          annotationId: receipt.annotationId,
+          layerId: receipt.layerId,
+          revision: receipt.revision,
+          deliveryState: receipt.deliveryState,
+          count: receipt.count
+        )
+      )
+    case "annotation.remove":
+      let sessionId = try requireNonEmptyString(obj["sessionId"], name: "sessionId")
+      let layerId = try requireNonEmptyString(obj["layerId"], name: "layerId")
+      let annotationId = try requireNonEmptyString(obj["annotationId"], name: "annotationId")
+      return encode(
+        AnnotationRemoveResponse(
+          id: id,
+          removed: ann.remove(sessionId: sessionId, layerId: layerId, annotationId: annotationId)
+        )
+      )
+    case "annotation.clear":
+      let sessionId = try requireNonEmptyString(obj["sessionId"], name: "sessionId")
+      let layerId = try optionalNonEmptyString(obj["layerId"], name: "layerId")
+      return encode(AnnotationClearResponse(id: id, cleared: ann.clear(sessionId: sessionId, layerId: layerId)))
+    case "annotation.clearAll":
+      return encode(AnnotationClearResponse(id: id, cleared: ann.clearAll()))
+    case "annotation.state":
+      let sessionId = try optionalNonEmptyString(obj["sessionId"], name: "sessionId")
+      let layerId = try optionalNonEmptyString(obj["layerId"], name: "layerId")
+      let st = ann.state(sessionId: sessionId, layerId: layerId)
+      return encode(AnnotationStateResponse(id: id, count: st.count, panelVisible: st.panelVisible))
+    default:
+      throw CursorHelperError(code: "unsupported", msg: "unknown annotation command", reason: nil)
+    }
+  }
+
+  private func requireNonEmptyString(_ raw: Any?, name: String) throws -> String {
+    guard let s = raw as? String, !s.isEmpty else {
+      throw CursorHelperError(code: "badRequest", msg: "\(name) must be a non-empty string")
+    }
+    return s
+  }
+
+  private func optionalNonEmptyString(_ raw: Any?, name: String) throws -> String? {
+    guard let raw, !(raw is NSNull) else { return nil }
+    guard let s = raw as? String, !s.isEmpty else {
+      throw CursorHelperError(code: "badRequest", msg: "\(name) must be a non-empty string")
+    }
+    return s
+  }
+
+  private func parseAnnotationCommand(_ obj: [String: Any]) throws -> AnnotationWireCommand {
+    let annotationId = try requireNonEmptyString(obj["annotationId"], name: "annotationId")
+    let sessionId = try requireNonEmptyString(obj["sessionId"], name: "sessionId")
+    let layerId = try requireNonEmptyString(obj["layerId"], name: "layerId")
+    guard let revRaw = parseInt64(obj["revision"]), revRaw >= 1 else {
+      throw CursorHelperError(code: "badRequest", msg: "revision must be a positive integer")
+    }
+    let shape = try requireNonEmptyString(obj["shape"], name: "shape")
+    guard let geoObj = obj["geometry"] as? [String: Any] else {
+      throw CursorHelperError(code: "badRequest", msg: "geometry must be an object")
+    }
+    let geometry = try parseAnnotationGeometry(shape: shape, geoObj: geoObj)
+    let style = try parseAnnotationStyle(obj["style"])
+    let ttlMs: UInt64?
+    if let rawTtl = obj["ttlMs"], !(rawTtl is NSNull) {
+      guard let n = parseInt64(rawTtl), n > 0 else {
+        throw CursorHelperError(code: "badRequest", msg: "ttlMs must be a positive integer")
+      }
+      ttlMs = UInt64(n)
+    } else {
+      ttlMs = nil
+    }
+    return AnnotationWireCommand(
+      annotationId: annotationId,
+      sessionId: sessionId,
+      layerId: layerId,
+      revision: UInt64(revRaw),
+      shape: shape,
+      geometry: geometry,
+      style: style,
+      ttlMs: ttlMs
+    )
+  }
+
+  private func parseUnit(_ raw: Any?, name: String) throws -> Double {
+    let v = try parseFiniteDouble(raw, name: name)
+    if v >= 0.0 && v <= 1.0 { return v }
+    if v >= -1e-9 && v <= 1.0 + 1e-9 { return min(1.0, max(0.0, v)) }
+    throw CursorHelperError(code: "badRequest", msg: "\(name) must be within [0, 1]")
+  }
+
+  private func parseAnnotationGeometry(shape: String, geoObj: [String: Any]) throws -> AnnotationWireGeometry {
+    switch shape {
+    case "rectangle", "ellipse":
+      let x = try parseUnit(geoObj["x"], name: "x")
+      let y = try parseUnit(geoObj["y"], name: "y")
+      let rawW = geoObj["w"] ?? geoObj["width"]
+      let rawH = geoObj["h"] ?? geoObj["height"]
+      let w = try parseFiniteDouble(rawW, name: "w")
+      let h = try parseFiniteDouble(rawH, name: "h")
+      guard w > 0, h > 0, x + w <= 1.0 + 1e-9, y + h <= 1.0 + 1e-9 else {
+        throw CursorHelperError(code: "badRequest", msg: "invalid rectangle bounds")
+      }
+      return .rect(x: x, y: y, w: min(w, 1.0 - x), h: min(h, 1.0 - y))
+    case "line", "underline", "arrow":
+      let x1 = try parseUnit(geoObj["x1"], name: "x1")
+      let y1 = try parseUnit(geoObj["y1"], name: "y1")
+      let x2 = try parseUnit(geoObj["x2"], name: "x2")
+      let y2 = try parseUnit(geoObj["y2"], name: "y2")
+      return .segment(x1: x1, y1: y1, x2: x2, y2: y2)
+    case "laser":
+      let x = try parseUnit(geoObj["x"], name: "x")
+      let y = try parseUnit(geoObj["y"], name: "y")
+      return .point(x: x, y: y)
+    case "freehand":
+      guard let rawPts = geoObj["points"] as? [Any], rawPts.count >= 2, rawPts.count <= 512 else {
+        throw CursorHelperError(code: "badRequest", msg: "freehand points must contain 2...512 points")
+      }
+      var pts: [[Double]] = []
+      pts.reserveCapacity(rawPts.count)
+      for item in rawPts {
+        if let arr = item as? [Any], arr.count == 2 {
+          pts.append([try parseUnit(arr[0], name: "x"), try parseUnit(arr[1], name: "y")])
+        } else if let dict = item as? [String: Any] {
+          pts.append([try parseUnit(dict["x"], name: "x"), try parseUnit(dict["y"], name: "y")])
+        } else {
+          throw CursorHelperError(code: "badRequest", msg: "invalid freehand point")
+        }
+      }
+      return .polyline(pts)
+    default:
+      throw CursorHelperError(code: "badRequest", msg: "unsupported shape kind")
+    }
+  }
+
+  private func parseAnnotationStyle(_ raw: Any?) throws -> AnnotationWireStyle {
+    guard let raw, !(raw is NSNull) else {
+      return AnnotationWireStyle(colorHex: "#FF453A", strokePt: 4.0, opacity: 1.0)
+    }
+    guard let dict = raw as? [String: Any] else {
+      throw CursorHelperError(code: "badRequest", msg: "style must be an object")
+    }
+    var colorHex = "#FF453A"
+    var extraAlpha = 1.0
+    if let rawColor = dict["color"], !(rawColor is NSNull) {
+      guard let s = rawColor as? String, s.hasPrefix("#") else {
+        throw CursorHelperError(code: "badRequest", msg: "style.color must be #RRGGBB or #RRGGBBAA")
+      }
+      let hex = String(s.dropFirst())
+      guard (hex.count == 6 || hex.count == 8), hex.allSatisfy(\.isHexDigit) else {
+        throw CursorHelperError(code: "badRequest", msg: "style.color must be #RRGGBB or #RRGGBBAA")
+      }
+      colorHex = "#" + String(hex.prefix(6)).uppercased()
+      if hex.count == 8, let alphaByte = UInt8(String(hex.suffix(2)), radix: 16) {
+        extraAlpha = Double(alphaByte) / 255.0
+      }
+    }
+    let strokePt: Double
+    if let rawStroke = dict["strokePt"], !(rawStroke is NSNull) {
+      strokePt = try parseFiniteDouble(rawStroke, name: "strokePt")
+      guard strokePt > 0, strokePt <= 64 else {
+        throw CursorHelperError(code: "badRequest", msg: "strokePt must be in (0, 64]")
+      }
+    } else {
+      strokePt = 4.0
+    }
+    let baseOpacity: Double
+    if let rawOp = dict["opacity"], !(rawOp is NSNull) {
+      baseOpacity = try parseFiniteDouble(rawOp, name: "opacity")
+      guard baseOpacity >= 0, baseOpacity <= 1 else {
+        throw CursorHelperError(code: "badRequest", msg: "opacity must be within [0, 1]")
+      }
+    } else {
+      baseOpacity = 1.0
+    }
+    return AnnotationWireStyle(
+      colorHex: colorHex,
+      strokePt: strokePt,
+      opacity: baseOpacity * extraAlpha
+    )
   }
 
   private func encode<T: Encodable>(_ value: T) -> Data {

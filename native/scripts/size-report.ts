@@ -314,6 +314,7 @@ const RUST_VARIANTS: readonly RustVariantSpec[] = [
 const SWIFT_PRODUCTS: readonly { readonly id: string; readonly role: string }[] = [
   { id: "monio-capture-helper", role: "Real window video + audio helper (ScreenCaptureKit)" },
   { id: "monio-window-helper", role: "Window enumeration helper (CGWindowList)" },
+  { id: "monio-window-manage-helper", role: "Window focus, frame, app launch/kill helper (AX + NSWorkspace)" },
   { id: "monio-ui-tree-helper", role: "Accessibility tree snapshot helper (AXUIElement)" },
   { id: "monio-input-helper", role: "Background click/type/scroll helper (AX + CGEventPostToPid)" },
   { id: "monio-menu-helper", role: "Menu bar list & invoke helper (AXMenuBar)" },
@@ -574,7 +575,7 @@ function renderMarkdown(
       name: "Tier 2a: Headless CUA Desktop Control (AX + Input + Windows, no screen frames)",
       desc: "`monio-host` (`window,ui-tree,input-control`) + `window` / `ui-tree` / `input` helpers",
       rust: ["host-cua-minsize"],
-      swift: ["monio-window-helper", "monio-ui-tree-helper", "monio-input-helper"],
+      swift: ["monio-window-helper", "monio-window-manage-helper", "monio-ui-tree-helper", "monio-input-helper"],
     },
     {
       name: "Tier 2b: Headless CUA Desktop Control + Screen Capture",
@@ -583,6 +584,7 @@ function renderMarkdown(
       swift: [
         "monio-capture-helper",
         "monio-window-helper",
+        "monio-window-manage-helper",
         "monio-ui-tree-helper",
         "monio-input-helper",
       ],
@@ -594,6 +596,7 @@ function renderMarkdown(
       swift: [
         "monio-capture-helper",
         "monio-window-helper",
+        "monio-window-manage-helper",
         "monio-ui-tree-helper",
         "monio-input-helper",
         "monio-menu-helper",
@@ -608,6 +611,7 @@ function renderMarkdown(
       swift: [
         "monio-capture-helper",
         "monio-window-helper",
+        "monio-window-manage-helper",
         "monio-ui-tree-helper",
         "monio-input-helper",
         "monio-menu-helper",
@@ -623,11 +627,12 @@ function renderMarkdown(
     },
     {
       name: "Tier 5: Full Featured Headless Host + MCP CLI + All Helpers",
-      desc: "`monio-host` (all 14 groups) + `monio` (full MCP) + all 10 Swift helpers",
+      desc: "`monio-host` (all 14 groups) + `monio` (full MCP) + all 11 Swift helpers",
       rust: ["host-full-minsize", "cli-full-mcp-minsize"],
       swift: [
         "monio-capture-helper",
         "monio-window-helper",
+        "monio-window-manage-helper",
         "monio-ui-tree-helper",
         "monio-input-helper",
         "monio-menu-helper",
@@ -645,6 +650,7 @@ function renderMarkdown(
       swift: [
         "monio-capture-helper",
         "monio-window-helper",
+        "monio-window-manage-helper",
         "monio-ui-tree-helper",
         "monio-input-helper",
         "monio-menu-helper",
