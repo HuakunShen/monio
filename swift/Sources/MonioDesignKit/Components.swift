@@ -117,7 +117,9 @@ public struct MonioButtonStyle: ButtonStyle {
     /// Resolved from the SwiftUI colour scheme, not from `Color.primary`: inside the Liquid Glass path the label's
     /// text came out black on a dark window (offscreen render, dark appearance), while its icon stayed light.
     private var softLabelColor: Color {
-        if !isEnabled { return Color.secondary }
+        if !isEnabled {
+            return colorScheme == .dark ? Color.white.opacity(0.45) : Color.black.opacity(0.45)
+        }
         return colorScheme == .dark ? Color.white.opacity(0.92) : Color.black.opacity(0.85)
     }
 
