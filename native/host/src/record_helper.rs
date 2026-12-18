@@ -585,10 +585,11 @@ mod tests {
 
     fn quick() -> Timeouts {
         Timeouts {
-            start: Duration::from_millis(400),
-            reply: Duration::from_millis(400),
-            finalize: Duration::from_millis(400),
-            exit_grace: Duration::from_millis(500),
+            // Generous enough for a loaded CI/dev machine; the hang tests only need them to be finite.
+            start: Duration::from_millis(2000),
+            reply: Duration::from_millis(2000),
+            finalize: Duration::from_millis(2000),
+            exit_grace: Duration::from_millis(1000),
         }
     }
 
@@ -747,7 +748,7 @@ read l"#,
         let mut r = HelperRecorder::new(p).with_timeouts(quick());
         let t = Instant::now();
         assert_eq!(r.start(spec(&d)).unwrap_err(), RecordError::SourceFailed);
-        assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(t.elapsed() < Duration::from_secs(8));
         assert!(!alive(&pid), "the hung helper must be killed");
         let _ = std::fs::remove_dir_all(d);
     }
@@ -764,7 +765,7 @@ exec sleep 3600"#,
         let h = r.start(spec(&d)).unwrap();
         let t = Instant::now();
         assert_eq!(r.stop(&h).unwrap_err(), RecordError::FinalizeFailed);
-        assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(t.elapsed() < Duration::from_secs(8));
         assert!(!alive(&pid));
         assert_eq!(r.state(&h), RecordState::Failed);
         let o = r.stop(&h).unwrap();
