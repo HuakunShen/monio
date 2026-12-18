@@ -304,7 +304,12 @@ public final class AgentCursor {
       NSAnimationContext.runAnimationGroup({ ctx in
         ctx.duration = 0.25
         panel.animator().alphaValue = 0
-      }, completionHandler: { [panel] in MainActor.assumeIsolated { panel.orderOut(nil) } })
+      }, completionHandler: { [weak self] in
+        MainActor.assumeIsolated {
+          guard let self, !self.visible else { return }
+          self.panel.orderOut(nil)
+        }
+      })
     } else {
       panel.orderOut(nil)
     }
@@ -371,7 +376,7 @@ public final class AgentCursor {
 
   // MARK: frame loop
   private func ensureVisible() {
-    if !visible {
+    if !visible || !panel.isVisible {
       visible = true
       panel.alphaValue = 1
       panel.orderFrontRegardless()

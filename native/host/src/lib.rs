@@ -19,7 +19,8 @@ pub mod input_hook;
     feature = "display",
     feature = "menu",
     feature = "cursor",
-    feature = "encode"
+    feature = "encode",
+    feature = "scroll-capture"
 ))]
 pub mod line_helper;
 #[cfg(feature = "menu")]

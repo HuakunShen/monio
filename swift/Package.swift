@@ -54,6 +54,8 @@ let package = Package(
     .executable(name: "monio-encode-helper", targets: ["MonioEncodeHelper"]),
     // Group `cursor` (G8): click-through AppKit agent cursor overlay over NDJSON stdio.
     .executable(name: "monio-cursor-helper", targets: ["MonioCursorHelper"]),
+    // Group `scroll-capture` (G17): scrolling window capture + vertical stitcher over NDJSON stdio.
+    .executable(name: "monio-scroll-helper", targets: ["MonioScrollHelper"]),
     // Permission guide (open the Privacy pane, drag this app into the list) and a demo app using it.
     .library(name: "MonioPermissionGuide", targets: ["MonioPermissionGuide"]),
     .executable(name: "monio-demo-app", targets: ["MonioDemoApp"]),
@@ -114,10 +116,12 @@ let package = Package(
     .testTarget(name: "MonioDisplayHelperTests", dependencies: ["MonioDisplayHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .executableTarget(name: "MonioMenuHelper", swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioMenuHelperTests", dependencies: ["MonioMenuHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
-    .executableTarget(name: "MonioEncodeHelper", swiftSettings: [.swiftLanguageMode(.v5)]),
+    .executableTarget(name: "MonioEncodeHelper", dependencies: ["MonioCapture", "MonioConsent"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioEncodeHelperTests", dependencies: ["MonioEncodeHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .executableTarget(name: "MonioCursorHelper", dependencies: ["MonioAgentCursor"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioCursorHelperTests", dependencies: ["MonioCursorHelper", "MonioAgentCursor"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .executableTarget(name: "MonioScrollHelper", dependencies: ["MonioAXRead"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(name: "MonioScrollHelperTests", dependencies: ["MonioScrollHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioInputTests", dependencies: ["MonioInput"]),
     .testTarget(name: "MonioHostClientTests", dependencies: ["MonioHostClient", "MonioHostSource", "MonioMediaCore"]),
     .testTarget(name: "MonioHostHandleTests", dependencies: ["MonioHostHandle", "MonioHostClient"]),

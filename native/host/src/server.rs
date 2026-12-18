@@ -2586,7 +2586,7 @@ fn encode_call(
     match method {
         "encode.capabilities" => sh.encode.capabilities(),
         "encode.start" => {
-            if let Some(t) = p.get("target").filter(|v| !v.is_null()) {
+            let source_window_id = if let Some(t) = p.get("target").filter(|v| !v.is_null()) {
                 let target_str = t.as_str().ok_or_else(|| {
                     RpcError::new(ErrorCode::BadRequest, method, "`target` must be a string")
                         .reason("badParams")
@@ -2601,9 +2601,17 @@ fn encode_call(
                     .reason("targetNotApproved")
                     .next("targets.pick"));
                 }
-                sh.hub.resolve(&s.id, &r)?;
-            }
-            let out = sh.encode.start_encoder(&s.id, &sh.hub.host_epoch, p)?;
+                let d = sh.hub.resolve(&s.id, &r)?;
+                Some(d.id)
+            } else {
+                None
+            };
+            let out = sh.encode.start_encoder_for_window(
+                &s.id,
+                &sh.hub.host_epoch,
+                p,
+                source_window_id,
+            )?;
             if !s.writable.load(Ordering::SeqCst) {
                 sh.encode.on_session_end(&s.id);
                 return Err(stopped());
@@ -2652,8 +2660,8 @@ fn scroll_capture_call(
         .reason("targetNotApproved")
         .next("targets.pick"));
     }
-    sh.hub.resolve(&s.id, &r)?;
-    let out = sh.scroll_capture.capture(&s.id, &r.0, p)?;
+    let d = sh.hub.resolve(&s.id, &r)?;
+    let out = sh.scroll_capture.capture_window(&s.id, &r.0, &d.id, p)?;
     if !s.writable.load(Ordering::SeqCst) {
         return Err(stopped());
     }

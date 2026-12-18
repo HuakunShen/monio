@@ -223,4 +223,56 @@ final class EncodeHelperTests: XCTestCase {
     XCTAssertEqual(emitted.last?["error"] as? String, "badRequest")
     XCTAssertEqual(emitted.last?["reason"] as? String, "lineTooLong")
   }
+
+  func testEncodeLiveRoutingAndWindowIdParsing() throws {
+    final class FakeLiveBackend: VideoEncoderBackend {
+      var isRunning = false
+      var startedConfig: EncoderConfig?
+      func capabilities() -> EncoderCapabilities {
+        EncoderCapabilities(codecs: ["h264"], hardware: true, maxWidth: 3840, maxHeight: 2160, maxFps: 60)
+      }
+      func start(config: EncoderConfig) throws {
+        isRunning = true
+        startedConfig = config
+      }
+      func encodeSynthetic(count: Int) throws -> [EncodedPacket] { [] }
+      func encodeLive(count: Int) throws -> [EncodedPacket] {
+        (0..<count).map { i in
+          EncodedPacket(
+            seq: UInt64(i),
+            ptsNs: "\(i * 33_333_333)",
+            dtsNs: "\(i * 33_333_333)",
+            keyframe: i == 0,
+            codec: "h264",
+            nalTypes: i == 0 ? [7, 8, 5] : [1],
+            dataB64: Data([0, 0, 0, 1, 0x65]).base64EncodedString()
+          )
+        }
+      }
+      func requestKeyframe() throws {}
+      func stop() throws { isRunning = false }
+    }
+
+    let backend = FakeLiveBackend()
+    let router = EncodeRouter(encoder: backend)
+
+    let beforeStart = send(router, ["id": 1, "cmd": "encode_live", "count": 1])
+    XCTAssertEqual(beforeStart["error"] as? String, "conflict")
+    XCTAssertEqual(beforeStart["reason"] as? String, "wrongState")
+
+    let badWin = send(router, ["id": 2, "cmd": "start", "width": 320, "height": 180, "fps": 30, "windowId": 0])
+    XCTAssertEqual(badWin["error"] as? String, "badRequest")
+    XCTAssertEqual(badWin["reason"] as? String, "badParams")
+
+    let started = send(router, ["id": 3, "cmd": "start", "width": 640, "height": 360, "fps": 30, "windowId": 742])
+    XCTAssertEqual(started["started"] as? Bool, true)
+    XCTAssertEqual(backend.startedConfig?.windowId, 742)
+
+    let (id4, pkts) = try decodePackets(router, ["id": 4, "cmd": "encode_live", "count": 2])
+    XCTAssertEqual(id4, 4)
+    XCTAssertEqual(pkts.count, 2)
+    XCTAssertTrue(pkts[0].keyframe)
+
+    XCTAssertEqual(send(router, ["id": 5, "cmd": "stop"])["stopped"] as? Bool, true)
+  }
 }

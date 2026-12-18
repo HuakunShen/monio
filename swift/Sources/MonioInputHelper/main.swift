@@ -151,18 +151,19 @@ func act(_ c: [String: Any]) throws -> [String: Any] {
     guard win.bounds.contains(g) else { throw refuse("outsideWindow", "element is outside the visible window") }
     return g
   }
-  // Events: posted to the process while the window is on screen; otherwise only the foreground path would land.
+  // Events: posted to the process while the window is on screen unless foreground fallback was explicitly allowed;
+  // when foreground fallback is allowed, activate & raise the window and deliver through the HID tap.
   var usedForeground = false
   func route() throws -> Route {
-    if win.onScreen { return Route(pid: win.pid, wid: wid, foreground: false) }
-    guard fgAllowed else {
-      throw refuse("foregroundRequired", "the window is not on screen; only a foreground delivery would land")
+    if fgAllowed {
+      NSRunningApplication(processIdentifier: win.pid)?.activate()
+      if let w = axWindow(wid) { AXUIElementPerformAction(w, kAXRaiseAction as CFString) }
+      usleep(200_000)
+      usedForeground = true
+      return Route(pid: win.pid, wid: wid, foreground: true)
     }
-    NSRunningApplication(processIdentifier: win.pid)?.activate()
-    if let w = axWindow(wid) { AXUIElementPerformAction(w, kAXRaiseAction as CFString) }
-    usleep(300_000)
-    usedForeground = true
-    return Route(pid: win.pid, wid: wid, foreground: true)
+    if win.onScreen { return Route(pid: win.pid, wid: wid, foreground: false) }
+    throw refuse("foregroundRequired", "the window is not on screen; only a foreground delivery would land")
   }
   func done(_ r: Route, _ effect: String = "unverifiable") -> [String: Any] {
     ["mode": r.foreground ? "foreground" : "pid-event", "effect": effect]
@@ -181,16 +182,20 @@ func act(_ c: [String: Any]) throws -> [String: Any] {
     if let e = element {
       let acts = actions(e)
       if !right, count == 1, acts.contains(kAXPressAction as String) {
-        guard AXUIElementPerformAction(e, kAXPressAction as CFString) == .success else {
+        if AXUIElementPerformAction(e, kAXPressAction as CFString) == .success {
+          return ["mode": "ax", "effect": "unverifiable"]
+        }
+        if !fgAllowed {
           throw refuse("unsupported", "AXPress failed")
         }
-        return ["mode": "ax", "effect": "unverifiable"]
       }
       if right, count == 1, acts.contains(kAXShowMenuAction as String) {
-        guard AXUIElementPerformAction(e, kAXShowMenuAction as CFString) == .success else {
+        if AXUIElementPerformAction(e, kAXShowMenuAction as CFString) == .success {
+          return ["mode": "ax", "effect": "unverifiable"]
+        }
+        if !fgAllowed {
           throw refuse("unsupported", "AXShowMenu failed")
         }
-        return ["mode": "ax", "effect": "unverifiable"]
       }
       let g = try inside(centre(e))
       let r = try route()
@@ -219,6 +224,10 @@ func act(_ c: [String: Any]) throws -> [String: Any] {
     guard let p = pt("point"), let q = pt("to") else { throw refuse("badRequest", "drag needs point and to") }
     let (a, b) = (try global(p), try global(q))
     let r = try route()
+    if r.foreground {
+      mouse(r, .mouseMoved, a, .left, clicks: 0)
+      usleep(10_000)
+    }
     mouse(r, .leftMouseDown, a, .left, clicks: 1)
     for i in 1...10 {
       let t = CGFloat(i) / 10
@@ -244,6 +253,15 @@ func act(_ c: [String: Any]) throws -> [String: Any] {
         AXUIElementSetAttributeValue(e, kAXValueAttribute as CFString, (before + s) as CFString)
         return ["mode": "ax", "effect": value(e) == before + s ? "confirmed" : "unverifiable"]
       }
+      if fgAllowed {
+        let fgRoute = try route()
+        AXUIElementSetAttributeValue(e, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        usleep(50_000)
+        typeText(fgRoute, s)
+        usleep(200_000)
+        let confirmed = value(e).map { $0.contains(s) && $0 != before } ?? false
+        return done(fgRoute, confirmed ? "confirmed" : "unverifiable")
+      }
       return done(r)
     }
     // No element: the app's focused element receives the text; refuse when that is a password field.
@@ -252,7 +270,7 @@ func act(_ c: [String: Any]) throws -> [String: Any] {
     {
       throw refuse("secureField", "the focused element is a secure text field")
     }
-    let r = Route(pid: win.pid, wid: wid, foreground: false)
+    let r = try route()
     typeText(r, s)
     return done(r)
   case "key":
@@ -264,7 +282,7 @@ func act(_ c: [String: Any]) throws -> [String: Any] {
       guard let f = modifierFlags[m] else { throw refuse("badRequest", "unknown modifier") }
       flags.insert(f)
     }
-    let r = Route(pid: win.pid, wid: wid, foreground: false)
+    let r = try route()
     for down in [true, false] {
       guard let e = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: down) else { continue }
       e.flags = flags

@@ -1,17 +1,158 @@
 // Real macOS VideoToolbox H.264 encoder (G16) emitting Annex-B (00 00 00 01) NAL units.
 // Encodes synthetic or caller-provided BGRA CVPixelBuffers; requires no OS permissions.
 import CoreFoundation
+import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
+import MonioCapture
+import MonioConsent
 import VideoToolbox
+
+private final class LiveFrameSource: @unchecked Sendable {
+  private let cond = NSCondition()
+  private var stream: MonioWindowStream?
+  private var latest: CVPixelBuffer?
+  private var frameSeq: UInt64 = 0
+  private var idleSeq: UInt64 = 0
+  private var streamError: String?
+
+  func start(windowId: UInt32, fps: Int) throws {
+    let s = MonioWindowStream()
+    let sem = DispatchSemaphore(value: 0)
+    var startErr: Error?
+
+    Task { [weak self] in
+      guard let strong = self else { sem.signal(); return }
+      do {
+        try await s.start(
+          windowID: windowId,
+          maxFps: fps,
+          onIdle: {
+            strong.cond.lock()
+            if strong.latest != nil {
+              strong.idleSeq &+= 1
+              strong.cond.broadcast()
+            }
+            strong.cond.unlock()
+          },
+          onStop: { msg in
+            strong.cond.lock()
+            if strong.streamError == nil {
+              strong.streamError = msg
+            }
+            strong.cond.broadcast()
+            strong.cond.unlock()
+          },
+          handler: { frame in
+            strong.cond.lock()
+            strong.latest = frame.buffer
+            strong.frameSeq &+= 1
+            strong.cond.broadcast()
+            strong.cond.unlock()
+          }
+        )
+      } catch {
+        startErr = error
+      }
+      sem.signal()
+    }
+
+    if sem.wait(timeout: .now() + 8) == .timedOut {
+      throw HelperError(code: "internal", msg: "timed out starting ScreenCaptureKit stream")
+    }
+    if let startErr {
+      switch startErr {
+      case MonioCaptureError.consentNeeded:
+        throw HelperError(
+          code: "consentNeeded",
+          msg: "Screen Recording is not granted; monio never prompts",
+          reason: "screenRecordingNotGranted"
+        )
+      case MonioCaptureError.windowNotFound:
+        throw HelperError(code: "notFound", msg: "window \(windowId) not found", reason: "targetGone")
+      default:
+        throw HelperError(code: "internal", msg: "failed to start live capture: \(startErr)")
+      }
+    }
+
+    cond.lock()
+    stream = s
+    cond.unlock()
+  }
+
+  func nextPixelBuffer(
+    afterSeq: inout UInt64,
+    firstFrameTimeout: TimeInterval,
+    pacingWait: TimeInterval
+  ) throws -> CVPixelBuffer {
+    cond.lock()
+    defer { cond.unlock() }
+
+    if let err = streamError {
+      throw HelperError(code: "internal", msg: "live ScreenCaptureKit stream stopped: \(err)")
+    }
+
+    if latest == nil {
+      let deadline = Date().addingTimeInterval(firstFrameTimeout)
+      while latest == nil && streamError == nil {
+        if !cond.wait(until: deadline) { break }
+      }
+      if let err = streamError {
+        throw HelperError(code: "internal", msg: "live ScreenCaptureKit stream stopped: \(err)")
+      }
+      guard let pb = latest else {
+        throw HelperError(code: "internal", msg: "timed out waiting for first ScreenCaptureKit frame")
+      }
+      afterSeq = frameSeq
+      return pb
+    }
+
+    if frameSeq == afterSeq && pacingWait > 0 {
+      let prevIdle = idleSeq
+      let deadline = Date().addingTimeInterval(pacingWait)
+      while frameSeq == afterSeq && idleSeq == prevIdle && streamError == nil {
+        if !cond.wait(until: deadline) { break }
+      }
+    }
+    if let err = streamError {
+      throw HelperError(code: "internal", msg: "live ScreenCaptureKit stream stopped: \(err)")
+    }
+    guard let pb = latest else {
+      throw HelperError(code: "internal", msg: "live ScreenCaptureKit buffer missing")
+    }
+    afterSeq = frameSeq
+    return pb
+  }
+
+  func stop() {
+    cond.lock()
+    let s = stream
+    stream = nil
+    latest = nil
+    streamError = nil
+    cond.broadcast()
+    cond.unlock()
+
+    guard let s else { return }
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+      await s.stop()
+      sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 3)
+  }
+}
 
 final class VideoToolboxH264Encoder: VideoEncoderBackend {
   private let apiLock = NSLock()
   private let outputLock = NSLock()
+  private let ciContext = CIContext(options: nil)
 
   private var session: VTCompressionSession?
   private var activeConfig: EncoderConfig?
+  private var liveSource: LiveFrameSource?
+  private var liveConsumedSeq: UInt64 = 0
   private var frameIndex: Int64 = 0
   private var nextSeq: UInt64 = 0
   private var forceNextKeyframe = false
@@ -28,9 +169,12 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
   deinit {
     apiLock.lock()
     let s = session
+    let src = liveSource
     session = nil
     activeConfig = nil
+    liveSource = nil
     apiLock.unlock()
+    src?.stop()
     if let s {
       VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
       VTCompressionSessionInvalidate(s)
@@ -104,8 +248,29 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
       throw error
     }
 
+    if let wid = config.windowId {
+      guard MonioConsent.check("screen.read").state == .granted else {
+        throw HelperError(
+          code: "consentNeeded",
+          msg: "Screen Recording is not granted; monio never prompts",
+          reason: "screenRecordingNotGranted"
+        )
+      }
+      let src = LiveFrameSource()
+      do {
+        try src.start(windowId: wid, fps: config.fps)
+      } catch {
+        VTCompressionSessionInvalidate(vtSession)
+        throw error
+      }
+      liveSource = src
+    } else {
+      liveSource = nil
+    }
+
     session = vtSession
     activeConfig = config
+    liveConsumedSeq = 0
     frameIndex = 0
     nextSeq = 0
     forceNextKeyframe = false
@@ -150,6 +315,85 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
     return allPackets
   }
 
+  func encodeLive(count: Int) throws -> [EncodedPacket] {
+    guard count >= 1, count <= EncodeLimits.maxSyntheticBatch else {
+      throw HelperError(
+        code: "badRequest",
+        msg: "count must be an integer in 1...\(EncodeLimits.maxSyntheticBatch)",
+        reason: "badParams"
+      )
+    }
+
+    apiLock.lock()
+    defer { apiLock.unlock() }
+
+    guard let vtSession = session, let config = activeConfig else {
+      throw HelperError(code: "conflict", msg: "encoder is not started", reason: "wrongState")
+    }
+    guard let liveSource else {
+      throw HelperError(
+        code: "conflict",
+        msg: "encoder was started without windowId; use encode_synthetic",
+        reason: "wrongState"
+      )
+    }
+
+    var allPackets: [EncodedPacket] = []
+    allPackets.reserveCapacity(count)
+
+    let frameStepWait = min(0.05, 1.0 / Double(max(1, config.fps)))
+    for i in 0..<count {
+      let pacing = (i == 0 && liveConsumedSeq == 0) ? 0.0 : frameStepWait
+      let rawBuffer = try liveSource.nextPixelBuffer(
+        afterSeq: &liveConsumedSeq,
+        firstFrameTimeout: 4.0,
+        pacingWait: pacing
+      )
+      let normalized = try normalizePixelBuffer(rawBuffer, width: config.width, height: config.height)
+      let packets = try encodePixelBufferLocked(normalized, session: vtSession, config: config)
+      allPackets.append(contentsOf: packets)
+    }
+    return allPackets
+  }
+
+  private func normalizePixelBuffer(
+    _ src: CVPixelBuffer,
+    width: Int,
+    height: Int
+  ) throws -> CVPixelBuffer {
+    if CVPixelBufferGetWidth(src) == width,
+      CVPixelBufferGetHeight(src) == height,
+      CVPixelBufferGetPixelFormatType(src) == kCVPixelFormatType_32BGRA
+    {
+      return src
+    }
+    var dstOut: CVPixelBuffer?
+    let attrs: [CFString: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+    ]
+    let status = CVPixelBufferCreate(
+      nil,
+      width,
+      height,
+      kCVPixelFormatType_32BGRA,
+      attrs as CFDictionary,
+      &dstOut
+    )
+    guard status == kCVReturnSuccess, let dst = dstOut else {
+      throw HelperError(code: "internal", msg: "failed to allocate scaled BGRA CVPixelBuffer")
+    }
+    let ci = CIImage(cvPixelBuffer: src)
+    let extent = ci.extent
+    let sx = CGFloat(width) / max(1.0, extent.width)
+    let sy = CGFloat(height) / max(1.0, extent.height)
+    let scaled = ci
+      .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
+      .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+    let cs = CGColorSpaceCreateDeviceRGB()
+    ciContext.render(scaled, to: dst, bounds: CGRect(x: 0, y: 0, width: width, height: height), colorSpace: cs)
+    return dst
+  }
+
   func encode(pixelBuffer: CVPixelBuffer) throws -> [EncodedPacket] {
     apiLock.lock()
     defer { apiLock.unlock() }
@@ -166,10 +410,15 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
       apiLock.unlock()
       throw HelperError(code: "conflict", msg: "encoder is not started", reason: "wrongState")
     }
+    let src = liveSource
+    liveSource = nil
+    liveConsumedSeq = 0
     session = nil
     activeConfig = nil
     forceNextKeyframe = false
     apiLock.unlock()
+
+    src?.stop()
 
     // Flush and invalidate outside outputLock so any final callback completes cleanly without deadlock.
     VTCompressionSessionCompleteFrames(vtSession, untilPresentationTimeStamp: .invalid)

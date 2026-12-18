@@ -32,6 +32,23 @@ struct EncoderConfig: Equatable {
   let fps: Int
   let bitrateKbps: Int
   let keyframeInterval: Int
+  let windowId: UInt32?
+
+  init(
+    width: Int,
+    height: Int,
+    fps: Int,
+    bitrateKbps: Int,
+    keyframeInterval: Int,
+    windowId: UInt32? = nil
+  ) {
+    self.width = width
+    self.height = height
+    self.fps = fps
+    self.bitrateKbps = bitrateKbps
+    self.keyframeInterval = keyframeInterval
+    self.windowId = windowId
+  }
 }
 
 struct EncodedPacket: Codable, Equatable {
@@ -60,6 +77,7 @@ protocol VideoEncoderBackend: AnyObject {
   func capabilities() -> EncoderCapabilities
   func start(config: EncoderConfig) throws
   func encodeSynthetic(count: Int) throws -> [EncodedPacket]
+  func encodeLive(count: Int) throws -> [EncodedPacket]
   func requestKeyframe() throws
   func stop() throws
 }
@@ -163,6 +181,13 @@ final class EncodeRouter {
         let count = try parseCount(obj["count"])
         let packets = try encoder.encodeSynthetic(count: count)
         return encode(EncodePacketsResponse(id: id, packets: packets))
+      case "encode_live":
+        guard encoder.isRunning else {
+          throw HelperError(code: "conflict", msg: "encoder is not started", reason: "wrongState")
+        }
+        let count = try parseCount(obj["count"])
+        let packets = try encoder.encodeLive(count: count)
+        return encode(EncodePacketsResponse(id: id, packets: packets))
       case "keyframe":
         guard encoder.isRunning else {
           throw HelperError(code: "conflict", msg: "encoder is not started", reason: "wrongState")
@@ -241,12 +266,26 @@ final class EncodeRouter {
     } else {
       keyframeInterval = fps * 2
     }
+    let windowId: UInt32?
+    if let rawWin = obj["windowId"], !(rawWin is NSNull) {
+      guard let parsed = parseInt64(rawWin), parsed > 0, parsed <= Int64(UInt32.max) else {
+        throw HelperError(
+          code: "badRequest",
+          msg: "windowId must be a positive integer",
+          reason: "badParams"
+        )
+      }
+      windowId = UInt32(parsed)
+    } else {
+      windowId = nil
+    }
     return EncoderConfig(
       width: width,
       height: height,
       fps: fps,
       bitrateKbps: bitrateKbps,
-      keyframeInterval: keyframeInterval
+      keyframeInterval: keyframeInterval,
+      windowId: windowId
     )
   }
 

@@ -80,6 +80,8 @@ pub struct EncodeProfile {
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub keyframe_interval: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_window_id: Option<String>,
 }
 
 impl Default for EncodeProfile {
@@ -92,6 +94,7 @@ impl Default for EncodeProfile {
             fps: 30,
             bitrate_kbps: 2_000,
             keyframe_interval: 60,
+            source_window_id: None,
         }
     }
 }
@@ -481,6 +484,7 @@ mod tests {
             fps: MIN_FPS,
             bitrate_kbps: MIN_BITRATE_KBPS,
             keyframe_interval: MIN_KEYFRAME_INTERVAL,
+            source_window_id: None,
         };
         assert!(min_edge.validate().is_ok());
 
@@ -492,6 +496,7 @@ mod tests {
             fps: MAX_FPS,
             bitrate_kbps: MAX_BITRATE_KBPS,
             keyframe_interval: MAX_KEYFRAME_INTERVAL,
+            source_window_id: None,
         };
         assert!(max_edge.validate().is_ok());
 
@@ -572,6 +577,7 @@ mod tests {
             fps: 25,
             bitrate_kbps: 1500,
             keyframe_interval: 3,
+            source_window_id: None,
         };
         let mut session = enc.start_session(&profile).unwrap();
         let pkts = session.pull_packets(4).unwrap();
@@ -612,6 +618,7 @@ mod tests {
             fps: 30,
             bitrate_kbps: 1000,
             keyframe_interval: 120,
+            source_window_id: None,
         };
         let mut session = enc.start_session(&profile).unwrap();
         let initial = session.pull_packets(2).unwrap();

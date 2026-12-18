@@ -320,6 +320,8 @@ const SWIFT_PRODUCTS: readonly { readonly id: string; readonly role: string }[] 
   { id: "monio-encode-helper", role: "Hardware H.264 stream encoder helper (VideoToolbox)" },
   { id: "monio-display-helper", role: "Display screenshot helper (SCScreenshotManager)" },
   { id: "monio-record-helper", role: "MP4 + manifest recorder helper (AVAssetWriter)" },
+  { id: "monio-cursor-helper", role: "AppKit click-through floating AgentCursor overlay helper" },
+  { id: "monio-scroll-helper", role: "ScreenCaptureKit + AX/CGEvent vertical scroll capture helper" },
   { id: "monio-approver", role: "Standalone target-approval prompt UI binary" },
   { id: "monio-demo-app", role: "CUA minimal sample viewer app binary" },
   { id: "monio-studio", role: "Monio Studio full SwiftUI workbench app binary" },
@@ -587,7 +589,7 @@ function renderMarkdown(
     },
     {
       name: "Tier 3: Headless CUA+ (+ Menu, Scroll Capture, Agent Cursor)",
-      desc: "`monio-host` (`window,ui-tree,input-control,menu,scroll-capture,cursor`) + `capture`/`window`/`ui-tree`/`input`/`menu` helpers",
+      desc: "`monio-host` (`window,ui-tree,input-control,menu,scroll-capture,cursor`) + `capture`/`window`/`ui-tree`/`input`/`menu`/`scroll`/`cursor` helpers",
       rust: ["host-cuaplus-minsize"],
       swift: [
         "monio-capture-helper",
@@ -595,6 +597,8 @@ function renderMarkdown(
         "monio-ui-tree-helper",
         "monio-input-helper",
         "monio-menu-helper",
+        "monio-cursor-helper",
+        "monio-scroll-helper",
       ],
     },
     {
@@ -607,6 +611,8 @@ function renderMarkdown(
         "monio-ui-tree-helper",
         "monio-input-helper",
         "monio-menu-helper",
+        "monio-cursor-helper",
+        "monio-scroll-helper",
       ],
     },
     {
@@ -617,7 +623,7 @@ function renderMarkdown(
     },
     {
       name: "Tier 5: Full Featured Headless Host + MCP CLI + All Helpers",
-      desc: "`monio-host` (all 14 groups) + `monio` (full MCP) + all 8 Swift helpers",
+      desc: "`monio-host` (all 14 groups) + `monio` (full MCP) + all 10 Swift helpers",
       rust: ["host-full-minsize", "cli-full-mcp-minsize"],
       swift: [
         "monio-capture-helper",
@@ -628,6 +634,8 @@ function renderMarkdown(
         "monio-encode-helper",
         "monio-display-helper",
         "monio-record-helper",
+        "monio-cursor-helper",
+        "monio-scroll-helper",
       ],
     },
     {
@@ -643,6 +651,8 @@ function renderMarkdown(
         "monio-encode-helper",
         "monio-display-helper",
         "monio-record-helper",
+        "monio-cursor-helper",
+        "monio-scroll-helper",
         "monio-studio",
         "monio-approver",
       ],
@@ -657,23 +667,8 @@ function renderMarkdown(
   }
 
   if (cuaSpacesBundle !== undefined) {
-    const tier6 = sumArtifacts(
-      rustMap,
-      swiftMap,
-      ["host-full-minsize", "cli-full-mcp-minsize"],
-      [
-        "monio-capture-helper",
-        "monio-window-helper",
-        "monio-ui-tree-helper",
-        "monio-input-helper",
-        "monio-menu-helper",
-        "monio-encode-helper",
-        "monio-display-helper",
-        "monio-record-helper",
-        "monio-studio",
-        "monio-approver",
-      ],
-    );
+    const tier6Spec = tiers[tiers.length - 1]!;
+    const tier6 = sumArtifacts(rustMap, swiftMap, tier6Spec.rust, tier6Spec.swift);
     lines.push("");
     lines.push(
       `> Note: Complete Tier 6 Monio Studio + full backend stack is **${formatBytes(tier6.stripped)}**, compared to **${formatBytes(cuaSpacesBundle)}** for \`/Applications/Cua Spaces.app\` (${ratioText(tier6.stripped, cuaSpacesBundle)}). Note that \`Cua Spaces.app\` also includes Electron/VM/desktop assets, whereas Monio Studio is a native SwiftUI binary.`,

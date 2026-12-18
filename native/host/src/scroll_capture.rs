@@ -3,16 +3,151 @@
 //! Enforces a host-wide single-flight guard (`busy` + `alreadyActive`), validates capture ceilings,
 //! and caps inline base64 PNG payloads to the JSON-RPC control frame ceiling (`max_inline_bytes`).
 
+use crate::line_helper::LineHelper;
 use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_core::scroll_capture::{
     DEFAULT_MAX_STEPS, DEFAULT_STEP_PX, DEFAULT_STOP_ON_DUPLICATE, MAX_HEIGHT_PX_CEILING,
-    MAX_STEPS_CEILING, ScrollCaptureOptions, ScrollCaptureProvider, ScrollDirection,
+    MAX_STEPS_CEILING, ScrollCaptureOptions, ScrollCaptureProvider, ScrollCaptureResult,
+    ScrollDirection,
 };
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 /// Default inline PNG byte cap so base64 responses stay within the 256 KiB JSON-RPC frame limit.
 pub const DEFAULT_MAX_INLINE_BYTES: usize = 192 * 1024;
+const SCROLL_CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// REAL macOS scrolling capture provider backed lazily by `monio-scroll-helper`.
+pub struct HelperScrollCapture {
+    helper_path: PathBuf,
+    helper: Mutex<Option<LineHelper>>,
+    timeout: Duration,
+}
+
+impl HelperScrollCapture {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            helper_path: path.into(),
+            helper: Mutex::new(None),
+            timeout: SCROLL_CAPTURE_TIMEOUT,
+        }
+    }
+
+    pub fn helper_path(&self) -> &Path {
+        &self.helper_path
+    }
+
+    fn call_capture(&self, args: Value) -> Result<Value, RpcError> {
+        const STAGE: &str = "scroll.capture";
+        let mut guard = lock(&self.helper);
+        if guard.is_none() {
+            let h = LineHelper::spawn(&self.helper_path, STAGE).map_err(|e| {
+                RpcError::new(
+                    ErrorCode::Unsupported,
+                    STAGE,
+                    format!("failed to spawn scroll helper: {e}"),
+                )
+                .reason("backendUnavailable")
+            })?;
+            *guard = Some(h);
+        }
+        let res =
+            guard
+                .as_ref()
+                .expect("scroll helper initialized")
+                .call("capture", args, self.timeout);
+        match res {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                if err.reason.as_deref() == Some("backendUnavailable") {
+                    *guard = None;
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+impl ScrollCaptureProvider for HelperScrollCapture {
+    fn name(&self) -> &'static str {
+        "sck+cgevent"
+    }
+
+    fn is_simulated(&self) -> bool {
+        false
+    }
+
+    fn capture(&self, opts: &ScrollCaptureOptions) -> Result<ScrollCaptureResult, RpcError> {
+        const STAGE: &str = "scroll.capture";
+        opts.validate_at(STAGE)?;
+        let direction = match opts.direction {
+            ScrollDirection::Down => "down",
+            ScrollDirection::Up => "up",
+        };
+        let v = self.call_capture(json!({
+            "window": opts.target,
+            "direction": direction,
+            "stepPx": opts.step_px,
+            "maxSteps": opts.max_steps,
+            "maxHeightPx": opts.max_height_px,
+            "maxBytes": opts.max_bytes,
+            "stopOnDuplicate": opts.stop_on_duplicate,
+        }))?;
+        let bad = || {
+            RpcError::new(
+                ErrorCode::Internal,
+                STAGE,
+                "scroll helper returned malformed capture payload",
+            )
+            .reason("backendUnavailable")
+        };
+        let width = v.get("width").and_then(Value::as_u64).ok_or_else(bad)? as u32;
+        let height = v.get("height").and_then(Value::as_u64).ok_or_else(bad)? as u32;
+        let steps_taken = v
+            .get("stepsTaken")
+            .and_then(Value::as_u64)
+            .ok_or_else(bad)? as u32;
+        let overlaps_px = v
+            .get("overlapsPx")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as u32))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let stop_reason = v
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or("done")
+            .to_string();
+        let format = v
+            .get("format")
+            .and_then(Value::as_str)
+            .unwrap_or("png")
+            .to_string();
+        let data_b64 = v
+            .get("dataB64")
+            .and_then(Value::as_str)
+            .ok_or_else(bad)?
+            .to_string();
+        let byte_len = v.get("byteLen").and_then(Value::as_u64).ok_or_else(bad)? as usize;
+
+        Ok(ScrollCaptureResult {
+            width,
+            height,
+            steps_taken,
+            overlaps_px,
+            stop_reason,
+            format,
+            data_b64,
+            byte_len,
+            simulated: false,
+        })
+    }
+}
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -76,6 +211,17 @@ impl ScrollCaptureHost {
         target: &str,
         params: &Value,
     ) -> Result<Value, RpcError> {
+        self.capture_window(session_id, target, target, params)
+    }
+
+    /// Execute a scrolling capture for `session_id` with an explicit native `window_id`.
+    pub fn capture_window(
+        &self,
+        session_id: &str,
+        target_ref: &str,
+        window_id: &str,
+        params: &Value,
+    ) -> Result<Value, RpcError> {
         const STAGE: &str = "scroll.capture";
         let prov = self.provider.as_ref().ok_or_else(|| {
             RpcError::new(
@@ -88,14 +234,19 @@ impl ScrollCaptureHost {
 
         let _guard = self.acquire_single_flight(session_id, STAGE)?;
 
-        let effective_target = if target.trim().is_empty() {
+        let effective_target = if target_ref.trim().is_empty() {
             params.get("target").and_then(Value::as_str).unwrap_or("")
         } else {
-            target
+            target_ref
+        };
+        let effective_window = if window_id.trim().is_empty() {
+            effective_target
+        } else {
+            window_id
         };
 
         let (opts, effective_max_bytes) =
-            parse_options(effective_target, params, self.max_inline_bytes, STAGE)?;
+            parse_options(effective_window, params, self.max_inline_bytes, STAGE)?;
         opts.validate_at(STAGE)?;
 
         let result = match prov.capture(&opts) {
@@ -127,7 +278,7 @@ impl ScrollCaptureHost {
         }
 
         Ok(json!({
-            "target": opts.target,
+            "target": effective_target,
             "width": result.width,
             "height": result.height,
             "stepsTaken": result.steps_taken,

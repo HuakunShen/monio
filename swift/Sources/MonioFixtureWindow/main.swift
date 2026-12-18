@@ -62,6 +62,62 @@ let target = Target()
 final class FirstMouseButton: NSButton {
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
+final class InteractivePadView: NSView {
+  let firstMouse: Bool
+  private var dragStart: CGPoint?
+
+  init(frame: NSRect, firstMouse: Bool) {
+    self.firstMouse = firstMouse
+    super.init(frame: frame)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  override var acceptsFirstResponder: Bool { true }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { firstMouse }
+
+  override func draw(_ dirtyRect: NSRect) {
+    NSColor.black.withAlphaComponent(0.22).setFill()
+    bounds.fill()
+    NSColor.white.withAlphaComponent(0.45).setStroke()
+    NSBezierPath(rect: bounds.insetBy(dx: 0.5, dy: 0.5)).stroke()
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    window?.makeFirstResponder(self)
+    dragStart = convert(event.locationInWindow, from: nil)
+    if event.clickCount >= 2 {
+      print("double-clicked")
+      fflush(stdout)
+    }
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    guard let start = dragStart else { return }
+    dragStart = nil
+    let end = convert(event.locationInWindow, from: nil)
+    let dist = hypot(end.x - start.x, end.y - start.y)
+    if dist >= 10 {
+      print(String(format: "drag=%.0f,%.0f->%.0f,%.0f", start.x, start.y, end.x, end.y))
+      fflush(stdout)
+    }
+  }
+
+  override func keyDown(with event: NSEvent) {
+    print("key=\(event.charactersIgnoringModifiers ?? "") mods=\(event.modifierFlags.rawValue)")
+    fflush(stdout)
+  }
+
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+    if mods.contains(.command) || mods.contains(.control) || mods.contains(.option) {
+      print("hotkey=\(event.charactersIgnoringModifiers ?? "") mods=\(event.modifierFlags.rawValue)")
+      fflush(stdout)
+      return true
+    }
+    return super.performKeyEquivalent(with: event)
+  }
+}
+
 let firstMouse = CommandLine.arguments.contains("--first-mouse")
 var observers: [Any] = []
 if controls {
@@ -76,7 +132,8 @@ if controls {
   name.setAccessibilityTitle("Name")
   let secret = NSSecureTextField(frame: NSRect(x: 20, y: 90, width: 200, height: 24))
   secret.setAccessibilityTitle("Password")
-  for c in [button, name, secret] { v.addSubview(c) }
+  let pad = InteractivePadView(frame: NSRect(x: 20, y: 12, width: 280, height: 68), firstMouse: firstMouse)
+  for c: NSView in [button, name, secret, pad] { v.addSubview(c) }
   // Poll: AX value changes do not send controlTextDidChange, and the poll sees both paths.
   final class Seen: @unchecked Sendable { var name = ""; var secret = "" }
   let seen = Seen()

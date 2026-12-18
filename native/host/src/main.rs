@@ -76,6 +76,7 @@ fn main() {
     let mut auto_cursor = false;
     let mut no_auto_cursor = false;
     let mut encode_helper: Option<String> = None;
+    let mut scroll_helper: Option<String> = None;
     let mut enable_obs = false;
     #[allow(unused_mut, unused_variables)]
     let mut rec = RecordFlags::default();
@@ -227,6 +228,15 @@ fn main() {
                 }
                 encode_helper = a.next();
             }
+            "--scroll-helper" => {
+                if !cfg!(feature = "scroll-capture") {
+                    eprintln!(
+                        "--scroll-helper: group scroll-capture is not compiled into this host"
+                    );
+                    std::process::exit(2);
+                }
+                scroll_helper = a.next();
+            }
             "--enable-obs" => {
                 if !cfg!(feature = "obs") {
                     eprintln!("--enable-obs: group obs is not compiled into this host");
@@ -332,9 +342,9 @@ fn main() {
     let watch_parent = (token_from_fd && !no_parent_watch) || exit_when_parent_dies;
     let provider: std::sync::Arc<dyn monio_native_core::capture::Provider> = if synthetic {
         SyntheticProvider::lab(Duration::from_millis(10))
-    } else if let Some(h) = helper {
+    } else if let Some(ref h) = helper {
         match monio_native_host::helper::HelperProvider::spawn_with(
-            std::path::Path::new(&h),
+            std::path::Path::new(h),
             match (helper_full, helper_jpeg) {
                 (true, true) => &["--full", "--jpeg"],
                 (true, false) => &["--full"],
@@ -483,7 +493,9 @@ fn main() {
                     as std::sync::Arc<dyn CursorProvider>,
             );
             desktop.auto_cursor = !no_auto_cursor;
-        } else if let Some(p) = discover_cursor_helper(input_helper.as_deref()) {
+        } else if let Some(p) =
+            discover_sibling_helper("monio-cursor-helper", input_helper.as_deref())
+        {
             desktop.cursor = Some(
                 std::sync::Arc::new(monio_native_host::cursor::HelperCursor::new(p))
                     as std::sync::Arc<dyn CursorProvider>,
@@ -520,6 +532,22 @@ fn main() {
                 std::sync::Arc::new(SyntheticScrollCapture::with_dimensions(100, 320, 160))
                     as std::sync::Arc<dyn ScrollCaptureProvider>,
             )
+        } else if let Some(p) = &scroll_helper {
+            if !std::path::Path::new(p).is_file() {
+                eprintln!("cannot find scroll helper {p}");
+                std::process::exit(3);
+            }
+            Some(
+                std::sync::Arc::new(monio_native_host::scroll_capture::HelperScrollCapture::new(
+                    p,
+                )) as std::sync::Arc<dyn ScrollCaptureProvider>,
+            )
+        } else if let Some(p) = discover_sibling_helper("monio-scroll-helper", helper.as_deref()) {
+            Some(
+                std::sync::Arc::new(monio_native_host::scroll_capture::HelperScrollCapture::new(
+                    p,
+                )) as std::sync::Arc<dyn ScrollCaptureProvider>,
+            )
         } else {
             None
         };
@@ -538,6 +566,7 @@ fn main() {
         auto_cursor,
         no_auto_cursor,
         &encode_helper,
+        &scroll_helper,
         enable_obs,
     );
     match monio_native_host::start_with(
@@ -600,24 +629,24 @@ fn main() {
     }
 }
 
-#[cfg(feature = "cursor")]
-fn discover_cursor_helper(input_helper: Option<&str>) -> Option<std::path::PathBuf> {
+#[cfg(any(feature = "cursor", feature = "scroll-capture"))]
+fn discover_sibling_helper(name: &str, hint_helper: Option<&str>) -> Option<std::path::PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(p) = input_helper
+    if let Some(p) = hint_helper
         && let Some(dir) = std::path::Path::new(p).parent()
     {
-        candidates.push(dir.join("monio-cursor-helper"));
+        candidates.push(dir.join(name));
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        candidates.push(dir.join("monio-cursor-helper"));
-        candidates.push(dir.join("../Helpers/monio-cursor-helper"));
+        candidates.push(dir.join(name));
+        candidates.push(dir.join(format!("../Helpers/{name}")));
     }
     candidates.into_iter().find(|p| is_executable_file(p))
 }
 
-#[cfg(feature = "cursor")]
+#[cfg(any(feature = "cursor", feature = "scroll-capture"))]
 fn is_executable_file(path: &std::path::Path) -> bool {
     if !path.is_file() {
         return false;

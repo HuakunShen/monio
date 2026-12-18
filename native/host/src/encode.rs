@@ -143,7 +143,12 @@ impl EncoderProvider for HelperEncoder {
     fn start_session(&self, profile: &EncodeProfile) -> Result<Box<dyn EncoderSession>, RpcError> {
         profile.validate()?;
         let helper = self.take_or_spawn("encode.start")?;
-        let args = json!({
+        let window_id = profile
+            .source_window_id
+            .as_deref()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&w| w > 0);
+        let mut args = json!({
             "videoCodec": profile.video_codec.as_str(),
             "audioCodec": profile.audio_codec.map(AudioCodec::as_str),
             "width": profile.width,
@@ -152,6 +157,9 @@ impl EncoderProvider for HelperEncoder {
             "bitrateKbps": profile.bitrate_kbps,
             "keyframeInterval": profile.keyframe_interval,
         });
+        if let Some(wid) = window_id {
+            args["windowId"] = json!(wid);
+        }
         let v = helper.call("start", args, START_TIMEOUT)?;
         let helper_session_id = v
             .get("sessionId")
@@ -165,6 +173,7 @@ impl EncoderProvider for HelperEncoder {
             profile: profile.clone(),
             next_seq: 1,
             video_frames: 0,
+            live: window_id.is_some(),
             stopped: false,
         }))
     }
@@ -180,6 +189,7 @@ struct HelperEncoderSession {
     profile: EncodeProfile,
     next_seq: u64,
     video_frames: u64,
+    live: bool,
     stopped: bool,
 }
 
@@ -196,12 +206,17 @@ impl EncoderSession for HelperEncoderSession {
         if max_packets == 0 {
             return Ok(Vec::new());
         }
+        let cmd = if self.live {
+            "encode_live"
+        } else {
+            "encode_synthetic"
+        };
         let target = max_packets.min(MAX_PULL_PACKETS);
         let mut out = Vec::with_capacity(target);
         while out.len() < target {
             let batch = (target - out.len()).min(HELPER_MAX_BATCH);
             let v = self.helper.call(
-                "encode_synthetic",
+                cmd,
                 json!({
                     "sessionId": self.helper_session_id,
                     "count": batch,
@@ -594,6 +609,17 @@ impl EncodeHost {
         host_id: &str,
         params: &Value,
     ) -> Result<Value, RpcError> {
+        self.start_encoder_for_window(session_id, host_id, params, None)
+    }
+
+    /// Start a new encoder session, optionally bound to a live native `source_window_id`.
+    pub fn start_encoder_for_window(
+        &self,
+        session_id: &str,
+        host_id: &str,
+        params: &Value,
+        source_window_id: Option<String>,
+    ) -> Result<Value, RpcError> {
         const STAGE: &str = "encode.start";
         if self.closed.load(Ordering::SeqCst) {
             return Err(
@@ -619,7 +645,8 @@ impl EncodeHost {
         }
 
         let prov = self.provider(STAGE)?.clone();
-        let profile = parse_profile(params, STAGE)?;
+        let mut profile = parse_profile(params, STAGE)?;
+        profile.source_window_id = source_window_id;
         profile.validate_at(STAGE)?;
 
         // Reserve a concurrency slot before calling the provider without holding the mutex across I/O.
@@ -1032,6 +1059,7 @@ fn parse_profile(params: &Value, stage: &str) -> Result<EncodeProfile, RpcError>
         fps: parse_u32_field(src, "fps", d.fps, stage)?,
         bitrate_kbps: parse_u32_field(src, "bitrateKbps", d.bitrate_kbps, stage)?,
         keyframe_interval: parse_u32_field(src, "keyframeInterval", d.keyframe_interval, stage)?,
+        source_window_id: None,
     })
 }
 
