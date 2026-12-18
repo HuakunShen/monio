@@ -38,7 +38,13 @@ run_profile() { # $1 = profile name, $2 = feature list ("" = default), $3.. = pa
 run_profile default "" --workspace
 run_profile feat "$FEAT" -p monio-native-core -p monio-native-host -p monio-native-client
 
-post_hosts=$(pgrep -x monio-host || true)
+# Only ORPHANS (parent pid 1) that were not there before count as leaks: hosts that another session or lane
+# started in the meantime have live parents. Allow a few seconds for a clean shutdown first.
+sleep 5
+post_hosts=""
+for p in $(pgrep -x monio-host || true); do
+  [ "$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')" = "1" ] && post_hosts="$post_hosts $p"
+done
 leaked=""
 for p in $post_hosts; do case " $pre_hosts " in *" $p "*) ;; *) leaked="$leaked $p";; esac; done
 if [ -n "$leaked" ]; then echo "FAIL: leaked monio-host pids:$leaked"; fail=1; else echo "ok: no leaked monio-host"; fi
