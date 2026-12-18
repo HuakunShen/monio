@@ -761,6 +761,7 @@ dependencies = [
  "monio",
  "monio-native-client",
  "monio-native-core",
+ "monio-native-obs",
  "monio-record-manifest",
  "rmcp",
  "serde",
@@ -769,6 +770,13 @@ dependencies = [
  "thiserror",
  "tokio",
  "windows",
+]
+
+[[package]]
+name = "monio-native-obs"
+version = "0.0.1"
+dependencies = [
+ "getrandom 0.3.4",
 ]
 
 [[package]]
