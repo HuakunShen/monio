@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-const p = spawn("/Volumes/Portable2TB/build/monio-swift/debug/monio-obs-demo", ["--seconds","14"]);
+const p = spawn(`${process.env.MONIO_BUILD_DIR ?? "/Volumes/Portable2TB/build"}/monio-swift/debug/monio-obs-demo`, ["--seconds","14"]);
 const url = await new Promise(r => p.stdout.once("data", d => r(String(d).trim())));
 const u = new URL(url), tok = u.hash.slice(1);
 const ws = new WebSocket(`ws://127.0.0.1:${u.port}/ws`, ["monio."+tok]); ws.binaryType="arraybuffer";

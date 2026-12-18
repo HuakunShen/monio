@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Build the Monio Sample App bundle (pick sources, preview, publish to OBS).
-# Output: ${OUT:-/Volumes/Portable2TB/build/MonioSample.app}, ad-hoc signed unless SIGN_ID is set.
+# Output: ${OUT:-${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/MonioSample.app}, ad-hoc signed unless SIGN_ID is set.
 # Camera/microphone/screen usage strings are required: touching those devices without them kills the process.
 # A stable SIGN_ID keeps TCC grants across rebuilds; ad-hoc changes the cdhash every build.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-OUT="${OUT:-/Volumes/Portable2TB/build/MonioSample.app}"
+OUT="${OUT:-${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/MonioSample.app}"
 case "$OUT" in *.app) ;; *) echo "OUT must end in .app"; exit 2;; esac
-SB=/Volumes/Portable2TB/build/monio-swift
+SB=${MONIO_BUILD_DIR:-/Volumes/Portable2TB/build}/monio-swift
 (cd "$ROOT/swift" && swift build --scratch-path "$SB" --product monio-sample-app 2>&1 | tail -1)
 rm -rf "$OUT"; mkdir -p "$OUT/Contents/MacOS"
 cp "$SB/debug/monio-sample-app" "$OUT/Contents/MacOS/monio-sample-app"

@@ -17,7 +17,7 @@ let r = s.stop(reason: "requested")                // idempotent. manifest.json 
 - `MovieWriter` / `AudioFileWriter` can be used alone. Backpressure never blocks the producer: a buffer is dropped and counted when the input is not ready.
 - No frames: `.failed`, no `.partial` and no `.rec` left behind. An existing `.rec` is never overwritten (state `.failed`, footage kept in `.partial`).
 - A killed process leaves `<id>.partial` with fragmented files; see `FRAGMENT-RESULTS.md` (fragmented mp4/m4a survive SIGKILL, default ones do not). `PartialInspector.inspect(url)` reads what survived.
-- Manifest: `ManifestCodec.decode/encode` (tolerant decode; unknown enum values become `.other`; higher major refused). Shared JSON vectors: `Tests/MonioRecordManifestTests/Fixtures/`.
+- Manifest: `ManifestCodec.decode/encode` (tolerant decode; unknown enum values become `.other`; higher major refused). Shared JSON vectors: `swift/Tests/MonioRecordManifestTests/Fixtures/` (repo-relative).
 - Design references (behaviour only, code written fresh, decision D1): Xross `MovieRecorder.swift`, `AudioTrackWriter.swift`, `RecordingClock.swift`.
 
 REAL: AVAssetWriter H.264/AAC encoding of synthetic frames, atomic finalize, SIGKILL recovery matrix (this Mac, arm64).
