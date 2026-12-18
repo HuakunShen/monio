@@ -55,6 +55,30 @@ pub struct Server {
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BatchStep {
+    /// RPC method name, e.g. `window.list`
+    method: String,
+    /// that method's params object (default {})
+    #[serde(default)]
+    params: Option<serde_json::Value>,
+}
+
+/// Arguments of `monio_batch`. Closed set.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BatchArgs {
+    /// steps run in order; each is checked exactly like the same call made alone (host ceiling 32, more is refused)
+    steps: Vec<BatchStep>,
+    /// stop at the first failed step (default true)
+    #[serde(default)]
+    stop_on_error: Option<bool>,
+    /// refuse more steps than this (host ceiling 32)
+    #[serde(default)]
+    max_steps: Option<u64>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ReadFrameArgs {
     /// target id from monio_list_targets
     target: String,
@@ -134,7 +158,6 @@ impl Inner {
 
     /// Record and trajectory calls. Only a broken connection is dropped: a refused call (an RPC error) keeps the
     /// session, because closing the session ends the owner's recording or trajectory (host lifecycle rule).
-    #[cfg(any(feature = "record", feature = "trajectory"))]
     fn with_session<T>(
         &self,
         f: impl FnOnce(&mut Client) -> Result<T, ClientError>,
@@ -239,6 +262,31 @@ impl Server {
             )]),
             Err(e) => err_result(e),
         })
+    }
+
+    #[tool(
+        description = "Run several host RPC calls in order in one round trip (group batch). Each step is authorised exactly like the same call made alone with this session's grants: a step the session lacks the grant for fails that step, a batch cannot contain a batch, and an expired token fails only its step. Returns per-step ok/result or error and stoppedAt."
+    )]
+    async fn monio_batch(
+        &self,
+        Parameters(a): Parameters<BatchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let steps: Vec<serde_json::Value> = a
+            .steps
+            .into_iter()
+            .map(|s| serde_json::json!({"method": s.method, "params": s.params.unwrap_or_else(|| serde_json::json!({}))}))
+            .collect();
+        let mut p = serde_json::json!({"steps": steps});
+        if let Some(v) = a.stop_on_error {
+            p["stopOnError"] = v.into();
+        }
+        if let Some(v) = a.max_steps {
+            p["maxSteps"] = v.into();
+        }
+        session_tool(self.inner.clone(), "monio_batch", move |c| {
+            c.call("batch.run", p)
+        })
+        .await
     }
 
     #[tool(description = "Read one current frame of an approved window. Returns an image.")]
@@ -509,7 +557,6 @@ impl Server {
 
 /// A host refusal of a record or trajectory tool: `{tool, code, reason}` from the typed RPC error (wire strings, e.g.
 /// `notAuthorized` + `notGranted`). A transport failure has no host code and is reported as `internal` + `transport`.
-#[cfg(any(feature = "record", feature = "trajectory"))]
 fn typed_err(tool: &str, e: ClientError) -> CallToolResult {
     let (code, reason) = match e {
         ClientError::Rpc(r) => (serde_json::json!(r.code), r.reason),
@@ -519,7 +566,6 @@ fn typed_err(tool: &str, e: ClientError) -> CallToolResult {
 }
 
 /// One record or trajectory call on the session: the host's JSON as text, or a typed refusal (see `typed_err`).
-#[cfg(any(feature = "record", feature = "trajectory"))]
 async fn session_tool(
     inner: Arc<Inner>,
     tool: &'static str,
@@ -868,6 +914,8 @@ const BASE_TOOLS: &[ToolEntry] = &[
     ("monio_describe", "core", &[], true),
     ("monio_list_targets", "screen", &[], true),
     ("monio_read_frame", "screen", &["screen.read"], true),
+    // G11: owns no capability (each step is checked as the same call made alone); off unless named in `--tools`.
+    ("monio_batch", "batch", &[], false),
 ];
 #[cfg(feature = "window")]
 const WINDOW_TOOLS: &[ToolEntry] = &[("monio_list_windows", "window", &["window.list"], true)];
@@ -972,6 +1020,7 @@ fn on_by_default(t: &ToolEntry) -> bool {
 pub const COMPILED_GROUPS: &[&str] = &[
     "core",
     "screen",
+    "batch",
     #[cfg(feature = "window")]
     "window",
     #[cfg(feature = "ui-tree")]

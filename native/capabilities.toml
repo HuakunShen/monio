@@ -110,6 +110,15 @@ rpc_methods = ["display.list", "display.pick", "display.capture"]
 mcp_tools = ["monio_list_displays", "monio_screenshot_display"]
 risk = "read"
 
+# batch (G11): `batch.run` runs several RPC calls in order. Always compiled and owns NO capability: each step goes
+# through the same dispatch, grant check, approver and token validation as the same call made alone, so a batch can
+# never do what its session could not do call by call. The MCP tool `monio_batch` is off unless named in `--tools`.
+[group.batch]
+capabilities = []
+rpc_methods = ["batch.run"]
+mcp_tools = ["monio_batch"]
+risk = "none"
+
 [group.obs]
 capabilities = []
 risk = "export"

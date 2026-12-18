@@ -46,6 +46,9 @@ UI, input and coordinates
 - [R. Coordinates: picker `--auto-select` and display regions](#r-coordinates-picker---auto-select-and-display-regions)
 - [S. Input hook: `policyMissing`, escape chord, `secureInputActive`](#s-input-hook-policymissing-escape-chord-secureinputactive)
 
+Batching
+- [U. `batch.run` refused or a step failed: `tooManySteps`, `nestedBatch`, `notBatchable`, `batchResultTooLarge`](#u-batchrun-refused-or-a-step-failed)
+
 Contributors
 - [T. Host tests fail spuriously (build-order pitfall)](#t-host-tests-fail-spuriously-build-order-pitfall)
 
@@ -328,6 +331,14 @@ Each denied capability has one reason. The reason tells you who must act.
 - **Marker.** None.
 
 ---
+
+## U. `batch.run` refused or a step failed
+
+- **Symptom.** `batch.run` (or MCP `monio_batch`, CLI `monio batch FILE`) fails as a whole with `resourceLimit` + `tooManySteps` or `badRequest`, or one step reports `nestedBatch`, `notBatchable`, `batchResultTooLarge`, or the same error the call gives alone (for example `notAuthorized` / `notGranted`).
+- **Cause.** The host ceiling is 32 steps (a lower `maxSteps` only narrows it). A batch cannot contain a batch, nor `host.hello`, `host.challenge` or `session.stop`. Results over 64 KiB end the batch. A step is authorised exactly as a single call with the session's own grants; a batch never adds a grant, and over MCP the session only holds the grants of the tools named in `--tools`.
+- **Confirm.** Read-only: `monio --runtime-dir <runtime-dir> batch <file.json>` with a file of only `host.health` steps, and check `host.describe` lists `batch.run` in `methods`. The first failing step's `error.reason` names the cause.
+- **Fix.** Split the batch, remove nested batches, or fix the grant the failing step names (see C). Do not expect a batch to work around a refusal.
+- **Marker.** None.
 
 ## What is REAL and what is SIMULATED today
 

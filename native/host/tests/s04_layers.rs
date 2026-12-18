@@ -30,6 +30,8 @@ const ROWS: &[(&str, Option<&str>)] = &[
     ("input-hook", None),
     ("input-inject", None),
     ("display", Some("display.list")),
+    // G11: no capability, so no grant layer to probe; `batch.rs` covers it (every step re-enters the single-call path).
+    ("batch", None),
     ("obs", None),
     ("cursor", None),
     ("mcp", None),
@@ -39,7 +41,7 @@ const ROWS: &[(&str, Option<&str>)] = &[
 /// A group with no rule panics, so a new registry group cannot pass through unchecked.
 fn compiled(id: &str) -> bool {
     match id {
-        "core" | "screen" | "ui-act" => true,
+        "core" | "screen" | "ui-act" | "batch" => true,
         "audio-system" => cfg!(feature = "audio"),
         "window" => cfg!(feature = "window"),
         "ui-tree" => cfg!(feature = "ui-tree"),
@@ -254,10 +256,10 @@ fn mcp_tool_list_is_the_compiled_default_set_plus_what_is_named() {
     }
     let cli = monio_cli();
     let h = host_all_granted();
-    // Tools that are compiled but off until named: the acting ones, and (G7) the display screenshot tools.
+    // Tools that are compiled but off until named: the acting ones, and (G7) the display screenshot tools and (G11) `monio_batch`.
     let acting: Vec<&str> = GROUPS
         .iter()
-        .filter(|g| matches!(g.id, "input-control" | "display"))
+        .filter(|g| matches!(g.id, "input-control" | "display" | "batch"))
         .flat_map(|g| g.mcp_tools.iter().copied())
         .collect();
     // Default launch: every compiled tool except the acting (input-control) tools, which need a name in --tools.
