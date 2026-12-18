@@ -178,6 +178,10 @@ impl DisplayHost {
             })
     }
 
+    pub fn is_approved_display(&self, session: &str, id: &str) -> bool {
+        self.is_approved(session, id)
+    }
+
     fn is_approved(&self, session: &str, id: &str) -> bool {
         self.approved
             .lock()

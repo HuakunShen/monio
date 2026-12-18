@@ -278,6 +278,8 @@ fn main() {
             | "--record-max-seconds"
             | "--record-max-bytes"
             | "--record-min-free-bytes"
+            | "--record-max-concurrent"
+            | "--record-source"
             | "--record-indicator" => {
                 if !cfg!(feature = "record") {
                     eprintln!("{x}: group record is not compiled into this host");
@@ -717,6 +719,7 @@ fn main() {
     feature = "window",
     feature = "cursor",
     feature = "annotation",
+    feature = "record",
     feature = "scroll-capture"
 ))]
 fn discover_sibling_helper(name: &str, hint_helper: Option<&str>) -> Option<std::path::PathBuf> {
@@ -739,6 +742,7 @@ fn discover_sibling_helper(name: &str, hint_helper: Option<&str>) -> Option<std:
     feature = "window",
     feature = "cursor",
     feature = "annotation",
+    feature = "record",
     feature = "scroll-capture"
 ))]
 fn is_executable_file(path: &std::path::Path) -> bool {
@@ -764,10 +768,12 @@ fn is_executable_file(path: &std::path::Path) -> bool {
 struct RecordFlags {
     provider: Option<String>,
     helper: Option<String>,
+    source: Option<String>,
     dir: Option<String>,
     max_seconds: Option<u64>,
     max_bytes: Option<u64>,
     min_free: Option<u64>,
+    max_concurrent: Option<u32>,
     indicator: Option<String>,
 }
 
@@ -789,10 +795,27 @@ impl RecordFlags {
             }
         };
         match flag {
-            "--record-provider" if v == "synthetic" => self.provider = Some(v),
+            "--record-provider" if v == "synthetic" || v == "real" => self.provider = Some(v),
             "--record-provider" => {
-                eprintln!("--record-provider: only `synthetic` (SIMULATED) exists in this build");
+                eprintln!("--record-provider: expected `synthetic` or `real`");
                 std::process::exit(2);
+            }
+            "--record-source"
+                if matches!(v.as_str(), "synthetic" | "screen" | "window" | "auto") =>
+            {
+                self.source = Some(v)
+            }
+            "--record-source" => {
+                eprintln!("--record-source: expected synthetic|screen|window|auto");
+                std::process::exit(2);
+            }
+            "--record-max-concurrent" => {
+                let n = num(&v);
+                if !(1..=2).contains(&n) {
+                    eprintln!("--record-max-concurrent must be 1 or 2");
+                    std::process::exit(2);
+                }
+                self.max_concurrent = Some(n as u32);
             }
             "--record-helper" if v.starts_with('/') => self.helper = Some(v),
             "--record-helper" => {
@@ -840,45 +863,95 @@ impl RecordFlags {
         if let Some(n) = self.min_free {
             limits.min_free_bytes = n;
         }
+        if let Some(n) = self.max_concurrent {
+            limits.max_concurrent = n;
+        }
         let clock = Arc::new(SystemClock);
-        let synthetic = self.provider.is_some();
-        if synthetic && self.helper.is_some() {
-            eprintln!("--record-helper and --record-provider are exclusive");
+        let synthetic_mode = self.provider.as_deref() == Some("synthetic");
+        let real_mode = self.provider.as_deref() == Some("real");
+        if synthetic_mode && self.helper.is_some() {
+            eprintln!("--record-helper and --record-provider synthetic are exclusive");
             std::process::exit(2);
         }
-        if let Some(h) = &self.helper
+        let resolved_helper = self.helper.clone().or_else(|| {
+            real_mode.then(|| {
+                discover_sibling_helper("monio-record-helper", None)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| {
+                        eprintln!(
+                            "--record-provider real requested but monio-record-helper not found"
+                        );
+                        std::process::exit(3);
+                    })
+            })
+        });
+        if let Some(h) = &resolved_helper
             && !std::path::Path::new(h).is_file()
         {
             eprintln!("cannot find record helper {h}");
             std::process::exit(3);
         }
-        let helper = self.helper.clone();
+        let use_v2_worker = real_mode || limits.max_concurrent > 1;
+        let source_name = self.source.clone().unwrap_or_else(|| {
+            if real_mode {
+                "auto".into()
+            } else {
+                "synthetic".into()
+            }
+        });
+        let (provider, backend, provider_name, simulated) = if let Some(h) = resolved_helper {
+            if use_v2_worker {
+                let is_sim = source_name == "synthetic";
+                let wb = Arc::new(
+                    monio_native_host::record_helper::WorkerRecordBackend::new(
+                        h,
+                        limits.max_concurrent,
+                    )
+                    .with_source(source_name),
+                );
+                (
+                    None,
+                    Some(wb as Arc<dyn monio_native_core::record::ConcurrentRecordBackend>),
+                    if is_sim {
+                        "helper-v2-synthetic"
+                    } else {
+                        "screencapturekit"
+                    },
+                    is_sim,
+                )
+            } else {
+                (
+                    Some(
+                        Arc::new(Mutex::new(monio_native_host::HelperRecorder::new(h)))
+                            as monio_native_host::SharedRecorder,
+                    ),
+                    None,
+                    "helper-synthetic",
+                    true,
+                )
+            }
+        } else if synthetic_mode {
+            (
+                Some(Arc::new(Mutex::new(SyntheticRecorder::new(clock.clone())))
+                    as monio_native_host::SharedRecorder),
+                None,
+                "synthetic",
+                true,
+            )
+        } else {
+            (None, None, "none", false)
+        };
         monio_native_host::RecordConfig {
             dir: self.dir.map(std::path::PathBuf::from),
             limits,
             indicator: self.indicator.map(|_| {
                 Arc::new(|e| eprintln!("monio-host record-indicator {e:?}")) as IndicatorHook
             }),
-            provider: if let Some(h) = helper {
-                // REAL helper process, spawned lazily at record.start; its sources are SYNTHETIC until slice R5.
-                Some(
-                    Arc::new(Mutex::new(monio_native_host::HelperRecorder::new(h)))
-                        as monio_native_host::SharedRecorder,
-                )
-            } else {
-                synthetic.then(|| {
-                    Arc::new(Mutex::new(SyntheticRecorder::new(clock.clone())))
-                        as monio_native_host::SharedRecorder
-                })
-            },
-            provider_name: if self.helper.is_some() {
-                "helper-synthetic"
-            } else if synthetic {
-                "synthetic"
-            } else {
-                "none"
-            },
-            simulated: synthetic || self.helper.is_some(),
+            detailed_indicator: None,
+            provider,
+            backend,
+            provider_name,
+            simulated,
             clock,
         }
     }

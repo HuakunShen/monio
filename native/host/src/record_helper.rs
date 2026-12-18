@@ -16,14 +16,15 @@
 //!
 //! SOURCES in this slice are SYNTHETIC (frames and tone made by the helper). `--source screen|window` is slice R5.
 use monio_native_core::record::{
-    RecordError, RecordOutcome, RecordReason, RecordSpec, RecordState, RecorderHandle,
-    RecorderProvider, final_dir, partial_dir,
+    ConcurrentRecordBackend, RecordError, RecordJobHandle, RecordOutcome, RecordReason, RecordSpec,
+    RecordState, RecorderHandle, RecorderProvider, final_dir, partial_dir,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -415,7 +416,10 @@ impl RecorderProvider for HelperRecorder {
             .to_str()
             .ok_or(RecordError::InsecureDir("notUtf8"))?
             .to_string();
-        let id = random_id()?;
+        let id = match spec.recording_id.clone() {
+            Some(id) => id,
+            None => random_id()?,
+        };
         let mut a = Active::spawn(
             &self.path,
             self.source,
@@ -545,6 +549,491 @@ impl RecorderProvider for HelperRecorder {
     }
 }
 
+struct WorkerJobStatus {
+    state: RecordState,
+    term: Option<Term>,
+    last_seq: u64,
+}
+
+struct WorkerConn {
+    child: Mutex<Option<Child>>,
+    stdin: Mutex<Option<ChildStdin>>,
+    replies: Arc<(Mutex<HashMap<u64, Value>>, Condvar)>,
+    jobs: Arc<Mutex<HashMap<String, WorkerJobStatus>>>,
+    dead: Arc<std::sync::atomic::AtomicBool>,
+    next_cmd: AtomicU64,
+    dir: PathBuf,
+    timeouts: Timeouts,
+}
+
+impl WorkerConn {
+    fn launch(
+        path: &Path,
+        dir: &Path,
+        source: &str,
+        timeouts: Timeouts,
+    ) -> Result<Arc<Self>, RecordError> {
+        let mut attempt = 0;
+        let mut child = loop {
+            match Command::new(path)
+                .args(["--worker-v2", "--source", source, "--recordings-dir"])
+                .arg(dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+            {
+                Ok(c) => break c,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 20 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => return Err(RecordError::SourceFailed),
+            }
+        };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(RecordError::SourceFailed);
+        };
+        let replies = Arc::new((Mutex::new(HashMap::new()), Condvar::new()));
+        let jobs: Arc<Mutex<HashMap<String, WorkerJobStatus>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (r2, j2, d2) = (replies.clone(), jobs.clone(), dead.clone());
+        std::thread::spawn(move || Self::reader_loop(stdout, r2, j2, d2));
+
+        let conn = Arc::new(Self {
+            child: Mutex::new(Some(child)),
+            stdin: Mutex::new(Some(stdin)),
+            replies,
+            jobs,
+            dead,
+            next_cmd: AtomicU64::new(1),
+            dir: dir.to_path_buf(),
+            timeouts,
+        });
+        let hello = conn
+            .send_rpc("hello", json!({}), timeouts.reply)
+            .map_err(|_| RecordError::Unsupported)?;
+        let ok_v2 = hello
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("record.worker.v2")));
+        if !ok_v2 {
+            conn.kill_now();
+            return Err(RecordError::Unsupported);
+        }
+        Ok(conn)
+    }
+
+    fn reader_loop(
+        stdout: std::process::ChildStdout,
+        replies: Arc<(Mutex<HashMap<u64, Value>>, Condvar)>,
+        jobs: Arc<Mutex<HashMap<String, WorkerJobStatus>>>,
+        dead: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let mut br = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match br.by_ref().take(MAX_LINE as u64).read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if !line.ends_with('\n') {
+                break;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                break;
+            };
+            if v.get("event").and_then(Value::as_str) == Some("state") {
+                if let Some(rid) = v.get("recordingId").and_then(Value::as_str)
+                    && let Some(st) = v.get("state").and_then(Value::as_str).and_then(parse_state)
+                {
+                    let seq = v.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                    let mut jm = lock(&jobs);
+                    if let Some(entry) = jm.get_mut(rid)
+                        && !entry.state.is_terminal()
+                        && seq >= entry.last_seq
+                    {
+                        entry.last_seq = seq;
+                        entry.state = st;
+                        if st.is_terminal() {
+                            entry.term = Some(Term {
+                                state: st,
+                                reason: v
+                                    .get("reason")
+                                    .and_then(Value::as_str)
+                                    .and_then(parse_reason),
+                                duration_ms: v
+                                    .get("durationMs")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(id) = v.get("id").and_then(Value::as_u64) {
+                let (m, cv) = &*replies;
+                let mut g = lock(m);
+                if g.len() < 128 {
+                    g.insert(id, v);
+                }
+                cv.notify_all();
+            }
+        }
+        dead.store(true, Ordering::SeqCst);
+        {
+            let mut jm = lock(&jobs);
+            for entry in jm.values_mut() {
+                if !entry.state.is_terminal() {
+                    entry.state = RecordState::Failed;
+                    entry.term.get_or_insert(Term {
+                        state: RecordState::Failed,
+                        reason: Some(RecordReason::Crash),
+                        duration_ms: 0,
+                    });
+                }
+            }
+        }
+        replies.1.notify_all();
+    }
+
+    fn kill_now(&self) {
+        *lock(&self.stdin) = None;
+        if let Some(mut c) = lock(&self.child).take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.dead.store(true, Ordering::SeqCst);
+        self.replies.1.notify_all();
+    }
+
+    fn send_rpc(&self, cmd: &str, mut body: Value, timeout: Duration) -> Result<Value, CallFail> {
+        if self.dead.load(Ordering::SeqCst) {
+            return Err(CallFail::Gone);
+        }
+        let id = self.next_cmd.fetch_add(1, Ordering::Relaxed);
+        body["id"] = json!(id);
+        body["cmd"] = json!(cmd);
+        let mut line = serde_json::to_vec(&body).unwrap_or_default();
+        line.push(b'\n');
+        // Hold write lock ONLY to write one complete command line; never across reply waits!
+        let sent = {
+            let mut s = lock(&self.stdin);
+            s.as_mut()
+                .is_some_and(|w| w.write_all(&line).is_ok() && w.flush().is_ok())
+        };
+        if !sent {
+            self.kill_now();
+            return Err(CallFail::Gone);
+        }
+        let deadline = Instant::now() + timeout;
+        let (m, cv) = &*self.replies;
+        let mut g = lock(m);
+        let v = loop {
+            if let Some(v) = g.remove(&id) {
+                break v;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.dead.load(Ordering::SeqCst) {
+                return Err(CallFail::Gone);
+            }
+            g = cv
+                .wait_timeout(g, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        };
+        drop(g);
+        match v.get("error").and_then(Value::as_str) {
+            Some(e) => Err(CallFail::Refused(e.to_string())),
+            None => Ok(v),
+        }
+    }
+}
+
+impl Drop for WorkerConn {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+struct WorkerJobHandle {
+    conn: Arc<WorkerConn>,
+    id: String,
+    partial: PathBuf,
+    fin: PathBuf,
+    outcome: Mutex<Option<RecordOutcome>>,
+}
+
+impl WorkerJobHandle {
+    fn outcome_from(&self, t: Term) -> RecordOutcome {
+        RecordOutcome {
+            id: self.id.clone(),
+            state: t.state,
+            reason: t.reason,
+            duration_ms: t.duration_ms,
+            dir: if t.state == RecordState::Done {
+                self.fin.clone()
+            } else {
+                self.partial.clone()
+            },
+        }
+    }
+}
+
+impl RecordJobHandle for WorkerJobHandle {
+    fn pause(&self) -> Result<(), RecordError> {
+        let st = self.state();
+        if st != RecordState::Recording {
+            return Err(wrong(st, "pause"));
+        }
+        self.conn
+            .send_rpc(
+                "pause",
+                json!({"recordingId": self.id}),
+                self.conn.timeouts.reply,
+            )
+            .map(|_| ())
+            .map_err(|e| match e {
+                CallFail::Gone => RecordError::SourceFailed,
+                CallFail::Refused(c) => refusal(&c, st, "pause"),
+            })
+    }
+
+    fn resume(&self) -> Result<(), RecordError> {
+        let st = self.state();
+        if st != RecordState::Paused {
+            return Err(wrong(st, "resume"));
+        }
+        self.conn
+            .send_rpc(
+                "resume",
+                json!({"recordingId": self.id}),
+                self.conn.timeouts.reply,
+            )
+            .map(|_| ())
+            .map_err(|e| match e {
+                CallFail::Gone => RecordError::SourceFailed,
+                CallFail::Refused(c) => refusal(&c, st, "resume"),
+            })
+    }
+
+    fn stop(&self) -> Result<RecordOutcome, RecordError> {
+        if let Some(o) = &*lock(&self.outcome) {
+            return Ok(o.clone());
+        }
+        let ended = {
+            let jm = lock(&self.conn.jobs);
+            jm.get(&self.id).and_then(|e| e.term)
+        };
+        let term = match ended {
+            Some(t) => t,
+            None => match self.conn.send_rpc(
+                "stop",
+                json!({"recordingId": self.id}),
+                self.conn.timeouts.finalize,
+            ) {
+                Ok(v) => Term {
+                    state: v
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .and_then(parse_state)
+                        .filter(|s| s.is_terminal())
+                        .unwrap_or(RecordState::Failed),
+                    reason: v
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .and_then(parse_reason),
+                    duration_ms: v.get("durationMs").and_then(Value::as_u64).unwrap_or(0),
+                },
+                Err(CallFail::Gone) => {
+                    let t = lock(&self.conn.jobs)
+                        .get(&self.id)
+                        .and_then(|e| e.term)
+                        .unwrap_or(Term {
+                            state: RecordState::Failed,
+                            reason: Some(RecordReason::Crash),
+                            duration_ms: 0,
+                        });
+                    let o = self.outcome_from(t);
+                    *lock(&self.outcome) = Some(o.clone());
+                    return Err(RecordError::FinalizeFailed);
+                }
+                Err(CallFail::Refused(c)) => return Err(refusal(&c, self.state(), "stop")),
+            },
+        };
+        let o = self.outcome_from(term);
+        {
+            let mut jm = lock(&self.conn.jobs);
+            if let Some(entry) = jm.get_mut(&self.id) {
+                entry.state = o.state;
+                entry.term = Some(term);
+            }
+        }
+        *lock(&self.outcome) = Some(o.clone());
+        Ok(o)
+    }
+
+    fn state(&self) -> RecordState {
+        let jm = lock(&self.conn.jobs);
+        jm.get(&self.id)
+            .map(|e| e.term.map(|t| t.state).unwrap_or(e.state))
+            .unwrap_or(RecordState::Idle)
+    }
+}
+
+/// Reusable multi-job `monio-record-helper --worker-v2` backend (R3-R5).
+/// One worker process handles concurrent recordings sharing `SourcePool`; never spawns until `begin`.
+pub struct WorkerRecordBackend {
+    path: PathBuf,
+    source: String,
+    max_concurrent: u32,
+    timeouts: Timeouts,
+    conn: Mutex<Option<Arc<WorkerConn>>>,
+}
+
+impl WorkerRecordBackend {
+    pub fn new(path: impl Into<PathBuf>, max_concurrent: u32) -> Self {
+        Self {
+            path: path.into(),
+            source: "auto".into(),
+            max_concurrent: max_concurrent.max(1),
+            timeouts: Timeouts::default(),
+            conn: Mutex::new(None),
+        }
+    }
+
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = source.into();
+        self
+    }
+
+    pub fn with_timeouts(mut self, t: Timeouts) -> Self {
+        self.timeouts = t;
+        self
+    }
+
+    fn ensure_worker(&self, dir: &Path) -> Result<Arc<WorkerConn>, RecordError> {
+        let mut g = lock(&self.conn);
+        if let Some(existing) = g.as_ref()
+            && !existing.dead.load(Ordering::SeqCst)
+            && existing.dir == dir
+        {
+            return Ok(existing.clone());
+        }
+        // Only spawn a fresh reusable worker when none is alive or after crash.
+        let src_flag = match self.source.as_str() {
+            "synthetic" => "synthetic",
+            "screen" => "screen",
+            _ => "window",
+        };
+        let fresh = WorkerConn::launch(&self.path, dir, src_flag, self.timeouts)?;
+        *g = Some(fresh.clone());
+        Ok(fresh)
+    }
+}
+
+impl ConcurrentRecordBackend for WorkerRecordBackend {
+    fn max_concurrency(&self) -> u32 {
+        self.max_concurrent
+    }
+
+    fn begin(
+        &self,
+        spec: RecordSpec,
+    ) -> Result<(String, PathBuf, Arc<dyn RecordJobHandle>), RecordError> {
+        let dir = spec
+            .output_dir
+            .to_str()
+            .ok_or(RecordError::InsecureDir("notUtf8"))?
+            .to_string();
+        let id = match spec.recording_id.clone() {
+            Some(id) => id,
+            None => random_id()?,
+        };
+        let conn = self.ensure_worker(&spec.output_dir)?;
+        {
+            let mut jm = lock(&conn.jobs);
+            jm.insert(
+                id.clone(),
+                WorkerJobStatus {
+                    state: RecordState::Starting,
+                    term: None,
+                    last_seq: 0,
+                },
+            );
+        }
+        let job_source = if self.source == "synthetic" {
+            "synthetic"
+        } else if !spec.video {
+            "window" // SCK/mic audio source in v2 worker ignores video target when video==false
+        } else if spec.target_kind == "display" {
+            "screen"
+        } else {
+            "window"
+        };
+        let mut body = json!({
+            "recordingId": id,
+            "spec": {
+                "recordingId": id,
+                "dir": dir,
+                "source": job_source,
+                "video": spec.video,
+                "systemAudio": spec.system_audio,
+                "mic": spec.mic,
+                "maxDurationS": spec.limits.max_duration_s,
+                "maxBytes": spec.limits.max_bytes
+            }
+        });
+        if spec.video && !spec.target_id.is_empty() {
+            let id_v = spec
+                .target_id
+                .parse::<u64>()
+                .map_or_else(|_| json!(spec.target_id), |n| json!(n));
+            body["spec"]["target"] = json!({"kind": spec.target_kind, "id": id_v});
+        }
+        match conn.send_rpc("start", body, conn.timeouts.start) {
+            Ok(v) => {
+                if let Some(st) = v
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .and_then(parse_state)
+                    .filter(|s| !s.is_terminal())
+                {
+                    let mut jm = lock(&conn.jobs);
+                    if let Some(e) = jm.get_mut(&id)
+                        && e.state == RecordState::Starting
+                    {
+                        e.state = st;
+                    }
+                }
+                let partial = partial_dir(&spec.output_dir, &id);
+                let fin = final_dir(&spec.output_dir, &id);
+                let handle: Arc<dyn RecordJobHandle> = Arc::new(WorkerJobHandle {
+                    conn,
+                    id: id.clone(),
+                    partial: partial.clone(),
+                    fin,
+                    outcome: Mutex::new(None),
+                });
+                Ok((id, partial, handle))
+            }
+            Err(CallFail::Gone) => {
+                lock(&conn.jobs).remove(&id);
+                Err(RecordError::SourceFailed)
+            }
+            Err(CallFail::Refused(code)) => {
+                lock(&conn.jobs).remove(&id);
+                Err(refusal(&code, RecordState::Idle, "start"))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,6 +1084,7 @@ mod tests {
 
     fn spec(dir: &Path) -> RecordSpec {
         RecordSpec {
+            recording_id: None,
             target_id: String::new(),
             target_kind: String::new(),
             video: true,

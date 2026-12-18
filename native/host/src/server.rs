@@ -2434,7 +2434,41 @@ fn dispatch(
         #[cfg(feature = "record")]
         "record.start" => {
             let s = need_session(session)?;
-            let resolve = |t: &str| -> Result<String, RpcError> {
+            let resolve = |t: &str| -> Result<(String, &'static str), RpcError> {
+                if let Some(did) = t.strip_prefix("display:") {
+                    #[cfg(feature = "display")]
+                    {
+                        if !s.caps.contains("screen.display.read") {
+                            return Err(RpcError::new(
+                                ErrorCode::NotAuthorized,
+                                "record.start",
+                                "capability screen.display.read was not granted to this session",
+                            )
+                            .reason("notGranted")
+                            .next("session.open"));
+                        }
+                        if !sh.display.is_approved_display(&s.id, did) {
+                            return Err(RpcError::new(
+                                ErrorCode::NotAuthorized,
+                                "record.start",
+                                "display not approved for this session",
+                            )
+                            .reason("displayNotApproved")
+                            .next("display.pick"));
+                        }
+                        return Ok((did.to_string(), "display"));
+                    }
+                    #[cfg(not(feature = "display"))]
+                    {
+                        let _ = did;
+                        return Err(RpcError::new(
+                            ErrorCode::Unsupported,
+                            "record.start",
+                            "display targets require display feature",
+                        )
+                        .reason("notCompiledIn"));
+                    }
+                }
                 let r = TargetRef(t.into());
                 if !s.approved.lock().unwrap().contains(&r) {
                     return Err(RpcError::new(
@@ -2445,7 +2479,7 @@ fn dispatch(
                     .reason("targetNotApproved")
                     .next("targets.pick"));
                 }
-                Ok(sh.hub.resolve(&s.id, &r)?.id)
+                Ok((sh.hub.resolve(&s.id, &r)?.id, "window"))
             };
             let r = sh.record.start_recording(&record_caller(&s), &p, &resolve);
             if let Some(id) = r.as_ref().ok().and_then(|v| v["recordingId"].as_str()) {

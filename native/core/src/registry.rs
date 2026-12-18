@@ -376,7 +376,13 @@ mod tests {
         assert_eq!(d.risk, "read");
         assert_eq!(
             d.rpc_methods.to_vec(),
-            vec!["display.list", "display.pick", "display.capture"]
+            vec![
+                "display.list",
+                "display.pick",
+                "display.capture",
+                "display.snapshot",
+                "display.snapshotRelease"
+            ]
         );
         assert_eq!(
             d.mcp_tools.to_vec(),
