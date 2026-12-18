@@ -11,13 +11,18 @@ final class Counter: @unchecked Sendable {
 }
 
 final class MonioHostClientTests: XCTestCase {
-  static let hostBin = "/Volumes/Portable2TB/build/monio-target/debug/monio-host"
+  // Overridable: MONIO_HOST_BIN (exact binary) or MONIO_BUILD_DIR (root of the Rust target build tree).
+  static let hostBin = ProcessInfo.processInfo.environment["MONIO_HOST_BIN"]
+    ?? (ProcessInfo.processInfo.environment["MONIO_BUILD_DIR"] ?? "/Volumes/Portable2TB/build") + "/monio-target/debug/monio-host"
   var proc: Process?
   var dir = ""
 
   override func setUpWithError() throws {
     try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: Self.hostBin), "build monio-host first")
-    dir = "/Volumes/Portable2TB/tmp/mhc-\(UUID().uuidString.prefix(8))"
+    // Short private temp root (unix socket path limit is 104 bytes): MONIO_TEST_TMP, else TMPDIR, else /tmp.
+    let tmpRoot = ProcessInfo.processInfo.environment["MONIO_TEST_TMP"]
+      ?? ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp"
+    dir = "\(tmpRoot)/mhc-\(UUID().uuidString.prefix(8))"
     let p = Process()
     p.executableURL = URL(fileURLWithPath: Self.hostBin)
     p.arguments = ["--runtime-dir", dir, "--synthetic", "--approve", "all", "--grant", "screen.read,audio.system"]

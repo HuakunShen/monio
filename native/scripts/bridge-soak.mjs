@@ -2,7 +2,7 @@
 // usage: node bridge-soak.mjs [seconds=600]
 import { spawn, execSync } from "node:child_process";
 const secs = +(process.argv[2] ?? 600);
-const p = spawn("/Volumes/Portable2TB/build/monio-swift/debug/monio-obs-demo", ["--seconds", String(secs + 20)]);
+const p = spawn(`${process.env.MONIO_BUILD_DIR ?? "/Volumes/Portable2TB/build"}/monio-swift/debug/monio-obs-demo`, ["--seconds", String(secs + 20)]);
 const url = await new Promise(r => p.stdout.once("data", d => r(String(d).trim())));
 const u = new URL(url), tok = u.hash.slice(1);
 const mk = () => { const s = { v: 0, a: 0, lastV: 0, gaps: 0, maxGapMs: 0, bytes: 0 };
