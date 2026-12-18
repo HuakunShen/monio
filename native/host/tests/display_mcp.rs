@@ -89,16 +89,24 @@ async fn display_tools_are_off_by_default_and_listed_when_named() {
     let c = stdio_mcp(&h, None).await;
     let n = names(&c).await;
     assert!(
-        !n.iter().any(|t| t.contains("display")),
+        !n.iter().any(|t| t.contains("display") || t == "monio_zoom"),
         "off by default: {n:?}"
     );
     let (err, _) = call(&c, "monio_list_displays", json!({})).await;
     assert!(err, "an unnamed tool must be refused");
     let _ = c.svc.cancel().await;
-    let c = stdio_mcp(&h, Some("monio_list_displays,monio_screenshot_display")).await;
+    let c = stdio_mcp(
+        &h,
+        Some("monio_list_displays,monio_screenshot_display,monio_zoom"),
+    )
+    .await;
     assert_eq!(
         names(&c).await,
-        vec!["monio_list_displays", "monio_screenshot_display"]
+        vec![
+            "monio_list_displays",
+            "monio_screenshot_display",
+            "monio_zoom"
+        ]
     );
     let _ = c.svc.cancel().await;
 }
@@ -165,5 +173,54 @@ async fn screenshot_refusals_are_typed_code_and_reason() {
     )
     .await;
     assert!(err, "no path argument exists: unknown fields are refused");
+    let _ = c.svc.cancel().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn zoom_tool_captures_display_local_region_and_defaults_to_primary() {
+    let h = host();
+    let c = stdio_mcp(&h, Some("monio_zoom")).await;
+    // With region object + explicit displayId:
+    let (err, b) = call(
+        &c,
+        "monio_zoom",
+        json!({"displayId": "2", "region": {"x": 100, "y": 200, "w": 8, "h": 6}}),
+    )
+    .await;
+    assert!(!err, "{b:?}");
+    assert_eq!(b[0]["type"], "image", "{b:?}");
+    let png = monio_native_core::protocol::unb64(b[0]["data"].as_str().unwrap()).unwrap();
+    let (w, hh, rgb) = monio_native_core::display::decode_stored_png(&png).unwrap();
+    assert_eq!((w, hh), (8, 6));
+    assert_eq!(
+        px(&rgb, w, 0, 0),
+        monio_native_core::display::synthetic_pixel(0x80, 100, 200)
+    );
+
+    // With flat x,y,w,h and omitted displayId (defaults to primary display "1"):
+    let (err, b) = call(
+        &c,
+        "monio_zoom",
+        json!({"x": 2000, "y": 1500, "w": 5, "h": 4}),
+    )
+    .await;
+    assert!(!err, "{b:?}");
+    let png = monio_native_core::protocol::unb64(b[0]["data"].as_str().unwrap()).unwrap();
+    let (w, hh, rgb) = monio_native_core::display::decode_stored_png(&png).unwrap();
+    assert_eq!((w, hh), (5, 4));
+    assert_eq!(
+        px(&rgb, w, 0, 0),
+        monio_native_core::display::synthetic_pixel(0x40, 2000, 1500)
+    );
+
+    // Out-of-bounds region returns typed refusal.
+    let (err, b) = call(
+        &c,
+        "monio_zoom",
+        json!({"displayId": "3", "region": {"x": 150, "y": 0, "w": 50, "h": 5}}),
+    )
+    .await;
+    assert!(err);
+    assert_eq!(text(&b[0])["reason"], "regionOutsideDisplay");
     let _ = c.svc.cancel().await;
 }

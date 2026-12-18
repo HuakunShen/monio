@@ -59,6 +59,7 @@ if [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>&1; then
   fi
   step "swift build cursor helper" swift build --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" --product monio-cursor-helper
   step "swift build scroll helper" swift build --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" --product monio-scroll-helper
+  step "swift build window manage helper" swift build --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" --product monio-window-manage-helper
 fi
 echo "gate: MONIO_RECORD_HELPER=${MONIO_RECORD_HELPER:-unset} MONIO_ENCODE_HELPER=${MONIO_ENCODE_HELPER:-unset}"
 
@@ -67,7 +68,7 @@ FEAT_HOST="${GATE}-feat/debug/monio-host"
 if [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>&1; then
   step "swift studio & helper tests" env MONIO_HOST_BIN="$FEAT_HOST" TMPDIR="$TMPDIR" \
     swift test --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" \
-    --filter "MonioStudioTests|MonioRecordManifestTests|MonioRecorderTests|MonioMenuHelperTests|MonioEncodeHelperTests|MonioCursorHelperTests|MonioScrollHelperTests"
+    --filter "MonioStudioTests|MonioRecordManifestTests|MonioRecorderTests|MonioMenuHelperTests|MonioEncodeHelperTests|MonioCursorHelperTests|MonioScrollHelperTests|MonioWindowManageHelperTests|MonioDisplayHelperTests"
 fi
 
 # Only ORPHANS (parent pid 1) that were not there before count as leaks: hosts that another session or lane

@@ -43,6 +43,7 @@ let package = Package(
     // Desktop-control group providers for monio-host, one product per group so a build without the group lacks
     // its OS symbols: `window` (CGWindowList) and `ui-tree` (AX).
     .executable(name: "monio-window-helper", targets: ["MonioWindowHelper"]),
+    .executable(name: "monio-window-manage-helper", targets: ["MonioWindowManageHelper"]),
     .executable(name: "monio-ui-tree-helper", targets: ["MonioUITree"]),
     // Group `input-control`: background click/type/key/scroll/drag/set value (AX actions, CGEventPostToPid).
     .executable(name: "monio-input-helper", targets: ["MonioInputHelper"]),
@@ -109,6 +110,8 @@ let package = Package(
     .executableTarget(name: "MonioApprover", dependencies: ["MonioPermissionGuide"]),
     .executableTarget(name: "MonioCaptureHelper", dependencies: ["MonioConsent", "MonioCapture"]),
     .executableTarget(name: "MonioWindowHelper"),
+    .executableTarget(name: "MonioWindowManageHelper", swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(name: "MonioWindowManageHelperTests", dependencies: ["MonioWindowManageHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .target(name: "MonioAXRead"),
     .executableTarget(name: "MonioUITree", dependencies: ["MonioAXRead"]),
     .executableTarget(name: "MonioInputHelper", dependencies: ["MonioAXRead"]),

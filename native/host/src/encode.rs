@@ -14,7 +14,7 @@ use monio_native_core::encode::{
 use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_core::protocol::{b64, host_scope, unb64};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -173,6 +173,7 @@ impl EncoderProvider for HelperEncoder {
             profile: profile.clone(),
             next_seq: 1,
             video_frames: 0,
+            pending: VecDeque::new(),
             live: window_id.is_some(),
             stopped: false,
         }))
@@ -189,6 +190,7 @@ struct HelperEncoderSession {
     profile: EncodeProfile,
     next_seq: u64,
     video_frames: u64,
+    pending: VecDeque<EncodedPacket>,
     live: bool,
     stopped: bool,
 }
@@ -214,18 +216,27 @@ impl EncoderSession for HelperEncoderSession {
         let target = max_packets.min(MAX_PULL_PACKETS);
         let mut out = Vec::with_capacity(target);
         while out.len() < target {
-            let batch = (target - out.len()).min(HELPER_MAX_BATCH);
+            if let Some(pkt) = self.pending.pop_front() {
+                out.push(pkt);
+                continue;
+            }
+            let remaining = target - out.len();
+            let batch = if self.profile.audio_codec.is_some() {
+                remaining.div_ceil(2).min(HELPER_MAX_BATCH)
+            } else {
+                remaining.min(HELPER_MAX_BATCH)
+            };
             let v = self.helper.call(
                 cmd,
                 json!({
                     "sessionId": self.helper_session_id,
                     "count": batch,
-                    "maxPackets": batch,
+                    "maxPackets": remaining.min(HELPER_MAX_BATCH),
                 }),
                 ENCODE_TIMEOUT,
             )?;
             let items: Vec<&Value> = if let Some(arr) = v.get("packets").and_then(Value::as_array) {
-                arr.iter().take(batch).collect()
+                arr.iter().collect()
             } else if v.get("payloadB64").is_some() || v.get("dataB64").is_some() {
                 vec![&v]
             } else {
@@ -240,7 +251,12 @@ impl EncoderSession for HelperEncoderSession {
                 break;
             }
             for item in items {
-                out.push(self.decode_packet(item)?);
+                let decoded = self.decode_packet(item)?;
+                if out.len() < target {
+                    out.push(decoded);
+                } else {
+                    self.pending.push_back(decoded);
+                }
             }
         }
         Ok(out)
@@ -269,6 +285,7 @@ impl EncoderSession for HelperEncoderSession {
             return Ok(());
         }
         self.stopped = true;
+        self.pending.clear();
         self.helper
             .call(
                 "stop",

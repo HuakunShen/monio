@@ -4,6 +4,7 @@
 //! Linux `--x11 [--x11-display :N] [--x11-full] [--x11-no-shm]` (real X11 window capture through
 //! XComposite/XDamage/MIT-SHM; refused with a typed message when the session is not plain X11).
 //!   [--window-helper PATH]  group `window`: REAL window list via swift `monio-window-helper` (with `--helper`)
+//!   [--window-manage-helper PATH] group `window`: REAL window/app management via swift `monio-window-manage-helper`
 //!   [--ui-tree-helper PATH] group `ui-tree`: REAL accessibility snapshots via swift `monio-ui-tree-helper`
 //!   [--input-helper PATH]   group `input-control`: REAL background input via swift `monio-input-helper`
 //!   [--display-helper PATH] group `display` (cargo feature `display`): REAL display screenshots via swift `monio-display-helper`
@@ -75,6 +76,7 @@ fn main() {
     let mut x11_full = false;
     let mut x11_no_shm = false;
     let mut window_helper: Option<String> = None;
+    let mut window_manage_helper: Option<String> = None;
     let mut ui_tree_helper: Option<String> = None;
     let mut input_helper: Option<String> = None;
     let mut display_helper: Option<String> = None;
@@ -188,6 +190,15 @@ fn main() {
                     std::process::exit(2);
                 }
                 window_helper = a.next();
+            }
+            "--window-manage-helper" => {
+                if !cfg!(feature = "window") {
+                    eprintln!(
+                        "--window-manage-helper: group window is not compiled into this host"
+                    );
+                    std::process::exit(2);
+                }
+                window_manage_helper = a.next();
             }
             "--ui-tree-helper" => {
                 if !cfg!(feature = "ui-tree") {
@@ -397,20 +408,50 @@ fn main() {
     let mut desktop = monio_native_host::DesktopBackends::default();
     #[cfg(feature = "window")]
     {
-        use monio_native_core::window::{SyntheticWindows, WindowProvider};
-        desktop.windows = if synthetic {
-            Some(std::sync::Arc::new(SyntheticWindows::lab()) as std::sync::Arc<dyn WindowProvider>)
-        } else if let Some(p) = &window_helper {
-            match monio_native_host::line_helper::HelperWindows::spawn(std::path::Path::new(p)) {
-                Ok(w) => Some(std::sync::Arc::new(w)),
-                Err(e) => {
-                    eprintln!("cannot start window helper {p}: {e}");
-                    std::process::exit(3);
-                }
-            }
-        } else {
-            None
+        use monio_native_core::window::{
+            SyntheticWindowManage, SyntheticWindows, WindowManageProvider, WindowProvider,
         };
+        if synthetic {
+            let synth_windows = std::sync::Arc::new(SyntheticWindows::lab());
+            desktop.windows = Some(synth_windows.clone() as std::sync::Arc<dyn WindowProvider>);
+            desktop.window_manage = Some(std::sync::Arc::new(SyntheticWindowManage::with_windows(
+                synth_windows,
+            ))
+                as std::sync::Arc<dyn WindowManageProvider>);
+        } else {
+            desktop.windows = if let Some(p) = &window_helper {
+                match monio_native_host::line_helper::HelperWindows::spawn(std::path::Path::new(p))
+                {
+                    Ok(w) => Some(std::sync::Arc::new(w)),
+                    Err(e) => {
+                        eprintln!("cannot start window helper {p}: {e}");
+                        std::process::exit(3);
+                    }
+                }
+            } else {
+                None
+            };
+            desktop.window_manage = if let Some(p) = &window_manage_helper {
+                match monio_native_host::line_helper::HelperWindowManage::spawn(
+                    std::path::Path::new(p),
+                ) {
+                    Ok(m) => Some(std::sync::Arc::new(m)),
+                    Err(e) => {
+                        eprintln!("cannot start window manage helper {p}: {e}");
+                        std::process::exit(3);
+                    }
+                }
+            } else if let Some(p) = discover_sibling_helper(
+                "monio-window-manage-helper",
+                window_helper.as_deref().or(helper.as_deref()),
+            ) {
+                monio_native_host::line_helper::HelperWindowManage::spawn(&p)
+                    .ok()
+                    .map(|m| std::sync::Arc::new(m) as std::sync::Arc<dyn WindowManageProvider>)
+            } else {
+                None
+            };
+        }
     }
     #[cfg(feature = "ui-tree")]
     {
@@ -583,6 +624,7 @@ fn main() {
     }
     let _ = (
         &window_helper,
+        &window_manage_helper,
         &ui_tree_helper,
         &input_helper,
         &display_helper,
@@ -697,7 +739,7 @@ fn x11_provider(
     std::process::exit(3);
 }
 
-#[cfg(any(feature = "cursor", feature = "scroll-capture"))]
+#[cfg(any(feature = "window", feature = "cursor", feature = "scroll-capture"))]
 fn discover_sibling_helper(name: &str, hint_helper: Option<&str>) -> Option<std::path::PathBuf> {
     let mut candidates = Vec::new();
     if let Some(p) = hint_helper
@@ -714,7 +756,7 @@ fn discover_sibling_helper(name: &str, hint_helper: Option<&str>) -> Option<std:
     candidates.into_iter().find(|p| is_executable_file(p))
 }
 
-#[cfg(any(feature = "cursor", feature = "scroll-capture"))]
+#[cfg(any(feature = "window", feature = "cursor", feature = "scroll-capture"))]
 fn is_executable_file(path: &std::path::Path) -> bool {
     if !path.is_file() {
         return false;

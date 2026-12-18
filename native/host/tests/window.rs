@@ -203,3 +203,225 @@ async fn mcp_list_windows_simulated() {
     let _ = mcp.kill().await;
     stop(host, dir);
 }
+
+#[test]
+fn window_manage_enforces_capability_approval_and_geometry_simulated() {
+    let (host, dir, rt) = start_host("window.list,window.manage");
+    let mut c = Client::connect(&rt, "win-mgr").unwrap();
+    let desc = c.describe().unwrap();
+    let wg = desc["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == "window")
+        .unwrap();
+    assert_eq!(wg["manageProvider"], "synthetic");
+    assert_eq!(wg["accessibility"], true);
+    assert!(
+        desc["methods"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("window.manage"))
+    );
+
+    c.open_session_with(&[
+        "metadata.list",
+        "target.select",
+        "window.list",
+        "window.manage",
+    ])
+    .unwrap();
+    let ws = c.call("window.list", json!({})).unwrap()["windows"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let a_ref = by_id(&ws, "A")["target"].as_str().unwrap().to_string();
+
+    // Unapproved window A must be refused for focus and setFrame.
+    let e = rpc_err(c.call("window.manage", json!({"op": "focus", "windowId": "A"})));
+    assert_eq!(e.code, ErrorCode::NotAuthorized);
+    assert_eq!(e.reason.as_deref(), Some("targetNotApproved"));
+
+    let e = rpc_err(c.call(
+        "window.manage",
+        json!({"op": "setFrame", "windowId": "A", "frame": {"x": 10, "y": 20, "w": 500, "h": 400}}),
+    ));
+    assert_eq!(e.code, ErrorCode::NotAuthorized);
+
+    // Off-screen unapproved D must also be refused.
+    let e = rpc_err(c.call("window.manage", json!({"op": "focus", "windowId": "D"})));
+    assert_eq!(e.code, ErrorCode::NotAuthorized);
+
+    // Approve A.
+    c.call("targets.pick", json!({"target": a_ref})).unwrap();
+
+    // Invalid geometry is refused before execution.
+    let e = rpc_err(c.call(
+        "window.manage",
+        json!({"op": "setFrame", "target": a_ref, "frame": {"x": 0, "y": 0, "w": 0, "h": 100}}),
+    ));
+    assert_eq!(e.code, ErrorCode::BadRequest);
+    assert_eq!(e.reason.as_deref(), Some("badParams"));
+
+    // Valid focus and setFrame succeed and update synthetic window list geometry.
+    let foc = c
+        .call("window.manage", json!({"op": "focus", "target": a_ref}))
+        .unwrap();
+    assert_eq!(foc["ok"], true);
+    assert_eq!(foc["windowId"], "A");
+    assert_eq!(foc["pid"], 4101);
+
+    let set = c
+        .call(
+            "window.manage",
+            json!({"op": "setFrame", "windowId": "A", "frame": {"x": 120, "y": 140, "w": 640, "h": 480}}),
+        )
+        .unwrap();
+    assert_eq!(set["ok"], true);
+    assert_eq!(
+        set["frame"],
+        json!({"x": 120.0, "y": 140.0, "w": 640.0, "h": 480.0})
+    );
+    let ws2 = c.call("window.list", json!({})).unwrap()["windows"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        by_id(&ws2, "A")["frame"],
+        json!({"x": 120.0, "y": 140.0, "w": 640.0, "h": 480.0})
+    );
+
+    // Policy check for launchApp / killApp: host only approves FixtureOne.
+    let e = rpc_err(c.call(
+        "window.manage",
+        json!({"op": "launchApp", "bundleId": "com.monio.fixturetwo"}),
+    ));
+    assert_eq!(e.code, ErrorCode::ConsentNeeded);
+
+    let launched = c
+        .call(
+            "window.manage",
+            json!({"op": "launchApp", "appPath": "/Applications/FixtureOne.app"}),
+        )
+        .unwrap();
+    assert_eq!(launched["ok"], true);
+    assert_eq!(launched["launched"], true);
+    let launched_pid = launched["pid"].as_i64().unwrap();
+
+    // Unapproved pid kill refused under --approve FixtureOne.
+    let e = rpc_err(c.call("window.manage", json!({"op": "killApp", "pid": 4102})));
+    assert_eq!(e.code, ErrorCode::ConsentNeeded);
+
+    // Approved window pid 4101 kill is permitted by FixtureOne policy.
+    let killed = c
+        .call(
+            "window.manage",
+            json!({"op": "killApp", "pid": 4101, "force": true}),
+        )
+        .unwrap();
+    assert_eq!(killed["ok"], true);
+    assert_eq!(killed["terminated"], true);
+    let _ = launched_pid;
+
+    drop(c);
+    stop(host, dir);
+}
+
+#[test]
+fn window_manage_needs_capability_simulated() {
+    let (host, dir, rt) = start_host("window.list");
+    let mut c = Client::connect(&rt, "win-mgr-neg").unwrap();
+    let r = c
+        .call(
+            "session.open",
+            json!({"request": ["window.list", "window.manage"]}),
+        )
+        .unwrap();
+    assert_eq!(r["granted"], json!(["window.list"]));
+    assert_eq!(r["deniedReasons"]["window.manage"], "notGranted");
+    let e = rpc_err(c.call("window.manage", json!({"op": "focus", "windowId": "A"})));
+    assert_eq!(e.code, ErrorCode::NotAuthorized);
+    drop(c);
+    stop(host, dir);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mcp_manage_window_is_off_by_default_and_works_when_named() {
+    let (host, dir, rt) = start_host("screen.read,window.list,window.manage");
+    let cli = std::path::PathBuf::from(env!("CARGO_BIN_EXE_monio-host")).with_file_name("monio");
+
+    // Default MCP must NOT expose monio_manage_window.
+    let mut mcp_def = tokio::process::Command::new(&cli)
+        .args(["--runtime-dir", rt.to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (i, o) = (
+        mcp_def.stdin.take().unwrap(),
+        mcp_def.stdout.take().unwrap(),
+    );
+    let c_def = ().serve((o, i)).await.unwrap();
+    let def_names: Vec<String> = c_def
+        .list_tools(Default::default())
+        .await
+        .unwrap()
+        .tools
+        .iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(!def_names.contains(&"monio_manage_window".to_string()));
+    let _ = c_def.cancel().await;
+    let _ = mcp_def.kill().await;
+
+    // Explicitly naming monio_manage_window exposes and runs it.
+    let mut mcp = tokio::process::Command::new(&cli)
+        .args(["--runtime-dir", rt.to_str().unwrap(), "mcp"])
+        .args(["--tools", "monio_list_windows,monio_manage_window"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (i, o) = (mcp.stdin.take().unwrap(), mcp.stdout.take().unwrap());
+    let c = ().serve((o, i)).await.unwrap();
+    let lw = c
+        .call_tool(CallToolRequestParams::new("monio_list_windows"))
+        .await
+        .unwrap();
+    let lw_text = serde_json::to_value(&lw.content[0]).unwrap();
+    let lw_json: Value = serde_json::from_str(lw_text["text"].as_str().unwrap()).unwrap();
+    let target_a = by_id(lw_json["windows"].as_array().unwrap(), "A")["target"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let res = c
+        .call_tool(
+            CallToolRequestParams::new("monio_manage_window").with_arguments(
+                json!({
+                    "op": "setFrame",
+                    "target": target_a,
+                    "frame": {"x": 25.0, "y": 35.0, "w": 420.0, "h": 310.0}
+                })
+                .as_object()
+                .cloned()
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(res.is_error, Some(true), "{res:?}");
+    let out_text = serde_json::to_value(&res.content[0]).unwrap();
+    let out: Value = serde_json::from_str(out_text["text"].as_str().unwrap()).unwrap();
+    assert_eq!(out["op"], "setFrame");
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["windowId"], "A");
+
+    let _ = c.cancel().await;
+    let _ = mcp.kill().await;
+    stop(host, dir);
+}

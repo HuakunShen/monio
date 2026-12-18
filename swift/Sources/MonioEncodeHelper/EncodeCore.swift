@@ -1,11 +1,11 @@
-// monio-encode-helper core (G16): pure NDJSON protocol router for VideoToolbox H.264 encoding.
+// monio-encode-helper core (G16): pure NDJSON protocol router for VideoToolbox H.264 + AudioToolbox Opus/AAC encoding.
 // Line JSON over stdio, matched by "id":
 //   {"id": 1, "cmd": "capabilities"}
-//     -> {"id": 1, "codecs": ["h264"], "hardware": true, "maxWidth": 7680, "maxHeight": 4320, "maxFps": 120}
+//     -> {"id": 1, "codecs": ["h264"], "audioCodecs": ["opus", "aac"], "hardware": true, "maxWidth": 7680, "maxHeight": 4320, "maxFps": 120}
 //   {"id": 2, "cmd": "start", "width": 320, "height": 180, "fps": 30, "bitrateKbps": 1000, "keyframeInterval": 60}
 //     -> {"id": 2, "started": true, "width": 320, "height": 180, "fps": 30}
 //   {"id": 3, "cmd": "encode_synthetic", "count": 1}
-//     -> {"id": 3, "packets": [{"seq": 0, "ptsNs": "0", "dtsNs": "0", "keyframe": true, "codec": "h264", "nalTypes": [7, 8, 5], "dataB64": "..."}]}
+//     -> {"id": 3, "packets": [{"seq": 0, "ptsNs": "0", "dtsNs": "0", "keyframe": true, "codec": "h264", "track": "video", "nalTypes": [7, 8, 5], "dataB64": "..."}]}
 //   {"id": 4, "cmd": "keyframe"}
 //     -> {"id": 4, "forcedKeyframe": true}
 //   {"id": 5, "cmd": "stop"}
@@ -20,10 +20,27 @@ struct HelperError: Error, Equatable {
 
 struct EncoderCapabilities: Codable, Equatable {
   let codecs: [String]
+  let audioCodecs: [String]
   let hardware: Bool
   let maxWidth: Int
   let maxHeight: Int
   let maxFps: Int
+
+  init(
+    codecs: [String],
+    audioCodecs: [String] = [],
+    hardware: Bool,
+    maxWidth: Int,
+    maxHeight: Int,
+    maxFps: Int
+  ) {
+    self.codecs = codecs
+    self.audioCodecs = audioCodecs
+    self.hardware = hardware
+    self.maxWidth = maxWidth
+    self.maxHeight = maxHeight
+    self.maxFps = maxFps
+  }
 }
 
 struct EncoderConfig: Equatable {
@@ -33,6 +50,7 @@ struct EncoderConfig: Equatable {
   let bitrateKbps: Int
   let keyframeInterval: Int
   let windowId: UInt32?
+  let audioCodec: String?
 
   init(
     width: Int,
@@ -40,7 +58,8 @@ struct EncoderConfig: Equatable {
     fps: Int,
     bitrateKbps: Int,
     keyframeInterval: Int,
-    windowId: UInt32? = nil
+    windowId: UInt32? = nil,
+    audioCodec: String? = nil
   ) {
     self.width = width
     self.height = height
@@ -48,6 +67,7 @@ struct EncoderConfig: Equatable {
     self.bitrateKbps = bitrateKbps
     self.keyframeInterval = keyframeInterval
     self.windowId = windowId
+    self.audioCodec = audioCodec
   }
 }
 
@@ -57,8 +77,29 @@ struct EncodedPacket: Codable, Equatable {
   let dtsNs: String
   let keyframe: Bool
   let codec: String
+  let track: String?
   let nalTypes: [Int]
   let dataB64: String
+
+  init(
+    seq: UInt64,
+    ptsNs: String,
+    dtsNs: String,
+    keyframe: Bool,
+    codec: String,
+    track: String? = nil,
+    nalTypes: [Int],
+    dataB64: String
+  ) {
+    self.seq = seq
+    self.ptsNs = ptsNs
+    self.dtsNs = dtsNs
+    self.keyframe = keyframe
+    self.codec = codec
+    self.track = track
+    self.nalTypes = nalTypes
+    self.dataB64 = dataB64
+  }
 }
 
 enum EncodeLimits {
@@ -85,6 +126,7 @@ protocol VideoEncoderBackend: AnyObject {
 private struct CapabilitiesResponse: Codable {
   let id: Int64
   let codecs: [String]
+  let audioCodecs: [String]
   let hardware: Bool
   let maxWidth: Int
   let maxHeight: Int
@@ -161,6 +203,7 @@ final class EncodeRouter {
           CapabilitiesResponse(
             id: id,
             codecs: caps.codecs,
+            audioCodecs: caps.audioCodecs,
             hardware: caps.hardware,
             maxWidth: caps.maxWidth,
             maxHeight: caps.maxHeight,
@@ -279,13 +322,27 @@ final class EncodeRouter {
     } else {
       windowId = nil
     }
+    let audioCodec: String?
+    if let rawAudio = obj["audioCodec"], !(rawAudio is NSNull) {
+      guard let codec = rawAudio as? String, codec == "opus" || codec == "aac" else {
+        throw HelperError(
+          code: "badRequest",
+          msg: "audioCodec must be \"opus\" or \"aac\"",
+          reason: "badParams"
+        )
+      }
+      audioCodec = codec
+    } else {
+      audioCodec = nil
+    }
     return EncoderConfig(
       width: width,
       height: height,
       fps: fps,
       bitrateKbps: bitrateKbps,
       keyframeInterval: keyframeInterval,
-      windowId: windowId
+      windowId: windowId,
+      audioCodec: audioCodec
     )
   }
 

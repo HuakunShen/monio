@@ -39,6 +39,8 @@ pub enum Approve {
 pub struct DesktopBackends {
     #[cfg(feature = "window")]
     pub windows: Option<Arc<dyn monio_native_core::window::WindowProvider>>,
+    #[cfg(feature = "window")]
+    pub window_manage: Option<Arc<dyn monio_native_core::window::WindowManageProvider>>,
     #[cfg(feature = "ui-tree")]
     pub ui: Option<Arc<dyn monio_native_core::uitree::UiTreeProvider>>,
     #[cfg(feature = "input-control")]
@@ -90,7 +92,7 @@ fn group_state(sh: &Shared, id: &str) -> &'static str {
         "audio-system" if cfg!(feature = "audio") => "available",
         #[cfg(feature = "window")]
         "window" => {
-            if sh.desktop.windows.is_some() {
+            if sh.desktop.windows.is_some() || sh.desktop.window_manage.is_some() {
                 "available"
             } else {
                 "backendUnavailable"
@@ -211,6 +213,14 @@ fn missing_reason(sh: &Shared, capability: &str) -> Option<&'static str> {
             {
                 Some("consentNeeded")
             }
+            #[cfg(feature = "window")]
+            "available" if capability == "window.list" && sh.desktop.windows.is_none() => {
+                Some("backendUnavailable")
+            }
+            #[cfg(feature = "window")]
+            "available" if capability == "window.manage" && sh.desktop.window_manage.is_none() => {
+                Some("backendUnavailable")
+            }
             "available" => None,
             // Say which part is missing: indicatorMissing, storageUnavailable or backendUnavailable.
             #[cfg(feature = "record")]
@@ -239,7 +249,18 @@ fn describe(sh: &Shared) -> Value {
                     v["provider"] = json!(w.name());
                     v["simulated"] = json!(w.is_simulated());
                 }
-                v["detail"] = json!("window.list only; window.manage is not built yet");
+                if let Some(m) = &sh.desktop.window_manage {
+                    v["manageProvider"] = json!(m.name());
+                    v["accessibility"] = json!(m.trusted());
+                    if sh.desktop.windows.is_none() {
+                        v["simulated"] = json!(m.is_simulated());
+                    }
+                    v["detail"] = json!(
+                        "window.list and window.manage (focus, setFrame, launchApp, killApp)"
+                    );
+                } else {
+                    v["detail"] = json!("window.list available; window.manage backendUnavailable");
+                }
             }
             #[cfg(feature = "input-control")]
             if g.id == "input-control"
@@ -2082,6 +2103,8 @@ fn dispatch(
                 .collect();
             Ok(json!({"windows": v, "provider": wp.name(), "simulated": wp.is_simulated()}))
         }
+        #[cfg(feature = "window")]
+        "window.manage" => window_manage_call(sh, session, &p),
         #[cfg(feature = "display")]
         "display.list" | "display.pick" | "display.capture" => {
             display_call(sh, session, method, &p)
@@ -2411,6 +2434,274 @@ fn negotiate_version(p: &Value, hello: Option<(u32, u32)>) -> Result<(u32, u32),
 }
 
 /// Group `display` (G7): capability, write gate, then the group's own refusals (see `crate::display`).
+#[cfg(feature = "window")]
+fn window_manage_call(
+    sh: &Arc<Shared>,
+    session: &Option<Arc<Session>>,
+    p: &Value,
+) -> Result<Value, RpcError> {
+    use monio_native_core::window::{WindowFrame, WindowManageOp};
+    const M: &str = "window.manage";
+    let s = need_session(session)?;
+    require(&s, "window.manage", M)?;
+    let stopped = || RpcError::new(ErrorCode::Stopped, M, "session stopped");
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let wmp = sh.desktop.window_manage.as_ref().ok_or_else(|| {
+        RpcError::new(
+            ErrorCode::Unsupported,
+            M,
+            "no window manage provider in this host",
+        )
+        .reason("backendUnavailable")
+    })?;
+    let bad = |msg: &str| RpcError::new(ErrorCode::BadRequest, M, msg).reason("badParams");
+    let op = p
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("missing string `op`"))?;
+
+    let opt_non_empty_str = |key: &str| -> Result<Option<String>, RpcError> {
+        match p.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .ok_or_else(|| bad(&format!("`{key}` must be a non-empty string")))
+                .map(Some),
+        }
+    };
+    let opt_pid = || -> Result<Option<i32>, RpcError> {
+        match p.get("pid") {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_i64()
+                .filter(|&n| (1..=i32::MAX as i64).contains(&n))
+                .map(|n| Some(n as i32))
+                .ok_or_else(|| bad("`pid` must be a positive integer")),
+        }
+    };
+
+    let target_arg = opt_non_empty_str("target")?;
+    let window_id_arg = opt_non_empty_str("windowId")?;
+    let pid_arg = opt_pid()?;
+
+    let resolve_approved_window =
+        |target: Option<&str>, window_id: Option<&str>| -> Result<String, RpcError> {
+            let not_approved = || {
+                RpcError::new(
+                    ErrorCode::NotAuthorized,
+                    M,
+                    "window not approved for this session",
+                )
+                .reason("targetNotApproved")
+                .next("targets.pick")
+            };
+            if let Some(t_str) = target {
+                let r = TargetRef(t_str.into());
+                if !s.approved.lock().unwrap().contains(&r) {
+                    return Err(not_approved());
+                }
+                let d = sh.hub.resolve(&s.id, &r)?;
+                if let Some(wid) = window_id
+                    && wid != d.id
+                {
+                    return Err(bad("target and windowId refer to different windows"));
+                }
+                return Ok(d.id);
+            }
+            let wid = window_id.ok_or_else(|| bad("target or windowId is required"))?;
+            let approved = s.approved.lock().unwrap().clone();
+            if let Some((r, _)) = sh.hub.list(&s.id).into_iter().find(|(_, d)| d.id == wid) {
+                if approved.contains(&r) {
+                    return Ok(wid.to_string());
+                }
+                return Err(not_approved());
+            }
+            if let Some(wp) = &sh.desktop.windows {
+                if wp.windows()?.into_iter().any(|w| w.id == wid) {
+                    return Err(not_approved());
+                }
+                return Err(RpcError::new(ErrorCode::NotFound, M, "window not found")
+                    .reason("targetNotFound")
+                    .next("window.list"));
+            }
+            Err(not_approved())
+        };
+
+    let resolve_pid_for_window = |wid: &str| -> Option<i32> {
+        sh.desktop
+            .windows
+            .as_ref()
+            .and_then(|wp| wp.windows().ok())
+            .and_then(|ws| ws.into_iter().find(|w| w.id == wid))
+            .map(|w| w.pid)
+    };
+
+    let is_pid_permitted = |pid: i32| -> bool {
+        let approved = s.approved.lock().unwrap().clone();
+        let approved_native_ids: HashSet<String> = sh
+            .hub
+            .list(&s.id)
+            .into_iter()
+            .filter(|(r, _)| approved.contains(r))
+            .map(|(_, d)| d.id)
+            .collect();
+        if let Some(wp) = &sh.desktop.windows
+            && let Ok(ws) = wp.windows()
+        {
+            if ws
+                .iter()
+                .any(|w| w.pid == pid && approved_native_ids.contains(&w.id))
+            {
+                return true;
+            }
+            if let Approve::Apps(apps) = &sh.approve {
+                return ws.iter().any(|w| w.pid == pid && apps.contains(&w.app));
+            }
+        }
+        matches!(sh.approve, Approve::All)
+    };
+
+    let wm_op = match op {
+        "focus" => {
+            if target_arg.is_some() || window_id_arg.is_some() {
+                let wid = resolve_approved_window(target_arg.as_deref(), window_id_arg.as_deref())?;
+                let pid = pid_arg.or_else(|| resolve_pid_for_window(&wid));
+                WindowManageOp::Focus {
+                    window_id: Some(wid),
+                    pid,
+                }
+            } else if let Some(pid) = pid_arg {
+                if !is_pid_permitted(pid) {
+                    return Err(RpcError::new(
+                        ErrorCode::ConsentNeeded,
+                        M,
+                        "process not approved by host policy",
+                    )
+                    .next("showHostConsent"));
+                }
+                WindowManageOp::Focus {
+                    window_id: None,
+                    pid: Some(pid),
+                }
+            } else {
+                return Err(bad("focus requires target, windowId, or pid"));
+            }
+        }
+        "setFrame" => {
+            let wid = resolve_approved_window(target_arg.as_deref(), window_id_arg.as_deref())?;
+            let f_obj = p
+                .get("frame")
+                .and_then(Value::as_object)
+                .ok_or_else(|| bad("setFrame requires `frame: {x, y, w, h}`"))?;
+            let f_num = |k: &str| -> Result<f64, RpcError> {
+                f_obj
+                    .get(k)
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| bad(&format!("frame.{k} must be a number")))
+            };
+            let frame = WindowFrame {
+                x: f_num("x")?,
+                y: f_num("y")?,
+                w: f_num("w")?,
+                h: f_num("h")?,
+            };
+            frame.validate()?;
+            let pid = pid_arg.or_else(|| resolve_pid_for_window(&wid));
+            WindowManageOp::SetFrame {
+                window_id: wid,
+                pid,
+                frame,
+            }
+        }
+        "launchApp" => {
+            let bundle_id = opt_non_empty_str("bundleId")?;
+            let app_path = opt_non_empty_str("appPath")?;
+            if bundle_id.is_none() && app_path.is_none() {
+                return Err(bad("launchApp requires bundleId or appPath"));
+            }
+            let permitted = match &sh.approve {
+                Approve::All => true,
+                Approve::None => false,
+                Approve::Apps(apps) => {
+                    let b_ok = bundle_id.as_ref().is_some_and(|b| apps.contains(b));
+                    let p_ok = app_path.as_ref().is_some_and(|ap| {
+                        apps.contains(ap)
+                            || std::path::Path::new(ap)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|stem| apps.iter().any(|a| a == stem))
+                    });
+                    b_ok || p_ok
+                }
+            };
+            if !permitted {
+                return Err(RpcError::new(
+                    ErrorCode::ConsentNeeded,
+                    M,
+                    "host policy does not approve launching this app",
+                )
+                .next("showHostConsent"));
+            }
+            WindowManageOp::LaunchApp {
+                bundle_id,
+                app_path,
+            }
+        }
+        "killApp" => {
+            let bundle_id = opt_non_empty_str("bundleId")?;
+            let force = match p.get("force") {
+                None | Some(Value::Null) => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| bad("`force` must be a boolean"))?,
+            };
+            if pid_arg.is_none() && bundle_id.is_none() {
+                return Err(bad("killApp requires pid or bundleId"));
+            }
+            if pid_arg == Some(std::process::id() as i32) {
+                return Err(bad("cannot kill host process"));
+            }
+            let permitted = match &sh.approve {
+                Approve::All => true,
+                Approve::None => false,
+                Approve::Apps(apps) => {
+                    let p_ok = pid_arg.is_some_and(is_pid_permitted);
+                    let b_ok = bundle_id.as_ref().is_some_and(|b| apps.contains(b));
+                    p_ok || b_ok
+                }
+            };
+            if !permitted {
+                return Err(RpcError::new(
+                    ErrorCode::ConsentNeeded,
+                    M,
+                    "host policy does not approve terminating this app",
+                )
+                .next("showHostConsent"));
+            }
+            WindowManageOp::KillApp {
+                pid: pid_arg,
+                bundle_id,
+                force,
+            }
+        }
+        _ => return Err(bad("op must be focus|setFrame|launchApp|killApp")),
+    };
+
+    let res = wmp.manage(&wm_op)?;
+    if !s.writable.load(Ordering::SeqCst) {
+        return Err(stopped());
+    }
+    let mut out = serde_json::to_value(&res)
+        .map_err(|e| RpcError::new(ErrorCode::Internal, M, format!("serialize result: {e}")))?;
+    out["provider"] = json!(wmp.name());
+    out["simulated"] = json!(wmp.is_simulated());
+    Ok(out)
+}
+
 #[cfg(feature = "display")]
 fn display_call(
     sh: &Arc<Shared>,
