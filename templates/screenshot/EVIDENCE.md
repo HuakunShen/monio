@@ -74,3 +74,41 @@ RESULT: PASS
 The reported selection came back as points x=100,y=100,300x200 and pixels x=200,y=2784,600x400 (implies a 1692 pt tall primary display at 2x)
 ((1692 - 300) * 2 = 2784), which confirms the bottom-left, point-based convention documented in README.md.
 The PNG (600x400) shows the synthetic grid labels starting at 200,2800, i.e. cut from that frame position.
+
+## R11-OCR (2026-12-18): consumer 3, screenshot then Apple Vision OCR
+
+REAL: Apple Vision `VNRecognizeTextRequest` (accurate, en-US, language correction) on this Mac, on a fixture PNG drawn
+with CoreText at test time and on the frames of the synthetic run. SIMULATED: every frame here is `SyntheticFrameProvider`
+(grid labels and fixture text), not a real screen. NOT VERIFIED: a real ScreenCaptureKit region with real screen text
+(the Kunkun scenario): it needs the owner's Screen Recording grant. Owner-run command: the same template without
+`--synthetic`, `--auto-select 100,100,300,200 --out shot.png --ocr-out ocr.json --quit-after-pick`.
+
+RED: the stub `OCRConsumer` (returns no lines) failed `testBoxesAreInsideTheImageAndOrderedTopToBottom` (XCTAssertFalse,
+no lines), and the stub binary without `--headless-ocr` handling fell through to `app.run()` and hung. The hung runs were
+killed (own pids only); the subprocess test now has a 60 s hard timeout, and the script's headless call runs under a
+perl `alarm` of 60 s.
+
+GREEN: `swift test --filter OCRTests` (scratch `/Volumes/Portable2TB/build/monio-ocr-swift`): `Executed 14 tests, with 0 failures
+(0 unexpected)`, 0 skipped. Test list: fixture words with confidence > 0.5; boxes inside the image, top-left convention and
+top-to-bottom order; blank image gives zero lines; under 8 px refused (`imageTooSmall`); deterministic twice; JSON round
+trip; headless CLI subprocess over the PNG equals in-process; PNG file equals pixels; region crop through the template's
+`PickerSession` (second line only); numeric grid label read from synthetic frames; the same through the real synthetic
+host (`MONIO_HOST_BIN`, host pid gone after stop); stored shot equals raw pixels; wrong byte count refused; flag parsing.
+
+NEGATIVE CONTROL: removing the y flip (`y: Double(b.maxY)`) made `testBoxesAreInsideTheImageAndOrderedTopToBottom` fail
+(`0.805 is not less than 0.5`, `0.33 is not greater than 0.5`) and `testFixtureFindsTheExpectedWords` stayed green. Flip restored.
+
+Empty-dir run (verbatim, PASS, output `/Volumes/Portable2TB/build/monio-s07-empty/20261218-100700`), the OCR lines:
+
+```
+PASS  swift test in the empty dir (rc=0, skipped=0)           (Executed 34 tests, 0 failures)
+PASS  ocr.json (in-app OCR of the shot) parses and has the fields
+PASS  headless OCR of shot.png exits 0 (got 0)
+PASS  headless OCR has the same lines as the in-app OCR
+RESULT: PASS
+```
+
+The OCR of the synthetic 600x400 shot read the six grid labels (`200,280`, `400,280`, `600,280`, `200,300`, `400,300`,
+`600,300`, with some stray characters after them) with confidence 1, at top-left boxes (y 0.06 and 0.56). The headless
+OCR of the PNG gave the same lines. The first OCR call took about 29 s (Vision model warm-up), so the durations in
+`ocr.json` are not a speed claim.

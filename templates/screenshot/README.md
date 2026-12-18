@@ -2,11 +2,24 @@
 
 A small macOS app a third party can start from. Flow: start a **private monio host** (`HostHandle`), pick a
 **region** with the picker overlay (`MonioPickerUI`), receive the **cropped image** in the app, then hand the
-same shot to two consumers: an **annotation view** (rectangle and arrow, export PNG) and a **headless digest**
-(size, SHA-256 of pixels, mean colour, 16x16 luminance grid). No Studio, no second recording permission,
-no audio or video modules.
+same shot to three consumers (table below): an **annotation view** (rectangle and arrow, export PNG), a
+**headless digest** (size, SHA-256 of pixels, mean colour, 16x16 luminance grid) and a **headless OCR**
+(Apple Vision text recognition, on device). No Studio, no second recording permission, no audio or video modules.
 
-## Copy these 5 files
+| Consumer | Input | Output | Flag / file | Permission |
+|---|---|---|---|---|
+| 1. Annotation (UI) | the shot | PNG with rectangle and arrow | `AnnotateView.swift` | none |
+| 2. Digest (headless) | the shot, or `--headless-digest <png>` | `digest.json` | `--digest-out`, `Digest.swift` | none |
+| 3. OCR (headless) | the shot, or `--headless-ocr <png>` | `ocr.json` (`OCRResult`) | `--ocr-out`, `OCRConsumer.swift` | none (Vision reads pixels the app holds) |
+
+OCR result: `lines` (each `text`, `confidence` 0...1, `box`), `fullText` (lines joined by newline),
+`languageHint` (`en-US` by default), `durationMs`. Box convention: `x, y, width, height` normalized to 0...1 of the
+image size, **top-left origin** (`y = 0` is the top row). Vision reports bottom-left boxes; `OCRConsumer` flips
+them. Lines are ordered top-to-bottom, then left-to-right. OCR uses `VNRecognizeTextRequest` at the accurate level,
+`recognitionLanguages` `en-US`, language correction on. Images under 8 px on a side are refused with
+`OCRError.imageTooSmall`.
+
+## Copy these 5 files (+ 1 optional)
 
 From `Sources/ScreenshotTemplate/` into your app target (each starts with a `COPY ME` comment):
 
@@ -17,6 +30,7 @@ From `Sources/ScreenshotTemplate/` into your app target (each starts with a `COP
 | `CaptureFlow.swift` | `async pick()` returns a `Shot`: permission granted gives ScreenCaptureKit frames, otherwise the synthetic provider, and the result says which |
 | `ShotStore.swift` | The app's own value copy of the `Shot`. It survives the picker, the frames and a host restart |
 | `Digest.swift` | Consumer 2, headless: `ScreenshotTemplate --headless-digest <png>` |
+| `OCRConsumer.swift` (optional) | Consumer 3, headless: `ScreenshotTemplate --headless-ocr <png> --ocr-out <json>`. Imports `Vision`, no network, no permission API |
 
 `AnnotateView.swift` is consumer 1 (optional UI). `AppModel.swift`, `RootView.swift`, `Options.swift` and
 `main.swift` are this template's own shell (window, flags); replace them with your app.
@@ -55,10 +69,14 @@ By hand, from the assembled bundle:
 YourApp/Contents/MacOS/ScreenshotTemplate --synthetic --auto-select 100,100,300,200 \
   --out shot.png --digest-out digest.json --quit-after-pick
 YourApp/Contents/MacOS/ScreenshotTemplate --headless-digest shot.png
+YourApp/Contents/MacOS/ScreenshotTemplate --synthetic --auto-select 100,100,300,200 \
+  --out shot.png --ocr-out ocr.json --quit-after-pick
+YourApp/Contents/MacOS/ScreenshotTemplate --headless-ocr shot.png --ocr-out ocr-headless.json
 ```
 
-Flags: `--synthetic`, `--auto-select x,y,w,h`, `--out`, `--digest-out`, `--quit-after-pick`,
-`--headless-digest <png>`, `--timeout-seconds N`. Exit codes: 0 shot, 2 usage, 3 cancelled, 4 failed,
+Flags: `--synthetic`, `--auto-select x,y,w,h`, `--out`, `--digest-out`, `--ocr-out`, `--quit-after-pick`,
+`--headless-digest <png>`, `--headless-ocr <png>`, `--timeout-seconds N`. `--ocr-out` runs in the scripted
+(`--auto-select` / `--quit-after-pick`) flow after the pick; `--headless-ocr` needs no UI and no host. Exit codes: 0 shot, 2 usage, 3 cancelled, 4 failed,
 5 Screen Recording missing, 6 host failed to start. `--quit-after-pick` prints one JSON line.
 `MONIO_RUNTIME_ROOT` chooses the short private directory for the host socket.
 
@@ -85,4 +103,14 @@ confirmed from `PickerOverlayController.send` and `PickerSession` (frames are to
 - SIMULATED: the frames. `--synthetic` (or no Screen Recording grant) uses `SyntheticFrameProvider`, and the
   app says so (`source: synthetic`). The host runs `--synthetic` in that mode. The scripted pointer input goes to the
   session, not the mouse.
+- OCR, REAL: Apple Vision text recognition runs on this Mac on the fixture PNG (generated with CoreText at test time)
+  and on the frames of the synthetic run. Its result is the real `VNRecognizeTextRequest` output.
+- OCR, SIMULATED: the frames of every OCR run here come from `SyntheticFrameProvider` (`--synthetic`), so the text
+  OCR reads is the synthetic grid label (`x,y` numbers) and the fixture text, not a real screen.
+- NOT VERIFIED: a real ScreenCaptureKit region with real screen text (the Kunkun scenario in
+  `2026-12-18-xross-kunkun-explore/03-kunkun-capture-ocr.md`). It needs the owner's Screen Recording grant. Owner-run
+  command (the owner runs it, the agent does not): the same template without `--synthetic`, for example
+  `YourApp/Contents/MacOS/ScreenshotTemplate --auto-select 100,100,300,200 --out shot.png --ocr-out ocr.json --quit-after-pick`,
+  then read `ocr.json`. Also NOT VERIFIED here: multi-display OCR, non-English languages, rotated text, and the
+  Intel / macOS 14 to 25 Vision output.
 - NOT VERIFIED: see `EVIDENCE.md`.
