@@ -363,7 +363,7 @@ fn step_errors_equal_single_call_errors() {
         ("inputhook.start", json!({})),
         ("display.list", json!({})),
         ("no.such.method", json!({})),
-        ("permissions.check", json!({})),
+        ("permissions.request", json!({"capability": "screen.read"})),
         ("session.open", json!({})), // already has a session: busy
     ];
     let steps: Vec<Value> = cases.iter().map(|(m, p)| step(m, p.clone())).collect();
