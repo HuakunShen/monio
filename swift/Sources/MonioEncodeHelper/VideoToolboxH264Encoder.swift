@@ -1,5 +1,6 @@
-// Real macOS VideoToolbox H.264 encoder (G16) emitting Annex-B (00 00 00 01) NAL units.
-// Encodes synthetic or caller-provided BGRA CVPixelBuffers; requires no OS permissions.
+// Real macOS VideoToolbox H.264 + AudioToolbox Opus/AAC encoder (G16).
+// Emits H.264 Annex-B (00 00 00 01) NAL units and optional compressed Opus/AAC audio packets.
+import AudioToolbox
 import CoreFoundation
 import CoreImage
 import CoreMedia
@@ -8,6 +9,245 @@ import Foundation
 import MonioCapture
 import MonioConsent
 import VideoToolbox
+
+private final class AudioToolboxAudioEncoder {
+  static let sampleRate: Double = 48_000
+  static let channels: UInt32 = 2
+  private static let noMoreDataStatus: OSStatus = 1001
+  private static let stagingCapacityFrames = 4096
+
+  let codecName: String
+  private var converter: AudioConverterRef?
+  private let framesPerPacket: Int
+  private var outputBuffer: [UInt8]
+  private var pendingSamples: [Float] = []
+  private var readSampleOffset = 0
+  private var synthesizedInputFrames: Int64 = 0
+  private var emittedOutputFrames: Int64 = 0
+  private let stagingPtr: UnsafeMutablePointer<Float>
+  private let stagingCapacityFloats: Int
+
+  init(codecName: String) throws {
+    let formatID: AudioFormatID
+    let targetBitrate: UInt32
+    switch codecName {
+    case "opus":
+      formatID = kAudioFormatOpus
+      targetBitrate = 64_000
+    case "aac":
+      formatID = kAudioFormatMPEG4AAC
+      targetBitrate = 128_000
+    default:
+      throw HelperError(
+        code: "badRequest",
+        msg: "audioCodec must be \"opus\" or \"aac\"",
+        reason: "badParams"
+      )
+    }
+
+    var inDesc = AudioStreamBasicDescription(
+      mSampleRate: Self.sampleRate,
+      mFormatID: kAudioFormatLinearPCM,
+      mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+      mBytesPerPacket: Self.channels * 4,
+      mFramesPerPacket: 1,
+      mBytesPerFrame: Self.channels * 4,
+      mChannelsPerFrame: Self.channels,
+      mBitsPerChannel: 32,
+      mReserved: 0
+    )
+    var outDesc = AudioStreamBasicDescription(
+      mSampleRate: Self.sampleRate,
+      mFormatID: formatID,
+      mFormatFlags: 0,
+      mBytesPerPacket: 0,
+      mFramesPerPacket: 0,
+      mBytesPerFrame: 0,
+      mChannelsPerFrame: Self.channels,
+      mBitsPerChannel: 0,
+      mReserved: 0
+    )
+
+    var created: AudioConverterRef?
+    let createStatus = AudioConverterNew(&inDesc, &outDesc, &created)
+    guard createStatus == noErr, let conv = created else {
+      throw HelperError(code: "internal", msg: "AudioConverterNew(\(codecName)) failed (\(createStatus))")
+    }
+
+    var bitrate = targetBitrate
+    let brStatus = AudioConverterSetProperty(
+      conv,
+      kAudioConverterEncodeBitRate,
+      UInt32(MemoryLayout<UInt32>.size),
+      &bitrate
+    )
+    if brStatus != noErr && brStatus != kAudioConverterErr_PropertyNotSupported {
+      AudioConverterDispose(conv)
+      throw HelperError(code: "internal", msg: "AudioConverterSetProperty(EncodeBitRate) failed (\(brStatus))")
+    }
+
+    var actualOut = AudioStreamBasicDescription()
+    var outDescSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+    let outDescStatus = AudioConverterGetProperty(
+      conv,
+      kAudioConverterCurrentOutputStreamDescription,
+      &outDescSize,
+      &actualOut
+    )
+    guard outDescStatus == noErr else {
+      AudioConverterDispose(conv)
+      throw HelperError(
+        code: "internal",
+        msg: "AudioConverterGetProperty(CurrentOutputStreamDescription) failed (\(outDescStatus))"
+      )
+    }
+
+    var maxPacketSize: UInt32 = 0
+    var maxPacketSizePropSize = UInt32(MemoryLayout<UInt32>.size)
+    let maxPktStatus = AudioConverterGetProperty(
+      conv,
+      kAudioConverterPropertyMaximumOutputPacketSize,
+      &maxPacketSizePropSize,
+      &maxPacketSize
+    )
+    guard maxPktStatus == noErr, maxPacketSize > 0 else {
+      AudioConverterDispose(conv)
+      throw HelperError(
+        code: "internal",
+        msg: "AudioConverterGetProperty(MaximumOutputPacketSize) failed (\(maxPktStatus))"
+      )
+    }
+
+    self.codecName = codecName
+    self.converter = conv
+    self.framesPerPacket = max(1, Int(actualOut.mFramesPerPacket))
+    self.outputBuffer = [UInt8](repeating: 0, count: Int(maxPacketSize))
+    self.stagingCapacityFloats = Self.stagingCapacityFrames * Int(Self.channels)
+    self.stagingPtr = UnsafeMutablePointer<Float>.allocate(capacity: self.stagingCapacityFloats)
+  }
+
+  deinit {
+    close()
+    stagingPtr.deallocate()
+  }
+
+  func close() {
+    if let conv = converter {
+      converter = nil
+      AudioConverterDispose(conv)
+    }
+    pendingSamples.removeAll()
+    readSampleOffset = 0
+  }
+
+  func encodeSyntheticSineFrames(_ frameCount: Int) throws -> [(ptsNs: UInt64, data: Data)] {
+    guard let conv = converter else {
+      throw HelperError(code: "conflict", msg: "audio encoder is not started", reason: "wrongState")
+    }
+    if frameCount > 0 {
+      pendingSamples.reserveCapacity(pendingSamples.count + frameCount * Int(Self.channels))
+      let twoPi = 2.0 * Double.pi
+      for _ in 0..<frameCount {
+        let t = Double(synthesizedInputFrames) / Self.sampleRate
+        synthesizedInputFrames += 1
+        let left = Float(sin(twoPi * 440.0 * t) * 0.25)
+        let right = Float(sin(twoPi * 554.37 * t) * 0.25)
+        pendingSamples.append(left)
+        pendingSamples.append(right)
+      }
+    }
+
+    var emitted: [(ptsNs: UInt64, data: Data)] = []
+    while readSampleOffset < pendingSamples.count {
+      var numPackets: UInt32 = 1
+      var packetDesc = AudioStreamPacketDescription()
+      let status = outputBuffer.withUnsafeMutableBytes { rawOut in
+        var abl = AudioBufferList(
+          mNumberBuffers: 1,
+          mBuffers: AudioBuffer(
+            mNumberChannels: Self.channels,
+            mDataByteSize: UInt32(rawOut.count),
+            mData: rawOut.baseAddress
+          )
+        )
+        return AudioConverterFillComplexBuffer(
+          conv,
+          Self.inputDataProc,
+          Unmanaged.passUnretained(self).toOpaque(),
+          &numPackets,
+          &abl,
+          &packetDesc
+        )
+      }
+
+      if status != noErr && status != Self.noMoreDataStatus {
+        throw HelperError(code: "internal", msg: "AudioConverterFillComplexBuffer failed (\(status))")
+      }
+
+      if numPackets > 0 && packetDesc.mDataByteSize > 0 {
+        let start = Int(packetDesc.mStartOffset)
+        let end = start + Int(packetDesc.mDataByteSize)
+        guard start >= 0, end <= outputBuffer.count else {
+          throw HelperError(code: "internal", msg: "AudioToolbox returned out-of-bounds packet")
+        }
+        let pts = CMTime(value: CMTimeValue(emittedOutputFrames), timescale: CMTimeScale(Self.sampleRate))
+        let ptsNs = VideoToolboxH264Encoder.cmTimeToNanoseconds(pts) ?? 0
+        emittedOutputFrames += Int64(framesPerPacket)
+        emitted.append((ptsNs: ptsNs, data: Data(outputBuffer[start..<end])))
+      } else {
+        break
+      }
+
+      if status == Self.noMoreDataStatus {
+        break
+      }
+    }
+
+    if readSampleOffset > 0 {
+      pendingSamples.removeFirst(readSampleOffset)
+      readSampleOffset = 0
+    }
+    return emitted
+  }
+
+  private static let inputDataProc: AudioConverterComplexInputDataProc = {
+    (
+      _,
+      ioNumberDataPackets,
+      ioData,
+      _,
+      inUserData
+    ) -> OSStatus in
+    guard let inUserData else {
+      ioNumberDataPackets.pointee = 0
+      return AudioToolboxAudioEncoder.noMoreDataStatus
+    }
+    let encoder = Unmanaged<AudioToolboxAudioEncoder>.fromOpaque(inUserData).takeUnretainedValue()
+    let channelCount = Int(AudioToolboxAudioEncoder.channels)
+    let availableFrames = (encoder.pendingSamples.count - encoder.readSampleOffset) / channelCount
+    guard availableFrames > 0 else {
+      ioNumberDataPackets.pointee = 0
+      ioData.pointee.mBuffers.mNumberChannels = AudioToolboxAudioEncoder.channels
+      ioData.pointee.mBuffers.mDataByteSize = 0
+      ioData.pointee.mBuffers.mData = nil
+      return AudioToolboxAudioEncoder.noMoreDataStatus
+    }
+
+    let maxStagingFrames = encoder.stagingCapacityFloats / channelCount
+    let framesToProvide = min(Int(ioNumberDataPackets.pointee), min(availableFrames, maxStagingFrames))
+    let floatsToCopy = framesToProvide * channelCount
+    for idx in 0..<floatsToCopy {
+      encoder.stagingPtr[idx] = encoder.pendingSamples[encoder.readSampleOffset + idx]
+    }
+    encoder.readSampleOffset += floatsToCopy
+
+    ioNumberDataPackets.pointee = UInt32(framesToProvide)
+    ioData.pointee.mBuffers.mNumberChannels = AudioToolboxAudioEncoder.channels
+    ioData.pointee.mBuffers.mDataByteSize = UInt32(floatsToCopy * MemoryLayout<Float>.size)
+    ioData.pointee.mBuffers.mData = UnsafeMutableRawPointer(encoder.stagingPtr)
+    return noErr
+  }
+}
 
 private final class LiveFrameSource: @unchecked Sendable {
   private let cond = NSCondition()
@@ -150,10 +390,12 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
   private let ciContext = CIContext(options: nil)
 
   private var session: VTCompressionSession?
+  private var audioEncoder: AudioToolboxAudioEncoder?
   private var activeConfig: EncoderConfig?
   private var liveSource: LiveFrameSource?
   private var liveConsumedSeq: UInt64 = 0
   private var frameIndex: Int64 = 0
+  private var synthesizedAudioSampleCursor: Int64 = 0
   private var nextSeq: UInt64 = 0
   private var forceNextKeyframe = false
 
@@ -169,12 +411,15 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
   deinit {
     apiLock.lock()
     let s = session
+    let audioEnc = audioEncoder
     let src = liveSource
     session = nil
+    audioEncoder = nil
     activeConfig = nil
     liveSource = nil
     apiLock.unlock()
     src?.stop()
+    audioEnc?.close()
     if let s {
       VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
       VTCompressionSessionInvalidate(s)
@@ -184,6 +429,7 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
   func capabilities() -> EncoderCapabilities {
     EncoderCapabilities(
       codecs: ["h264"],
+      audioCodecs: ["opus", "aac"],
       hardware: true,
       maxWidth: EncodeLimits.maxWidth,
       maxHeight: EncodeLimits.maxHeight,
@@ -248,8 +494,22 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
       throw error
     }
 
+    let createdAudioEncoder: AudioToolboxAudioEncoder?
+    if let audioCodec = config.audioCodec {
+      do {
+        createdAudioEncoder = try AudioToolboxAudioEncoder(codecName: audioCodec)
+      } catch {
+        VTCompressionSessionInvalidate(vtSession)
+        throw error
+      }
+    } else {
+      createdAudioEncoder = nil
+    }
+
     if let wid = config.windowId {
       guard MonioConsent.check("screen.read").state == .granted else {
+        createdAudioEncoder?.close()
+        VTCompressionSessionInvalidate(vtSession)
         throw HelperError(
           code: "consentNeeded",
           msg: "Screen Recording is not granted; monio never prompts",
@@ -260,6 +520,7 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
       do {
         try src.start(windowId: wid, fps: config.fps)
       } catch {
+        createdAudioEncoder?.close()
         VTCompressionSessionInvalidate(vtSession)
         throw error
       }
@@ -269,9 +530,11 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
     }
 
     session = vtSession
+    audioEncoder = createdAudioEncoder
     activeConfig = config
     liveConsumedSeq = 0
     frameIndex = 0
+    synthesizedAudioSampleCursor = 0
     nextSeq = 0
     forceNextKeyframe = false
   }
@@ -411,14 +674,18 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
       throw HelperError(code: "conflict", msg: "encoder is not started", reason: "wrongState")
     }
     let src = liveSource
+    let audioEnc = audioEncoder
     liveSource = nil
     liveConsumedSeq = 0
     session = nil
+    audioEncoder = nil
     activeConfig = nil
+    synthesizedAudioSampleCursor = 0
     forceNextKeyframe = false
     apiLock.unlock()
 
     src?.stop()
+    audioEnc?.close()
 
     // Flush and invalidate outside outputLock so any final callback completes cleanly without deadlock.
     VTCompressionSessionCompleteFrames(vtSession, untilPresentationTimeStamp: .invalid)
@@ -435,7 +702,8 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
     session vtSession: VTCompressionSession,
     config: EncoderConfig
   ) throws -> [EncodedPacket] {
-    let pts = CMTime(value: CMTimeValue(frameIndex), timescale: CMTimeScale(config.fps))
+    let currentVideoFrame = frameIndex
+    let pts = CMTime(value: CMTimeValue(currentVideoFrame), timescale: CMTimeScale(config.fps))
     let duration = CMTime(value: 1, timescale: CMTimeScale(config.fps))
     frameIndex += 1
 
@@ -471,7 +739,7 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
 
     outputLock.lock()
     let err = callbackError
-    let out = collectedPackets
+    var out = collectedPackets
     collectedPackets.removeAll(keepingCapacity: true)
     callbackError = nil
     outputLock.unlock()
@@ -480,6 +748,35 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
     guard !out.isEmpty else {
       throw HelperError(code: "internal", msg: "VideoToolbox produced no compressed packet")
     }
+
+    if let audioEnc = audioEncoder {
+      let targetSampleCursor = ((currentVideoFrame + 1) * Int64(AudioToolboxAudioEncoder.sampleRate)) / Int64(config.fps)
+      let frameSampleCount = max(0, Int(targetSampleCursor - synthesizedAudioSampleCursor))
+      synthesizedAudioSampleCursor = targetSampleCursor
+      let audioChunks = try audioEnc.encodeSyntheticSineFrames(frameSampleCount)
+      if !audioChunks.isEmpty {
+        outputLock.lock()
+        for chunk in audioChunks {
+          let seq = nextSeq
+          nextSeq += 1
+          let ptsStr = String(chunk.ptsNs)
+          out.append(
+            EncodedPacket(
+              seq: seq,
+              ptsNs: ptsStr,
+              dtsNs: ptsStr,
+              keyframe: true,
+              codec: audioEnc.codecName,
+              track: "audio",
+              nalTypes: [],
+              dataB64: chunk.data.base64EncodedString()
+            )
+          )
+        }
+        outputLock.unlock()
+      }
+    }
+
     return out
   }
 
@@ -538,6 +835,7 @@ final class VideoToolboxH264Encoder: VideoEncoderBackend {
           dtsNs: String(dtsNs),
           keyframe: isKeyframe,
           codec: "h264",
+          track: "video",
           nalTypes: nalTypes,
           dataB64: annexB.base64EncodedString()
         )

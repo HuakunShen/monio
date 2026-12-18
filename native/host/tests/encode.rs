@@ -215,6 +215,104 @@ mod with_encode {
         let stopped = c.call("encode.stop", json!({"encoderId": enc_id})).unwrap();
         assert_eq!(stopped["stopped"], true);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_encode_helper_videotoolbox_h264_and_audio_e2e() {
+        let Some(helper) = find_encode_helper() else {
+            eprintln!(
+                "skipped real_encode_helper_videotoolbox_h264_and_audio_e2e: monio-encode-helper not found"
+            );
+            return;
+        };
+        let helper_str = helper.to_str().unwrap();
+        let h = start_host(
+            "enc-real-audio",
+            &[
+                "--synthetic",
+                "--approve",
+                "all",
+                "--grant",
+                "stream.encode",
+                "--encode-helper",
+                helper_str,
+            ],
+        );
+
+        let mut c = client(&h, "enc-real-audio-c");
+        c.open_session_with(&["metadata.list", "target.select", "stream.encode"])
+            .unwrap();
+
+        let caps = c.call("encode.capabilities", json!({})).unwrap();
+        assert_eq!(caps["simulated"], false);
+        let audio_codecs = caps["audioCodecs"].as_array().unwrap();
+        assert!(audio_codecs.contains(&json!("opus")), "{caps}");
+        assert!(audio_codecs.contains(&json!("aac")), "{caps}");
+
+        for audio_codec in ["opus", "aac"] {
+            let started = c
+                .call(
+                    "encode.start",
+                    json!({
+                        "videoCodec": "h264",
+                        "audioCodec": audio_codec,
+                        "width": 320,
+                        "height": 180,
+                        "fps": 30,
+                        "bitrateKbps": 1000,
+                        "keyframeInterval": 10,
+                    }),
+                )
+                .unwrap();
+            let enc_id = started["encoderId"].as_str().unwrap().to_string();
+            assert_eq!(started["simulated"], false);
+
+            let p1 = c
+                .call("encode.pull", json!({"encoderId": enc_id, "maxPackets": 6}))
+                .unwrap();
+            let pkts1 = p1["packets"].as_array().unwrap();
+            assert_eq!(pkts1.len(), 6);
+
+            let p2 = c
+                .call("encode.pull", json!({"encoderId": enc_id, "maxPackets": 2}))
+                .unwrap();
+            let pkts2 = p2["packets"].as_array().unwrap();
+            assert_eq!(pkts2.len(), 2);
+
+            let all: Vec<&serde_json::Value> = pkts1.iter().chain(pkts2.iter()).collect();
+            let video_pkts: Vec<&&serde_json::Value> =
+                all.iter().filter(|p| p["track"] == "video").collect();
+            let audio_pkts: Vec<&&serde_json::Value> =
+                all.iter().filter(|p| p["track"] == "audio").collect();
+
+            assert!(
+                !video_pkts.is_empty(),
+                "expected video packets for {audio_codec}"
+            );
+            assert!(
+                !audio_pkts.is_empty(),
+                "expected audio packets for {audio_codec}"
+            );
+            assert_eq!(video_pkts[0]["codec"], "h264");
+            assert_eq!(video_pkts[0]["keyframe"], true);
+
+            for ap in &audio_pkts {
+                assert_eq!(ap["codec"], audio_codec);
+                assert_eq!(ap["keyframe"], true);
+                let raw = unb64(ap["payloadB64"].as_str().unwrap()).unwrap();
+                assert!(!raw.is_empty());
+                assert_eq!(raw.len(), ap["byteLen"].as_u64().unwrap() as usize);
+            }
+
+            // Ensure HelperEncoderSession's pending queue preserves contiguous seq across pulls.
+            for (idx, p) in all.iter().enumerate() {
+                assert_eq!(p["seq"].as_u64().unwrap(), idx as u64, "seq gap at {idx}");
+            }
+
+            let stopped = c.call("encode.stop", json!({"encoderId": enc_id})).unwrap();
+            assert_eq!(stopped["stopped"], true);
+        }
+    }
 }
 
 #[cfg(not(feature = "encode"))]
