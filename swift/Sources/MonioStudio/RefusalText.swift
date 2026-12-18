@@ -83,6 +83,10 @@ enum RefusalText {
     "targetNotApproved": "That window has not been approved for this session.",
     "displayNotApproved": "That display has not been approved for this session.",
     "unknownDisplay": "The host does not know that display.",
+    "tooManySnapshots": "Too many unclaimed screenshots are already queued. Finish reading or release one first.",
+    "snapshotBudgetExceeded": "The host screenshot buffer is full. Try again after reading or releasing a previous snapshot.",
+    "peerMismatch": "The connection does not match the client process that opened the session.",
+    "staleTarget": "The display layout or target changed; list it again.",
     // other requests
     "badParams": "A parameter was missing or of the wrong type.",
     "badRegion": "The requested region is not valid.",

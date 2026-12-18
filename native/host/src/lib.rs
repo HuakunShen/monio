@@ -9,6 +9,8 @@ pub mod approval;
 pub mod cursor;
 #[cfg(feature = "display")]
 pub mod display;
+#[cfg(feature = "display")]
+pub mod display_transport;
 #[cfg(feature = "encode")]
 pub mod encode;
 pub mod helper;
@@ -21,6 +23,7 @@ pub mod input_hook;
     feature = "display",
     feature = "menu",
     feature = "cursor",
+    feature = "display",
     feature = "annotation",
     feature = "encode",
     feature = "scroll-capture"

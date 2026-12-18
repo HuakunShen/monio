@@ -2,6 +2,9 @@
 // Port of bindings/ts/src/index.ts (handshake, private-endpoint check, data channel). Foundation + CryptoKit only.
 import Foundation
 import CryptoKit
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 #if canImport(Darwin)
 import Darwin
 #endif
@@ -320,6 +323,7 @@ public final class MonioHostClient: @unchecked Sendable {
   private let stateLock = NSLock()
   private var next = 1
   private var invalidated = false
+  private var authToken = ""
   public private(set) var hostEpoch = ""
   /// The host process this client is pinned to: the host's `hostId` (the epoch when the host is older than 0.2).
   public private(set) var hostId = ""
@@ -379,6 +383,7 @@ public final class MonioHostClient: @unchecked Sendable {
     }
     let id = (h["hostId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? epoch
     if let expected = expectedHostId, expected != id { throw monioHostRestarted(stage: "connect") }
+    authToken = token
     hostEpoch = epoch
     hostId = id
     hostVersion = (h["protocolVersion"] as? String) ?? "\(h["major"] ?? 0).\(h["minor"] ?? 0)"
@@ -722,5 +727,222 @@ public final class HostAudioChannel: @unchecked Sendable {
       sampleRate: (m["sampleRate"] as? NSNumber)?.intValue ?? 0, channels: ch, frames: frames,
       droppedBefore: (m["droppedBefore"] as? NSNumber)?.uint64Value ?? 0, format: m["format"] as? String ?? "", payload: payload)
   }
+  public func close() { sock.close() }
+}
+
+public enum HostSnapshotEncoding: String, Sendable {
+  case png = "png"
+  case bgra8Premul = "bgra8-premul"
+}
+
+public struct HostDisplayInfo: Sendable, Equatable {
+  public let displayId: String
+  public let primary: Bool
+  public let scale: Double
+  public let pixelWidth: Int
+  public let pixelHeight: Int
+  public let approved: Bool
+}
+
+public struct HostSnapshot: Sendable {
+  public let snapshotId: String
+  public let width: Int
+  public let height: Int
+  public let stride: Int
+  public let encoding: String
+  public let colorSpace: String
+  public let capturedAtMonotonicNs: UInt64
+  public let sha256: String
+  public let bytes: Data
+
+  #if canImport(CoreGraphics)
+  public func makeCGImage() -> CGImage? {
+    guard width > 0, height > 0 else { return nil }
+    if encoding == HostSnapshotEncoding.png.rawValue {
+      guard let provider = CGDataProvider(data: bytes as CFData) else { return nil }
+      return CGImage(
+        pngDataProviderSource: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+      )
+    }
+    guard encoding == HostSnapshotEncoding.bgra8Premul.rawValue, bytes.count == stride * height else { return nil }
+    guard let provider = CGDataProvider(data: bytes as CFData) else { return nil }
+    let info = CGBitmapInfo(
+      rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    )
+    let space = colorSpace == "Display P3"
+      ? (CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB())
+      : CGColorSpaceCreateDeviceRGB()
+    return CGImage(
+      width: width,
+      height: height,
+      bitsPerComponent: 8,
+      bitsPerPixel: 32,
+      bytesPerRow: stride,
+      space: space,
+      bitmapInfo: info,
+      provider: provider,
+      decode: nil,
+      shouldInterpolate: false,
+      intent: .defaultIntent
+    )
+  }
+  #endif
+}
+
+extension MonioHostClient {
+  public func displayList() throws -> (displays: [HostDisplayInfo], layoutGeneration: UInt64) {
+    guard let r = try call("display.list") as? [String: Any],
+          let arr = r["displays"] as? [[String: Any]] else {
+      throw MonioHostClientError.protocolViolation("bad display.list")
+    }
+    let gen = (r["layoutGeneration"] as? NSNumber)?.uint64Value ?? 0
+    let list = arr.compactMap { d -> HostDisplayInfo? in
+      guard let id = d["displayId"] as? String else { return nil }
+      let px = d["pixelSize"] as? [String: Any]
+      return HostDisplayInfo(
+        displayId: id,
+        primary: (d["primary"] as? Bool) ?? false,
+        scale: (d["scale"] as? NSNumber)?.doubleValue ?? 1.0,
+        pixelWidth: (px?["w"] as? NSNumber)?.intValue ?? 0,
+        pixelHeight: (px?["h"] as? NSNumber)?.intValue ?? 0,
+        approved: (d["approved"] as? Bool) ?? false
+      )
+    }
+    return (list, gen)
+  }
+
+  public func displayPick(displayId: String) throws {
+    _ = try call("display.pick", ["displayId": displayId])
+  }
+
+  public func displaySnapshotRelease(snapshotId: String) throws {
+    _ = try call("display.snapshotRelease", ["snapshotId": snapshotId])
+  }
+
+  public func displaySnapshot(
+    displayId: String,
+    region: (x: Int, y: Int, w: Int, h: Int)? = nil,
+    encoding: HostSnapshotEncoding = .bgra8Premul,
+    layoutGeneration: UInt64? = nil,
+    maxBytes: Int = 160 * 1024 * 1024
+  ) throws -> HostSnapshot {
+    var params: [String: Any] = [
+      "displayId": displayId,
+      "encoding": encoding.rawValue,
+      "delivery": "binary-v1",
+      "maxBytes": maxBytes,
+    ]
+    if let layoutGeneration { params["layoutGeneration"] = layoutGeneration }
+    if let r = region {
+      params["region"] = ["x": r.x, "y": r.y, "w": r.w, "h": r.h]
+    }
+    guard let meta = try call("display.snapshot", params) as? [String: Any],
+          let snapshotId = meta["snapshotId"] as? String,
+          let ticket = meta["ticket"] as? String else {
+      throw MonioHostClientError.protocolViolation("bad display.snapshot reply")
+    }
+    let ch = try HostSnapshotChannel.attach(
+      path: sockPath,
+      token: authToken,
+      snapshotId: snapshotId,
+      ticket: ticket
+    )
+    defer { ch.close() }
+    let attachMs = (meta["attachWithinMs"] as? NSNumber)?.intValue ?? 5_000
+    return try ch.read(timeoutMs: max(5_000, attachMs))
+  }
+}
+
+public final class HostSnapshotChannel: @unchecked Sendable {
+  private let sock: FramedSocket
+  private var next = 1
+  private init(sock: FramedSocket) { self.sock = sock }
+
+  static func attach(path: String, token: String, snapshotId: String, ticket: String) throws -> HostSnapshotChannel {
+    let d = HostSnapshotChannel(sock: try FramedSocket(path: path))
+    let proof = monioProof(token: token, label: "snapshot", parts: [snapshotId, ticket])
+    do {
+      _ = try d.rpc("data.attach", [
+        "kind": "snapshot",
+        "snapshotId": snapshotId,
+        "ticket": ticket,
+        "proof": proof,
+      ])
+    } catch {
+      d.close()
+      throw error
+    }
+    return d
+  }
+
+  private func rpc(_ method: String, _ params: [String: Any]) throws -> Any {
+    let id = String(next); next += 1
+    try sock.sendRequest(id: id, method: method, params: params)
+    return try sock.readReply(id: id)
+  }
+
+  public func read(timeoutMs: Int = 5_000) throws -> HostSnapshot {
+    guard let meta = try rpc("data.readSnapshot", ["timeoutMs": timeoutMs]) as? [String: Any],
+          let snapshotId = meta["snapshotId"] as? String,
+          let encoding = meta["encoding"] as? String,
+          let expectedSha = meta["sha256"] as? String else {
+      throw MonioHostClientError.protocolViolation("bad data.readSnapshot reply")
+    }
+    let total = (meta["length"] as? NSNumber)?.intValue ?? -1
+    let maxBytes = 160 * 1024 * 1024
+    guard total > 0, total <= maxBytes else {
+      sock.close()
+      throw MonioHostClientError.protocolViolation("snapshot length out of bounds")
+    }
+    let chunkCap = min(1024 * 1024, (meta["chunkSize"] as? NSNumber)?.intValue ?? (1024 * 1024))
+    let width = (meta["width"] as? NSNumber)?.intValue ?? 0
+    let height = (meta["height"] as? NSNumber)?.intValue ?? 0
+    let stride = (meta["stride"] as? NSNumber)?.intValue ?? (width * 4)
+    let colorSpace = (meta["colorSpace"] as? String) ?? "sRGB"
+    let tsNs = UInt64("\(meta["capturedAtMonotonicNs"] ?? "0")") ?? 0
+
+    var out = Data()
+    out.reserveCapacity(total)
+    var received: UInt64 = 0
+    while true {
+      let hdr = try sock.readExact(12)
+      let offset = hdr.prefix(8).withUnsafeBytes { UInt64(bigEndian: $0.loadUnaligned(as: UInt64.self)) }
+      let count = hdr.suffix(4).withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) }
+      guard offset == received else {
+        sock.close()
+        throw MonioHostClientError.protocolViolation("non-contiguous snapshot chunk")
+      }
+      if count == 0 {
+        guard offset == UInt64(total) else {
+          sock.close()
+          throw MonioHostClientError.protocolViolation("premature end frame")
+        }
+        break
+      }
+      let n = Int(count)
+      guard n <= chunkCap, Int(received) + n <= total else {
+        sock.close()
+        throw MonioHostClientError.protocolViolation("chunk exceeds cap or total")
+      }
+      out.append(try sock.readExact(n))
+      received += UInt64(n)
+    }
+    let actualSha = SHA256.hash(data: out).map { String(format: "%02x", $0) }.joined()
+    guard actualSha == expectedSha else {
+      throw MonioHostClientError.protocolViolation("snapshot sha256 mismatch")
+    }
+    return HostSnapshot(
+      snapshotId: snapshotId,
+      width: width,
+      height: height,
+      stride: stride,
+      encoding: encoding,
+      colorSpace: colorSpace,
+      capturedAtMonotonicNs: tsNs,
+      sha256: expectedSha,
+      bytes: out
+    )
+  }
+
   public func close() { sock.close() }
 }

@@ -101,9 +101,20 @@ final class DisplayHelperCore {
   private let permission: ScreenPermission
   private let encoder: ImageEncoder
   private let send: (Data) -> Void
+  private let binarySend: ((UInt64, Data) throws -> Void)?
 
-  init(capturer: DisplayCapturer, permission: ScreenPermission, encoder: ImageEncoder, send: @escaping (Data) -> Void) {
-    self.capturer = capturer; self.permission = permission; self.encoder = encoder; self.send = send
+  init(
+    capturer: DisplayCapturer,
+    permission: ScreenPermission,
+    encoder: ImageEncoder,
+    send: @escaping (Data) -> Void,
+    binarySend: ((UInt64, Data) throws -> Void)? = nil
+  ) {
+    self.capturer = capturer
+    self.permission = permission
+    self.encoder = encoder
+    self.send = send
+    self.binarySend = binarySend
   }
 
   func lineTooLong() { emit(["error": "badRequest", "msg": "line too long"]) }
@@ -122,15 +133,80 @@ final class DisplayHelperCore {
 
   private func run(_ o: [String: Any]) throws -> [String: Any] {
     switch o["cmd"] as? String {
+    case "hello":
+      var caps = ["display.capture"]
+      if binarySend != nil { caps.append("display.snapshot.v1") }
+      return ["version": 2, "capabilities": caps, "encodings": ["png", "bgra8-premul"]]
     case "displays":
       return ["displays": try capturer.displays().map(Self.json)]
     case "trusted":
       return ["screenRecording": permission.screenRecordingGranted()]
     case "capture":
       return try capture(o)
+    case "snapshot":
+      return try snapshot(o)
     default:
       throw HelperError(code: "unsupported", msg: "unknown command")
     }
+  }
+
+  private func snapshot(_ o: [String: Any]) throws -> [String: Any] {
+    guard let binarySend else {
+      throw HelperError(code: "unsupported", msg: "binary v2 mode not enabled")
+    }
+    guard let reqNum = o["requestId"] as? NSNumber else {
+      throw HelperError(code: "badRequest", msg: "requestId must be an unsigned integer")
+    }
+    let reqId = reqNum.uint64Value
+    guard let idText = o["displayId"] as? String, let id = UInt32(idText) else {
+      throw HelperError(code: "badRequest", msg: "displayId must be a numeric string")
+    }
+    let encStr = (o["encoding"] as? String) ?? "png"
+    guard encStr == "png" || encStr == "bgra8-premul" else {
+      throw HelperError(code: "badRequest", msg: "encoding must be png or bgra8-premul", reason: "badFormat")
+    }
+    let maxBytes = (o["maxBytes"] as? Int) ?? (160 * 1024 * 1024)
+    guard maxBytes > 0 else { throw HelperError(code: "badRequest", msg: "maxBytes must be positive", reason: "badMaxBytes") }
+    var region: PixelRegion?
+    if let r = o["region"] as? [String: Any] {
+      guard let x = r["x"] as? Int, let y = r["y"] as? Int, let w = r["w"] as? Int, let h = r["h"] as? Int else {
+        throw HelperError(code: "badRequest", msg: "region must be whole pixels", reason: "badRegion")
+      }
+      region = PixelRegion(x: x, y: y, w: w, h: h)
+    }
+    guard let display = try capturer.displays().first(where: { $0.id == id }) else {
+      throw HelperError(code: "notFound", msg: "no display with this id", reason: "unknownDisplay")
+    }
+    let r = try RegionMath.validate(region, in: display)
+    guard permission.screenRecordingGranted() else {
+      throw HelperError(code: "consentNeeded", msg: "Screen Recording is not granted to this helper; it never asks for it",
+                        reason: "screenRecordingNotGranted")
+    }
+    let tsNs = DispatchTime.now().uptimeNanoseconds
+    let image = try capturer.capture(display: display, region: r)
+    guard image.width == r.w, image.height == r.h, image.bgra.count == r.w * r.h * 4 else {
+      throw HelperError(code: "internal", msg: "capturer returned an image of another size")
+    }
+    let payload: Data
+    if encStr == "bgra8-premul" {
+      payload = Data(image.bgra)
+    } else {
+      payload = try encoder.encode(image, format: .png, quality: 1)
+    }
+    guard payload.count <= maxBytes else {
+      throw HelperError(code: "resourceLimit", msg: "snapshot exceeds maxBytes", reason: "maxBytesExceeded")
+    }
+    try binarySend(reqId, payload)
+    return [
+      "requestId": reqId,
+      "encoding": encStr,
+      "width": image.width,
+      "height": image.height,
+      "stride": image.width * 4,
+      "colorSpace": "sRGB",
+      "length": payload.count,
+      "capturedAtMonotonicNs": String(tsNs),
+    ]
   }
 
   private func capture(_ o: [String: Any]) throws -> [String: Any] {

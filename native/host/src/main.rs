@@ -486,7 +486,7 @@ fn main() {
             Some(std::sync::Arc::new(SyntheticDisplays::lab())
                 as std::sync::Arc<dyn DisplayProvider>)
         } else if let Some(p) = &display_helper {
-            match monio_native_host::line_helper::HelperDisplay::spawn(std::path::Path::new(p)) {
+            match monio_native_host::line_helper::HelperDisplay::spawn_v2(std::path::Path::new(p)) {
                 Ok(d) => Some(std::sync::Arc::new(d)),
                 Err(e) => {
                     eprintln!("cannot start display helper {p}: {e}");

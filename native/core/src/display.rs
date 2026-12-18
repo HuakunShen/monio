@@ -11,6 +11,7 @@
 //! is never clamped, so a caller can not mistake a cut-off image for the area it asked about.
 use crate::error::{ErrorCode, RpcError};
 use serde_json::Value;
+use std::sync::Arc;
 
 pub const CAPABILITY: &str = "screen.display.read";
 /// Largest edge of a region, and largest region area (an 8K display is 33 M pixels).
@@ -18,6 +19,16 @@ pub const MAX_REGION_DIM: u64 = 32_768;
 pub const MAX_REGION_PIXELS: u64 = 64 * 1024 * 1024;
 /// The image travels inline (base64) in one control frame (256 KiB); this is the largest image that fits.
 pub const INLINE_MAX_BYTES: u64 = 180_000;
+/// Single high-resolution snapshot payload limit (160 MiB; fits uncompressed 8K BGRA8).
+pub const MAX_SNAPSHOT_BYTES: u64 = 160 * 1024 * 1024;
+/// Host-wide staged snapshot byte budget across all active sessions (320 MiB).
+pub const HOST_SNAPSHOT_BUDGET_BYTES: u64 = 320 * 1024 * 1024;
+/// Maximum unclaimed snapshots held concurrently per session.
+pub const MAX_UNCLAIMED_SNAPSHOTS_PER_SESSION: usize = 2;
+/// Default ticket attachment deadline for staged snapshots.
+pub const SNAPSHOT_ATTACH_WITHIN_MS: u64 = 5_000;
+/// Maximum binary chunk size streamed per snapshot packet (1 MiB).
+pub const SNAPSHOT_CHUNK_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DisplayInfo {
@@ -76,6 +87,45 @@ pub struct Shot {
     pub format: Format,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotEncoding {
+    Png,
+    Bgra8Premul,
+}
+
+impl SnapshotEncoding {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "png" => Some(Self::Png),
+            "bgra8-premul" => Some(Self::Bgra8Premul),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Bgra8Premul => "bgra8-premul",
+        }
+    }
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Bgra8Premul => "application/x-monio-bgra8-premul",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SnapshotBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub encoding: SnapshotEncoding,
+    pub color_space: String,
+    pub captured_at_monotonic_ns: u64,
+    pub bytes: Arc<[u8]>,
+}
+
 pub trait DisplayProvider: Send + Sync {
     fn name(&self) -> &'static str;
     fn is_simulated(&self) -> bool;
@@ -90,6 +140,33 @@ pub trait DisplayProvider: Send + Sync {
         format: Format,
         max_bytes: u64,
     ) -> Result<Shot, RpcError>;
+    /// Full-resolution snapshot suitable for two-stage binary transport. Defaults to encoding `Png` via `capture`
+    /// unless overridden by a binary-capable provider.
+    fn snapshot(
+        &self,
+        display: &DisplayInfo,
+        region: Region,
+        encoding: SnapshotEncoding,
+    ) -> Result<SnapshotBuffer, RpcError> {
+        if encoding != SnapshotEncoding::Png {
+            return Err(RpcError::new(
+                ErrorCode::Unsupported,
+                "display.snapshot",
+                "provider does not support raw bgra8-premul snapshot encoding",
+            )
+            .reason("formatUnsupported"));
+        }
+        let shot = self.capture(display, region, Format::Png, MAX_SNAPSHOT_BYTES)?;
+        Ok(SnapshotBuffer {
+            width: shot.width,
+            height: shot.height,
+            stride: shot.width.saturating_mul(4),
+            encoding,
+            color_space: "sRGB".into(),
+            captured_at_monotonic_ns: 0,
+            bytes: Arc::from(shot.bytes.into_boxed_slice()),
+        })
+    }
     /// Whether Screen Recording is granted (read-only), when the provider can tell.
     fn screen_recording(&self) -> Option<bool> {
         None
@@ -245,6 +322,44 @@ impl DisplayProvider for SyntheticDisplays {
             width: r.w,
             height: r.h,
             format,
+        })
+    }
+    fn snapshot(
+        &self,
+        display: &DisplayInfo,
+        r: Region,
+        encoding: SnapshotEncoding,
+    ) -> Result<SnapshotBuffer, RpcError> {
+        let tag = Self::tag(&display.id);
+        let bytes: Arc<[u8]> = match encoding {
+            SnapshotEncoding::Png => {
+                let mut rgb = Vec::with_capacity(r.w as usize * r.h as usize * 3);
+                for row in 0..r.h {
+                    for col in 0..r.w {
+                        rgb.extend_from_slice(&synthetic_pixel(tag, r.x + col, r.y + row));
+                    }
+                }
+                Arc::from(png_rgb_stored(r.w, r.h, &rgb).into_boxed_slice())
+            }
+            SnapshotEncoding::Bgra8Premul => {
+                let mut bgra = Vec::with_capacity(r.w as usize * r.h as usize * 4);
+                for row in 0..r.h {
+                    for col in 0..r.w {
+                        let [red, green, blue] = synthetic_pixel(tag, r.x + col, r.y + row);
+                        bgra.extend_from_slice(&[blue, green, red, 255]);
+                    }
+                }
+                Arc::from(bgra.into_boxed_slice())
+            }
+        };
+        Ok(SnapshotBuffer {
+            width: r.w,
+            height: r.h,
+            stride: r.w.saturating_mul(4),
+            encoding,
+            color_space: "sRGB".into(),
+            captured_at_monotonic_ns: 1,
+            bytes,
         })
     }
 }

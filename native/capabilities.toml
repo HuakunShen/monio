@@ -106,7 +106,7 @@ risk = "act"
 [group.display]
 capabilities = ["screen.display.read"]
 cargo_feature = "display"
-rpc_methods = ["display.list", "display.pick", "display.capture"]
+rpc_methods = ["display.list", "display.pick", "display.capture", "display.snapshot", "display.snapshotRelease"]
 mcp_tools = ["monio_list_displays", "monio_screenshot_display", "monio_zoom"]
 risk = "read"
 

@@ -119,7 +119,13 @@ pub const GROUPS: &[Group] = &[
     // display (G7): screenshot of a whole display or a region. Distinct from `screen.read` (frames of an approved
     // window). Risk `read`; the host additionally requires a per-session display approval (`display.pick`).
     g("display", &["screen.display.read"], Some("display"), "read")
-        .methods(&["display.list", "display.pick", "display.capture"])
+        .methods(&[
+            "display.list",
+            "display.pick",
+            "display.capture",
+            "display.snapshot",
+            "display.snapshotRelease",
+        ])
         .tools(&[
             "monio_list_displays",
             "monio_screenshot_display",
