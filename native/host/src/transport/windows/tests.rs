@@ -3219,8 +3219,7 @@ fn ws1a_b3_1_foreign_write_dac_race_and_b3_4_narrowed_handle() {
             "unexpected hardened DACL after foreign attack: {dacl}"
         );
         let self_ssi = apply_hardened_pipe_dacl(raw_h0, &init_sddl)
-            .err()
-            .expect("narrowed handle 0 must not allow SetSecurityInfo");
+            .expect_err("narrowed handle 0 must not allow SetSecurityInfo");
         assert_eq!(
             self_ssi.raw_os_error(),
             Some(ERROR_ACCESS_DENIED.0 as i32),
