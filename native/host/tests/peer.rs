@@ -4,7 +4,7 @@
 #![cfg(target_os = "macos")]
 use monio_native_client::Client;
 use monio_native_core::capture::SyntheticProvider;
-use monio_native_host::{Approve, HostConfig, start};
+use monio_native_host::{Approve, HostConfig, HostOptions, PeerAnchor, start, start_with_options};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -21,6 +21,11 @@ fn cfg(d: &Path, req: Option<&str>) -> HostConfig {
         require_challenge: false,
         peer_requirement: req.map(String::from),
     }
+}
+fn none_anchor_opts() -> HostOptions {
+    let mut opts = HostOptions::default();
+    opts.peer_anchor = PeerAnchor::None;
+    opts
 }
 fn work(tag: &str) -> PathBuf {
     let d = PathBuf::from(std::env::var("TMPDIR").unwrap_or("/tmp".into()))
@@ -69,14 +74,15 @@ fn child_connect() {
 fn only_a_peer_with_the_required_signing_identifier_is_served() {
     let w = work("id");
     let rt = w.join("rt");
-    let h = start(
+    let h = start_with_options(
         cfg(&rt, Some("identifier \"monio.peer.ok\"")),
         SyntheticProvider::lab(Duration::from_millis(5)),
+        none_anchor_opts(),
     )
     .unwrap();
     assert!(
         run_child(&signed_copy(&w, "monio.peer.ok"), &rt),
-        "matching identifier is served"
+        "matching identifier is served under PeerAnchor::None"
     );
     assert!(
         !run_child(&signed_copy(&w, "monio.peer.other"), &rt),
@@ -85,6 +91,18 @@ fn only_a_peer_with_the_required_signing_identifier_is_served() {
     // This process (the test runner, a different identifier) is refused too.
     assert!(Client::connect(&rt, "parent").is_err());
     drop(h); // stop the host BEFORE removing its socket directory (shutdown connects to the socket)
+    // A4: under the default AppleGeneric anchor, an ad-hoc peer matching `identifier` MUST be refused.
+    let rt_def = w.join("rt-default-anchor");
+    let h_def = start(
+        cfg(&rt_def, Some("identifier \"monio.peer.ok\"")),
+        SyntheticProvider::lab(Duration::from_millis(5)),
+    )
+    .unwrap();
+    assert!(
+        !run_child(&signed_copy(&w, "monio.peer.ok"), &rt_def),
+        "default AppleGeneric anchor must reject ad-hoc signed peer even when identifier matches"
+    );
+    drop(h_def);
     let _ = std::fs::remove_dir_all(&w);
 }
 

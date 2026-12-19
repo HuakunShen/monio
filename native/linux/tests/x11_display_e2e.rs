@@ -173,8 +173,8 @@ fn host_serves_real_x11_display_capture_and_binary_snapshot_v1_e2e() {
 
     let mut c = Client::connect(&rt, "disp-e2e-c").unwrap();
     assert!(
-        c.hello.features.iter().any(|f| f == "display.snapshot.v1"),
-        "hello must advertise display.snapshot.v1: {:?}",
+        c.hello.features.iter().any(|f| f == "display.snapshot.v2"),
+        "hello must advertise display.snapshot.v2: {:?}",
         c.hello.features
     );
     let desc = c.describe().unwrap();

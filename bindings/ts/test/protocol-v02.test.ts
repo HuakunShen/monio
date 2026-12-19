@@ -105,14 +105,14 @@ test("hostId is stable within one host and hostVersion is exposed", { skip: SKIP
     await using b = await h.client("p2b");
     assert.match(a.hostId, /^[0-9a-f]{16}$/);
     assert.equal(a.hostId, b.hostId);
-    assert.equal(a.hostVersion, "0.2");
+    assert.equal(a.hostVersion, "0.3");
   } finally {
     await h.stop();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("openSession sends the pinned hostId and protocolVersion 0.2", async () => {
+test("openSession sends the pinned hostId and protocolVersion 0.3", async () => {
   const s = await scriptedHost(CURRENT);
   try {
     await using c = await MonioClient.connect({ runtimeDir: s.dir, name: "p2-open", token: SCRIPT_TOKEN });
@@ -120,7 +120,10 @@ test("openSession sends the pinned hostId and protocolVersion 0.2", async () => 
     await c.openSession();
     assert.equal(s.opens.length, 1);
     assert.equal(s.opens[0].hostId, SCRIPT_EPOCH);
-    assert.equal(s.opens[0].protocolVersion, "0.2");
+    assert.equal(s.opens[0].protocolVersion, "0.3");
+    // A6.2: against a 0.2 host lacking data.attach.connKey.v1, openDataChannel refuses locally.
+    await assert.rejects(c.openDataChannel("sub-1"), (e: unknown) =>
+      e instanceof MonioError && e.code === "unsupported" && e.reason === "versionMismatch");
   } finally {
     await s.close();
     fs.rmSync(s.dir, { recursive: true, force: true });
@@ -128,7 +131,7 @@ test("openSession sends the pinned hostId and protocolVersion 0.2", async () => 
 });
 
 test("a host that needs a newer client is refused locally, before any session", async () => {
-  const s = await scriptedHost({ ...CURRENT, minClientVersion: "0.3", protocolVersion: "0.3", minor: 3 });
+  const s = await scriptedHost({ ...CURRENT, minClientVersion: "0.4", protocolVersion: "0.4", minor: 4 });
   try {
     await assert.rejects(MonioClient.connect({ runtimeDir: s.dir, name: "p2-future", token: SCRIPT_TOKEN }), (e: unknown) =>
       e instanceof MonioError && e.code === "unsupported" && e.reason === "versionMismatch");

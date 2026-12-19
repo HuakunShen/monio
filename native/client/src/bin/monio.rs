@@ -71,7 +71,10 @@ fn main() {
     };
     #[cfg(feature = "mcp")]
     if cmd == "mcp" && token_env.is_some() {
-        fail("--token-env", "mcp connects with the token file only");
+        fail(
+            "--token-env",
+            "mcp connects with the token file only (unsupported for --token-fd / handle-spawned hosts)",
+        );
     }
     #[cfg(feature = "mcp")]
     if cmd == "mcp" {

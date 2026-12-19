@@ -802,10 +802,29 @@ fn data_channel_ticket_is_single_use_and_session_bound() {
         .call("capture.dataChannel", json!({"subscription": sub}))
         .unwrap();
     let ticket = t["ticket"].as_str().unwrap().to_string();
+    let holder_proof = proof(c.conn_key(), "capture", &[&sub, &ticket]);
     assert!(DataChannel::attach(&d.join("host.sock"), "0123456789abcdef", 1 << 20).is_err());
-    assert!(DataChannel::attach(&d.join("host.sock"), &ticket, 1 << 20).is_ok());
     assert!(
-        DataChannel::attach(&d.join("host.sock"), &ticket, 1 << 20).is_err(),
+        DataChannel::attach_with_proof(
+            &d.join("host.sock"),
+            "capture",
+            &sub,
+            &ticket,
+            &holder_proof,
+            1 << 20
+        )
+        .is_ok()
+    );
+    assert!(
+        DataChannel::attach_with_proof(
+            &d.join("host.sock"),
+            "capture",
+            &sub,
+            &ticket,
+            &holder_proof,
+            1 << 20
+        )
+        .is_err(),
         "a ticket cannot be replayed"
     );
     // Another session cannot mint a ticket for this subscription.

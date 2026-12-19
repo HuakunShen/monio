@@ -49,13 +49,30 @@ fn open_audio(d: &Path, name: &str) -> (Client, String) {
 }
 fn attach(c: &mut Client, d: &Path, method: &str, sub: &str) -> Stream {
     let t = c.call(method, json!({"subscription": sub})).unwrap();
+    let ticket = t["ticket"].as_str().unwrap();
+    let (kind, label) = if method == "audio.dataChannel" {
+        ("audio", "audio")
+    } else {
+        ("capture", "capture")
+    };
+    let holder_proof = monio_native_core::protocol::proof(c.conn_key(), label, &[sub, ticket]);
     let mut raw = connect_raw(d).unwrap();
     raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     write_frame(
         &mut raw,
-        json!({"jsonrpc":"2.0","id":"a","method":"data.attach","params":{"ticket":t["ticket"]}})
-            .to_string()
-            .as_bytes(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "a",
+            "method": "data.attach",
+            "params": {
+                "kind": kind,
+                "subscription": sub,
+                "ticket": ticket,
+                "proof": holder_proof,
+            }
+        })
+        .to_string()
+        .as_bytes(),
     )
     .unwrap();
     let r: Value = serde_json::from_slice(&read_frame(&mut raw).unwrap().unwrap()).unwrap();

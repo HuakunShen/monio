@@ -84,6 +84,8 @@ fn main() {
     let mut exit_when_parent_dies = false;
     let mut require_challenge = false;
     let mut peer_requirement: Option<String> = None;
+    let mut peer_anchor = monio_native_host::PeerAnchor::default();
+    let mut peer_anchor_explicit = false;
     let mut approval_cmd: Option<String> = None;
     let mut allow_weak_peer = false;
     let mut helper: Option<String> = None;
@@ -195,6 +197,24 @@ fn main() {
                         "--peer-requirement needs a code-signing requirement and is macOS only"
                     );
                     std::process::exit(2);
+                }
+            }
+            "--peer-anchor" => {
+                let raw = a.next().filter(|v| !v.is_empty()).unwrap_or_else(|| {
+                    eprintln!(
+                        "--peer-anchor needs one of: apple-generic|apple|root:<40 hex>|cdhash:<40 hex>|trusted|none"
+                    );
+                    std::process::exit(2);
+                });
+                match monio_native_host::PeerAnchor::parse(&raw) {
+                    Ok(anchor) => {
+                        peer_anchor = anchor;
+                        peer_anchor_explicit = true;
+                    }
+                    Err(e) => {
+                        eprintln!("--peer-anchor rejected: {e}");
+                        std::process::exit(2);
+                    }
                 }
             }
             "--allow-weak-peer-requirement" => allow_weak_peer = true,
@@ -430,11 +450,22 @@ fn main() {
         let (n, sim) = (provider.name(), provider.is_simulated());
         format!("{n}{}", if sim { " (synthetic, simulated)" } else { "" })
     };
-    if let Some(r) = &peer_requirement
-        && let Err(e) = monio_native_host::peer::validate_requirement(r, allow_weak_peer)
-    {
-        eprintln!("--peer-requirement rejected: {e}");
-        std::process::exit(2);
+    if let Some(r) = &peer_requirement {
+        if let Err(e) = monio_native_host::peer::validate_requirement_with_anchor(
+            r,
+            &peer_anchor,
+            allow_weak_peer,
+        ) {
+            eprintln!("--peer-requirement rejected: {e}");
+            std::process::exit(2);
+        }
+        if monio_native_host::peer::is_unpinned_apple_generic_requirement(r, &peer_anchor) {
+            eprintln!(
+                "warning: peer requirement uses `anchor apple generic` + `identifier` without a team/leaf/root/cdhash pin; any Apple-issued signing certificate can satisfy it"
+            );
+        }
+    } else if peer_anchor_explicit {
+        eprintln!("warning: --peer-anchor is ignored when --peer-requirement is not set");
     }
     #[allow(unused_mut)]
     let mut desktop = monio_native_host::DesktopBackends::default();
@@ -753,7 +784,9 @@ fn main() {
         &scroll_helper,
         enable_obs,
     );
-    match monio_native_host::start_with(
+    let mut host_opts = monio_native_host::HostOptions::default();
+    host_opts.peer_anchor = peer_anchor;
+    match monio_native_host::start_with_backends_and_options(
         HostConfig {
             runtime_dir: runtime_dir.clone(),
             approve,
@@ -772,6 +805,7 @@ fn main() {
         },
         provider,
         desktop,
+        host_opts,
     ) {
         Ok(h) => {
             // Credentials live in a 0600 file, never argv/env/logs.

@@ -86,11 +86,28 @@ test("data channel: frames arrive as raw bytes, ticket is single use, stop close
     assert.equal(f.status, "live");
     const g = await ch.next({ timeoutMs: 2000 });
     assert.ok(g.seq > f.seq);
-    // a ticket cannot be replayed
+    // a ticket cannot be replayed, and raw ticket without proof is refused
     const tk = await c.call("capture.dataChannel", { subscription: sub.id });
     const { DataChannel } = await import("../src/index.ts");
-    await (await DataChannel.attach(path.join(dir, "host.sock"), tk.ticket, tk.maxFrameBytes)).dispose();
-    await assert.rejects(DataChannel.attach(path.join(dir, "host.sock"), tk.ticket, tk.maxFrameBytes));
+    const crypto = await import("node:crypto");
+    const makeProof = (key: string, label: string, parts: string[]) => {
+      const h = crypto.createHmac("sha256", key);
+      for (const p of [label, ...parts]) {
+        const b = Buffer.from(p, "utf8");
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(b.length);
+        h.update(len);
+        h.update(b);
+      }
+      return h.digest("hex");
+    };
+    const p = makeProof(c.connKey, "capture", [sub.id, tk.ticket]);
+    await assert.rejects(
+      DataChannel.attach(path.join(dir, "host.sock"), tk.ticket, tk.maxFrameBytes),
+      (e: MonioError) => e.code === "notAuthorized" && e.reason === "invalidProof",
+    );
+    await (await DataChannel.attachWithProof(path.join(dir, "host.sock"), "capture", sub.id, tk.ticket, p, tk.maxFrameBytes)).dispose();
+    await assert.rejects(DataChannel.attachWithProof(path.join(dir, "host.sock"), "capture", sub.id, tk.ticket, p, tk.maxFrameBytes));
     await c.call("session.stop");
     await assert.rejects(ch.next({ timeoutMs: 500 }));
   } finally { child.kill(); }

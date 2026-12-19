@@ -139,3 +139,27 @@ fn missing_binary_is_a_spawn_error_not_a_panic() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn unix_handle_uses_token_fd_without_token_file_and_rejects_caller_token_fd() {
+    let root = tmp_root("t8-tokfd");
+    let mut bad = opts(&root);
+    bad.args.push("--token-fd".into());
+    bad.args.push("3".into());
+    match HostHandle::start(bad) {
+        Err(HostError::Spawn(msg)) => assert!(msg.contains("--token-fd"), "{msg}"),
+        Err(e) => panic!("expected Spawn error, got {e}"),
+        Ok(_) => panic!("caller-supplied --token-fd must be rejected"),
+    }
+    let h = HostHandle::start(opts(&root)).unwrap();
+    assert!(
+        !root.join("rt").join("host.token").exists(),
+        "Unix HostHandle must pass token via --token-fd and omit host.token"
+    );
+    assert!(h.token().is_some());
+    let mut c = h.connect("tokfd-client").unwrap();
+    assert!(c.describe().is_ok());
+    drop(c);
+    h.stop().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

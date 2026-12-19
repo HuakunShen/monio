@@ -62,7 +62,11 @@ pub fn host_restarted_error(stage: &str) -> ClientError {
 pub struct Client {
     sock: std::path::PathBuf,
     stream: Stream,
-    token: String,
+    /// Per-connection key derived at `host.hello` (`proof(token, "conn", [serverNonce, clientNonce])`).
+    /// The raw host token is dropped immediately after handshake (F6).
+    conn_key: String,
+    /// True when the host reported protocol >= 0.3 and advertised `data.attach.connKey.v1` (A6.2).
+    data_conn_key_supported: bool,
     next: u64,
     pub hello: HelloResult,
     /// The host process this client is pinned to (`hostId`, or `hostEpoch` from a pre-0.2 host).
@@ -102,7 +106,8 @@ impl Client {
         let mut c = Client {
             sock: sock.to_path_buf(),
             stream,
-            token: token.to_string(),
+            conn_key: String::new(),
+            data_conn_key_supported: false,
             next: 1,
             hello: HelloResult {
                 major: 0,
@@ -147,7 +152,12 @@ impl Client {
         c.hello = serde_json::from_value(h).map_err(|e| ClientError::Protocol(e.to_string()))?;
         let want =
             monio_native_core::protocol::proof(token, "host", &[&cn, &sn, &c.hello.host_epoch]);
-        if c.hello.host_proof.as_deref() != Some(want.as_str()) {
+        if !c
+            .hello
+            .host_proof
+            .as_deref()
+            .is_some_and(|p| ct_eq(p, &want))
+        {
             return Err(ClientError::Protocol(
                 "host failed to prove it holds the token".into(),
             ));
@@ -177,6 +187,10 @@ impl Client {
                 ));
             }
         }
+        // A6.2: check host version/feature support for connKey-bound data channels BEFORE dropping raw token.
+        c.data_conn_key_supported = c.host_version() >= (0, 3)
+            && c.hello.features.iter().any(|f| f == DATA_CONN_KEY_FEATURE);
+        c.conn_key = monio_native_core::protocol::proof(token, "conn", &[&sn, &cn]);
         Ok(c)
     }
 
@@ -194,14 +208,49 @@ impl Client {
         Ok(c)
     }
 
+    /// Connect with an in-memory token and require the host to be `expected_host_id` (for `--token-fd` hosts).
+    pub fn connect_pinned_with_token(
+        runtime_dir: &Path,
+        name: &str,
+        token: &str,
+        expected_host_id: &str,
+    ) -> Result<Self, ClientError> {
+        let c = Self::connect_with_token(runtime_dir, name, token)?;
+        if c.host_id != expected_host_id {
+            return Err(host_restarted_error("connect"));
+        }
+        Ok(c)
+    }
+
     /// The host process this client is pinned to (random per host start).
     pub fn host_id(&self) -> &str {
         &self.host_id
     }
 
-    /// Session authentication token held by this client (for bound data-channel proofs).
-    pub fn token(&self) -> &str {
-        &self.token
+    /// Per-connection key derived at `host.hello` for HMAC-bound data-channel proofs.
+    /// The raw host token is never retained after handshake.
+    pub fn conn_key(&self) -> &str {
+        &self.conn_key
+    }
+
+    /// True when the connected host supports protocol 0.3 `connKey`-bound data channels.
+    pub fn supports_conn_key_data_channels(&self) -> bool {
+        self.data_conn_key_supported
+    }
+
+    fn require_data_conn_key(&self, stage: &str) -> Result<(), ClientError> {
+        if !self.data_conn_key_supported {
+            return Err(ClientError::Rpc(
+                RpcError::new(
+                    monio_native_core::error::ErrorCode::Unsupported,
+                    stage,
+                    "host does not support protocol 0.3 connKey data-channel proofs",
+                )
+                .reason("versionMismatch")
+                .next("upgrade"),
+            ));
+        }
+        Ok(())
     }
 
     /// The host's own protocol version (major, minor); a pre-0.2 host reports only the negotiated one.
@@ -319,16 +368,33 @@ impl Client {
     /// Frames are pulled: one request, one header plus exactly `len` bytes. Closing the control
     /// connection or stopping the session closes this channel too.
     pub fn data_channel(&mut self, sub: &str) -> Result<DataChannel, ClientError> {
+        self.require_data_conn_key("capture.dataChannel")?;
         let t = self.call("capture.dataChannel", json!({"subscription": sub}))?;
         let ticket = t["ticket"]
             .as_str()
             .ok_or_else(|| ClientError::Protocol("no ticket".into()))?
             .to_string();
         let max = t["maxFrameBytes"].as_u64().unwrap_or(0) as usize;
-        DataChannel::attach(&self.sock, &ticket, max)
+        let holder_proof =
+            monio_native_core::protocol::proof(&self.conn_key, "capture", &[sub, &ticket]);
+        DataChannel::attach_with_proof(&self.sock, "capture", sub, &ticket, &holder_proof, max)
+    }
+    /// Open a FIFO audio data channel for an audio subscription (`audio.dataChannel`).
+    pub fn audio_channel(&mut self, sub: &str) -> Result<DataChannel, ClientError> {
+        self.require_data_conn_key("audio.dataChannel")?;
+        let t = self.call("audio.dataChannel", json!({"subscription": sub}))?;
+        let ticket = t["ticket"]
+            .as_str()
+            .ok_or_else(|| ClientError::Protocol("no ticket".into()))?
+            .to_string();
+        let max = t["maxFrameBytes"].as_u64().unwrap_or(0) as usize;
+        let holder_proof =
+            monio_native_core::protocol::proof(&self.conn_key, "audio", &[sub, &ticket]);
+        DataChannel::attach_with_proof(&self.sock, "audio", sub, &ticket, &holder_proof, max)
     }
     /// Two-stage high-resolution snapshot (`display.snapshot` -> bound binary channel).
     pub fn snapshot(&mut self, params: Value) -> Result<SnapshotPayload, ClientError> {
+        self.require_data_conn_key("display.snapshot")?;
         let meta = self.call("display.snapshot", params)?;
         let snapshot_id = meta["snapshotId"]
             .as_str()
@@ -341,14 +407,15 @@ impl Client {
         ch.read(attach_ms.max(5_000))
     }
 
-    /// Attach to a staged snapshot ticket using this client's token proof.
+    /// Attach to a staged snapshot ticket using this client's `connKey`-bound proof.
     pub fn attach_snapshot(
         &self,
         snapshot_id: &str,
         ticket: &str,
     ) -> Result<SnapshotChannel, ClientError> {
+        self.require_data_conn_key("display.snapshot")?;
         let holder_proof =
-            monio_native_core::protocol::proof(&self.token, "snapshot", &[snapshot_id, ticket]);
+            monio_native_core::protocol::proof(&self.conn_key, "snapshot", &[snapshot_id, ticket]);
         SnapshotChannel::attach_with_proof(&self.sock, snapshot_id, ticket, &holder_proof)
     }
 
@@ -374,7 +441,8 @@ pub struct DataChannel {
     max: usize,
 }
 impl DataChannel {
-    /// Attach with a ticket (public so tests can present a wrong or replayed one).
+    /// Attach with a raw ticket (no proof; rejected with `invalidProof` on 0.3 hosts, kept for
+    /// socket-permission, stale-host, and negative tests).
     pub fn attach(sock: &Path, ticket: &str, max: usize) -> Result<Self, ClientError> {
         let stream = transport::connect(sock)?;
         let mut d = DataChannel {
@@ -383,6 +451,32 @@ impl DataChannel {
             max,
         };
         d.roundtrip("data.attach", json!({"ticket": ticket}))?;
+        Ok(d)
+    }
+    /// Attach with an explicit kind, subscription id, ticket, and `connKey`-keyed HMAC holder proof.
+    pub fn attach_with_proof(
+        sock: &Path,
+        kind: &str,
+        subscription: &str,
+        ticket: &str,
+        holder_proof: &str,
+        max: usize,
+    ) -> Result<Self, ClientError> {
+        let stream = transport::connect(sock)?;
+        let mut d = DataChannel {
+            stream,
+            next: 1,
+            max,
+        };
+        d.roundtrip(
+            "data.attach",
+            json!({
+                "kind": kind,
+                "subscription": subscription,
+                "ticket": ticket,
+                "proof": holder_proof,
+            }),
+        )?;
         Ok(d)
     }
     fn roundtrip(&mut self, method: &str, params: Value) -> Result<Value, ClientError> {

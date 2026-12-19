@@ -43,9 +43,9 @@ fn describe_and_hello_report_the_versions() {
         version_string(MIN_CLIENT_VERSION)
     );
     let d = r.ok("host.describe", json!({}));
-    assert_eq!(d["protocolVersion"], "0.2");
+    assert_eq!(d["protocolVersion"], "0.3");
     assert_eq!(d["minClientVersion"], "0.1");
-    assert_eq!(d["protocol"], json!({"major": 0, "minor": 2}));
+    assert_eq!(d["protocol"], json!({"major": 0, "minor": 3}));
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -132,8 +132,8 @@ fn fake_future_minor_client_is_served_and_unknown_features_are_ignored() {
     assert_eq!(o["granted"], json!(["metadata.list", "screen.read"]));
     assert_eq!(o["denied"], json!(["screen.teleport"]));
     assert_eq!(o["deniedReasons"]["screen.teleport"], "unknownCapability");
-    assert_eq!(o["protocolVersion"], "0.2");
-    assert_eq!(o["hostProtocolVersion"], "0.2");
+    assert_eq!(o["protocolVersion"], "0.3");
+    assert_eq!(o["hostProtocolVersion"], "0.3");
     // The session works.
     assert!(
         r.ok("targets.list", json!({}))["targets"]

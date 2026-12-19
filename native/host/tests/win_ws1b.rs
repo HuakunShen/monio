@@ -149,10 +149,19 @@ fn win_ws1b_child_helper() {
         }
         "ws5b_steal_ticket" => {
             let rt = PathBuf::from(std::env::var("MONIO_WS1B_RT").unwrap());
+            let sub = std::env::var("MONIO_WS1B_SUB").unwrap();
             let ticket = std::env::var("MONIO_WS1B_TICKET").unwrap();
-            let err = DataChannel::attach(&rt.join("host.sock"), &ticket, 64 * 1024 * 1024)
-                .err()
-                .expect("different PID must not attach parent's subscription ticket");
+            let proof = std::env::var("MONIO_WS1B_PROOF").unwrap();
+            let err = DataChannel::attach_with_proof(
+                &rt.join("host.sock"),
+                "capture",
+                &sub,
+                &ticket,
+                &proof,
+                64 * 1024 * 1024,
+            )
+            .err()
+            .expect("different PID must not attach parent's subscription ticket");
             match err {
                 ClientError::Rpc(r) => {
                     assert_eq!(r.code, ErrorCode::NotAuthorized);
@@ -465,14 +474,31 @@ fn ws1b_unauthenticated_and_data_channel_fail_closed() {
         .unwrap()
         .to_string();
 
-    let mut ch = DataChannel::attach(&rt.join("host.sock"), &cap_ticket, 64 * 1024 * 1024).unwrap();
+    let cap_proof =
+        monio_native_core::protocol::proof(c.conn_key(), "capture", &[&sub, &cap_ticket]);
+    let mut ch = DataChannel::attach_with_proof(
+        &rt.join("host.sock"),
+        "capture",
+        &sub,
+        &cap_ticket,
+        &cap_proof,
+        64 * 1024 * 1024,
+    )
+    .unwrap();
     let (meta, bytes) = ch.next(2000, None, false).unwrap();
     assert!(meta.seq >= 1 && !bytes.is_empty());
 
     // Double-attach of consumed ticket must fail closed.
-    let err_dup = DataChannel::attach(&rt.join("host.sock"), &cap_ticket, 64 * 1024 * 1024)
-        .err()
-        .unwrap();
+    let err_dup = DataChannel::attach_with_proof(
+        &rt.join("host.sock"),
+        "capture",
+        &sub,
+        &cap_ticket,
+        &cap_proof,
+        64 * 1024 * 1024,
+    )
+    .err()
+    .unwrap();
     assert_eq!(rpc_code(err_dup), ErrorCode::NotAuthorized);
 
     // Forged ticket fails closed.
@@ -482,14 +508,16 @@ fn ws1b_unauthenticated_and_data_channel_fail_closed() {
     assert_eq!(rpc_code(err_attach), ErrorCode::NotAuthorized);
 
     // Cross-process wrong-PID negative control: a child process (different kernel PID, same user
-    // and session) presenting a valid subscription ticket is refused with peerMismatch AND must
-    // NOT consume the parent's ticket.
+    // and session) presenting a valid subscription ticket + proof is refused with peerMismatch AND
+    // must NOT consume the parent's ticket.
     let sub_ticket2 = c
         .call("capture.dataChannel", json!({"subscription": sub}))
         .unwrap()["ticket"]
         .as_str()
         .unwrap()
         .to_string();
+    let sub_proof2 =
+        monio_native_core::protocol::proof(c.conn_key(), "capture", &[&sub, &sub_ticket2]);
     let exe = std::env::current_exe().unwrap();
     let steal = Command::new(&exe)
         .args([
@@ -500,7 +528,9 @@ fn ws1b_unauthenticated_and_data_channel_fail_closed() {
         ])
         .env("MONIO_WS1B_ROLE", "ws5b_steal_ticket")
         .env("MONIO_WS1B_RT", &rt)
+        .env("MONIO_WS1B_SUB", &sub)
         .env("MONIO_WS1B_TICKET", &sub_ticket2)
+        .env("MONIO_WS1B_PROOF", &sub_proof2)
         .output()
         .unwrap();
     assert!(
@@ -510,8 +540,15 @@ fn ws1b_unauthenticated_and_data_channel_fail_closed() {
         String::from_utf8_lossy(&steal.stderr)
     );
     // Legitimate parent process can still attach the unburned ticket!
-    let mut ch2 =
-        DataChannel::attach(&rt.join("host.sock"), &sub_ticket2, 64 * 1024 * 1024).unwrap();
+    let mut ch2 = DataChannel::attach_with_proof(
+        &rt.join("host.sock"),
+        "capture",
+        &sub,
+        &sub_ticket2,
+        &sub_proof2,
+        64 * 1024 * 1024,
+    )
+    .unwrap();
     assert!(ch2.next(2000, None, false).is_ok());
 
     #[cfg(feature = "audio")]
@@ -526,12 +563,24 @@ fn ws1b_unauthenticated_and_data_channel_fail_closed() {
             .as_str()
             .unwrap()
             .to_string();
+        let aud_proof =
+            monio_native_core::protocol::proof(c.conn_key(), "audio", &[&asub, &aud_ticket]);
         let mut raw_aud = connect_raw(&rt).unwrap();
         wire::write_frame(
             &mut raw_aud,
-            json!({"jsonrpc":"2.0","id":"a1","method":"data.attach","params":{"ticket":aud_ticket}})
-                .to_string()
-                .as_bytes(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "a1",
+                "method": "data.attach",
+                "params": {
+                    "kind": "audio",
+                    "subscription": asub,
+                    "ticket": aud_ticket,
+                    "proof": aud_proof,
+                }
+            })
+            .to_string()
+            .as_bytes(),
         )
         .unwrap();
         let ra: serde_json::Value =
@@ -579,7 +628,7 @@ fn ws5b_cross_process_snapshot_ticket_refused_with_peer_mismatch_even_with_valid
     let snap_id = meta["snapshotId"].as_str().unwrap().to_string();
     let ticket = meta["ticket"].as_str().unwrap().to_string();
     let holder_proof =
-        monio_native_core::protocol::proof(c.token(), "snapshot", &[&snap_id, &ticket]);
+        monio_native_core::protocol::proof(c.conn_key(), "snapshot", &[&snap_id, &ticket]);
 
     // Child process has a different kernel PID: even with the exact ticket + valid HMAC proof,
     // GetNamedPipeClientProcessId catches the mismatch and refuses with peerMismatch without burning.

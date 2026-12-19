@@ -16,7 +16,7 @@ use monio_native_core::record::{
     emit_indicator, emit_indicator_detail, final_dir, list_recoverable, secure_dir_check,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -140,16 +140,56 @@ struct Leftover {
     state: &'static str,
 }
 
+const MAX_DEDUPE_PER_SESSION: usize = 64;
+
 struct DedupeEntry {
     params_hash: u64,
     recording_id: String,
 }
 
 #[derive(Default)]
+struct SessionDedupe {
+    order: VecDeque<String>,
+    entries: HashMap<String, DedupeEntry>,
+}
+
+impl SessionDedupe {
+    fn remove(&mut self, cid: &str) {
+        if self.entries.remove(cid).is_some() {
+            self.order.retain(|k| k != cid);
+        }
+    }
+
+    fn insert(&mut self, cid: String, entry: DedupeEntry) {
+        self.order.retain(|k| k != &cid);
+        self.order.push_back(cid.clone());
+        self.entries.insert(cid, entry);
+    }
+
+    /// Evicts the oldest entry whose recording is no longer live. Returns `false` if every entry is live.
+    fn evict_oldest_non_live(&mut self, is_live_id: impl Fn(&str) -> bool) -> bool {
+        let pos = self.order.iter().position(|cid| {
+            self.entries
+                .get(cid)
+                .is_none_or(|e| !is_live_id(&e.recording_id))
+        });
+        let Some(idx) = pos else {
+            return false;
+        };
+        if let Some(cid) = self.order.remove(idx) {
+            self.entries.remove(&cid);
+        }
+        true
+    }
+}
+
+#[derive(Default)]
 struct Table {
     slots: Vec<Arc<JobSlot>>,
     leftovers: Vec<Leftover>,
-    dedupe: HashMap<(String, String), DedupeEntry>,
+    /// Per-session FIFO dedupe buckets (bounded by MAX_CONNECTIONS * MAX_DEDUPE_PER_SESSION;
+    /// dropped with the session in `forget_owner`).
+    dedupe: HashMap<String, SessionDedupe>,
 }
 
 pub(crate) struct RecordHost {
@@ -296,19 +336,170 @@ fn utc_now() -> String {
 }
 
 fn patch_manifest(dir: &Path, key: &str, val: Value) -> std::io::Result<()> {
-    let p = dir.join("manifest.json");
-    let mut v: Value = serde_json::from_slice(&std::fs::read(&p)?)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let Some(o) = v.as_object_mut() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "manifest is not an object",
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir_c = CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid dir"))?;
+        let dir_raw = unsafe {
+            libc::open(
+                dir_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if dir_raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_raw) };
+        let manifest_c = CString::new("manifest.json").unwrap();
+        let rd_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                manifest_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if rd_raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut rd_file = unsafe { std::fs::File::from_raw_fd(rd_raw) };
+        if !rd_file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "manifest is not a regular file",
+            ));
+        }
+        let mut buf = Vec::new();
+        rd_file.read_to_end(&mut buf)?;
+        drop(rd_file);
+
+        let mut v: Value = serde_json::from_slice(&buf)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let Some(o) = v.as_object_mut() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "manifest is not an object",
+            ));
+        };
+        o.insert(key.into(), val);
+        let out = serde_json::to_vec_pretty(&v).unwrap_or_default();
+
+        let tmp_name = format!(
+            ".manifest.json.{}.tmp",
+            monio_native_core::protocol::random_hex(8)
+        );
+        let tmp_c = CString::new(tmp_name.as_str()).unwrap();
+        let wr_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if wr_raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut wr_file = unsafe { std::fs::File::from_raw_fd(wr_raw) };
+        if let Err(e) = wr_file.write_all(&out).and_then(|()| wr_file.sync_all()) {
+            drop(wr_file);
+            unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+            return Err(e);
+        }
+        drop(wr_file);
+        let rn = unsafe {
+            libc::renameat(
+                dir_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                dir_fd.as_raw_fd(),
+                manifest_c.as_ptr(),
+            )
+        };
+        if rn != 0 {
+            let e = std::io::Error::last_os_error();
+            unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+            return Err(e);
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::io::{Read, Write};
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+        };
+
+        let p = dir.join("manifest.json");
+        let mut f = std::fs::OpenOptions::new().read(true).open(&p)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe {
+            GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "manifest must not be a reparse point",
+            ));
+        }
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        drop(f);
+        let mut v: Value = serde_json::from_slice(&buf)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let Some(o) = v.as_object_mut() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "manifest is not an object",
+            ));
+        };
+        o.insert(key.into(), val);
+        let tmp = dir.join(format!(
+            ".manifest.json.{}.tmp",
+            monio_native_core::protocol::random_hex(8)
         ));
-    };
-    o.insert(key.into(), val);
-    let tmp = dir.join("manifest.json.host-tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap_or_default())?;
-    std::fs::rename(&tmp, &p)
+        let mut tf = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let out = serde_json::to_vec_pretty(&v).unwrap_or_default();
+        if let Err(e) = tf.write_all(&out).and_then(|()| tf.sync_all()) {
+            drop(tf);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        drop(tf);
+        if let Err(e) = std::fs::rename(&tmp, &p) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let p = dir.join("manifest.json");
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&p)?)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let Some(o) = v.as_object_mut() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "manifest is not an object",
+            ));
+        };
+        o.insert(key.into(), val);
+        let tmp = dir.join(format!(
+            ".manifest.json.{}.tmp",
+            monio_native_core::protocol::random_hex(8)
+        ));
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap_or_default())?;
+        std::fs::rename(&tmp, &p)
+    }
 }
 
 fn own_child(parent: &Path, p: &Path) -> bool {
@@ -683,7 +874,7 @@ impl RecordHost {
                 .into_iter()
                 .partition(|s| s.owner == session);
             t.slots = rest;
-            t.dedupe.retain(|(sess, _), _| sess != session);
+            t.dedupe.remove(session);
             m
         };
         for s in &mine {
@@ -857,7 +1048,7 @@ impl RecordHost {
                 );
             }
             if let Some(ref cid) = client_req_id
-                && let Some(prev) = t.dedupe.get(&(c.session.to_string(), cid.clone()))
+                && let Some(prev) = t.dedupe.get(c.session).and_then(|b| b.entries.get(cid))
             {
                 if prev.params_hash != params_hash {
                     return Err(err(
@@ -895,6 +1086,31 @@ impl RecordHost {
                     "maximum concurrent recordings active on this host",
                 ));
             }
+            // P2-10: enforce per-session dedupe capacity BEFORE reserving a slot; only non-live
+            // entries may be evicted (oldest-first). If all entries are live, refuse with resourceLimit.
+            if let Some(ref cid) = client_req_id {
+                let Table { slots, dedupe, .. } = &mut *t;
+                let bucket = dedupe.entry(c.session.to_string()).or_default();
+                if !bucket.entries.contains_key(cid)
+                    && bucket.entries.len() >= MAX_DEDUPE_PER_SESSION
+                {
+                    let evicted = bucket.evict_oldest_non_live(|rid| {
+                        slots.iter().any(|s| {
+                            s.id == rid
+                                && s.owner == c.session
+                                && Self::is_live(lock(&s.inner).state)
+                        })
+                    });
+                    if !evicted {
+                        return Err(err(
+                            ErrorCode::ResourceLimit,
+                            S,
+                            "limitReached",
+                            "too many live clientRequestId entries in this session",
+                        ));
+                    }
+                }
+            }
             let rec_id = new_host_recording_id()?;
             let slot = Arc::new(JobSlot {
                 id: rec_id.clone(),
@@ -921,11 +1137,8 @@ impl RecordHost {
             });
             t.slots.push(slot.clone());
             if let Some(ref cid) = client_req_id {
-                if t.dedupe.len() >= 256 {
-                    t.dedupe.clear();
-                }
-                t.dedupe.insert(
-                    (c.session.to_string(), cid.clone()),
+                t.dedupe.entry(c.session.to_string()).or_default().insert(
+                    cid.clone(),
                     DedupeEntry {
                         params_hash,
                         recording_id: rec_id,
@@ -938,8 +1151,10 @@ impl RecordHost {
         let cleanup_reservation = || {
             let mut t = lock(&self.table);
             t.slots.retain(|s| s.id != slot.id);
-            if let Some(ref cid) = client_req_id {
-                t.dedupe.remove(&(c.session.to_string(), cid.clone()));
+            if let Some(ref cid) = client_req_id
+                && let Some(bucket) = t.dedupe.get_mut(c.session)
+            {
+                bucket.remove(cid);
             }
         };
 
@@ -1056,7 +1271,11 @@ impl RecordHost {
                 && let Some(ref cid) = client_req_id
             {
                 let mut t = lock(&self.table);
-                if let Some(d) = t.dedupe.get_mut(&(c.session.to_string(), cid.clone())) {
+                if let Some(d) = t
+                    .dedupe
+                    .get_mut(c.session)
+                    .and_then(|b| b.entries.get_mut(cid))
+                {
                     d.recording_id = final_id;
                 }
             }
@@ -1324,5 +1543,76 @@ impl RecordHost {
                 "unknown method",
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_dedupe_evicts_only_oldest_non_live_and_refuses_when_all_live() {
+        let mut d = SessionDedupe::default();
+        for i in 0..MAX_DEDUPE_PER_SESSION {
+            d.insert(
+                format!("cid-{i}"),
+                DedupeEntry {
+                    params_hash: i as u64,
+                    recording_id: format!("rec-{i}"),
+                },
+            );
+        }
+        // All live -> cannot evict.
+        assert!(!d.evict_oldest_non_live(|_| true));
+        assert_eq!(d.entries.len(), MAX_DEDUPE_PER_SESSION);
+        assert!(d.entries.contains_key("cid-0"));
+
+        // Mark only cid-3 non-live; cid-0..cid-2 stay intact and cid-3 is evicted.
+        assert!(d.evict_oldest_non_live(|rid| rid != "rec-3"));
+        assert!(!d.entries.contains_key("cid-3"));
+        assert!(d.entries.contains_key("cid-0"));
+        assert!(d.entries.contains_key("cid-1"));
+        assert!(d.entries.contains_key("cid-2"));
+        assert_eq!(d.entries.len(), MAX_DEDUPE_PER_SESSION - 1);
+        assert_eq!(d.order.len(), MAX_DEDUPE_PER_SESSION - 1);
+
+        // Removing an entry cleans both order and entries.
+        d.remove("cid-0");
+        assert!(!d.entries.contains_key("cid-0"));
+        assert!(!d.order.iter().any(|k| k == "cid-0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_manifest_updates_regular_file_and_rejects_symlinks() {
+        let base =
+            std::env::temp_dir().join(format!("monio-patch-manifest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("rec");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("manifest.json");
+        std::fs::write(&manifest, br#"{"version":1,"state":"recording"}"#).unwrap();
+
+        patch_manifest(&dir, "state", json!("stopped")).unwrap();
+        let parsed: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(parsed["state"], "stopped");
+
+        // Symlinked directory must be rejected (O_DIRECTORY | O_NOFOLLOW).
+        let dir_link = base.join("rec-link");
+        std::os::unix::fs::symlink(&dir, &dir_link).unwrap();
+        assert!(patch_manifest(&dir_link, "state", json!("bad")).is_err());
+
+        // Symlinked manifest.json must be rejected (openat O_NOFOLLOW).
+        let target = base.join("target.json");
+        std::fs::write(&target, br#"{"version":1,"secret":"keep"}"#).unwrap();
+        let sym_dir = base.join("sym-rec");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        std::os::unix::fs::symlink(&target, sym_dir.join("manifest.json")).unwrap();
+        assert!(patch_manifest(&sym_dir, "secret", json!("overwritten")).is_err());
+        let target_parsed: Value =
+            serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+        assert_eq!(target_parsed["secret"], "keep");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

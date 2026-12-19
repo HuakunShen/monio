@@ -1,6 +1,6 @@
 # Large-frame data channel (design, NOT built)
 
-Status: BUILT with the deviations listed in README (same socket after `data.attach`, single-use ticket instead of HMAC proof, pull model). Original design text follows. Today frames are PNG, base64, inside the 256 KiB JSON-RPC control frame, and the Swift helper
+Status: BUILT (protocol 0.3, Option A′). Data channels run on the same socket after `data.attach`, bound by a single-use ticket, fail-closed peer identity (`pid` + macOS `pidversion` double-sample; note macOS `LOCAL_PEERTOKEN` reflects the last process to operate on the peer socket), and a per-connection `connKey`-keyed HMAC `proof` (`proof(connKey, "capture"|"audio"|"snapshot", [resourceId, ticket])`), pull model. Legacy bearer sessions receive `challengeRequired`; sessions `< 0.3` receive `unsupported` + `versionMismatch`. Original design text follows. Today frames are PNG, base64, inside the 256 KiB JSON-RPC control frame, and the Swift helper
 shrinks windows to stay under ~150 KB. That is the v0 limit this document removes.
 
 ## Goal

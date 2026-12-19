@@ -1387,9 +1387,7 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| e.to_string())
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
-}
+use monio_native_core::protocol::ct_eq_bytes;
 
 /// One MCP tool: (name, owning registry group, capabilities its session needs beyond the base two, served by
 /// default). Tools that ACT (design 19 §5.2 "○") are compiled but off until named in the launch selection.
@@ -1671,7 +1669,7 @@ impl Server {
                             .headers()
                             .get(AUTHORIZATION)
                             .and_then(|v| v.to_str().ok())
-                            .is_some_and(|v| ct_eq(v.as_bytes(), want.as_bytes()));
+                            .is_some_and(|v| ct_eq_bytes(v.as_bytes(), want.as_bytes()));
                         if !ok {
                             return StatusCode::UNAUTHORIZED.into_response();
                         }

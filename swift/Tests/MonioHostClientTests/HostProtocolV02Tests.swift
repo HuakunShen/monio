@@ -194,7 +194,7 @@ final class HostProtocolV02Tests: XCTestCase {
     XCTAssertEqual(c1.hostId.count, 16)
     XCTAssertTrue(c1.hostId.allSatisfy { $0.isHexDigit && !$0.isUppercase })
     XCTAssertEqual(c1.hostId, c2.hostId)
-    XCTAssertEqual(c1.hostVersion, "0.2")
+    XCTAssertEqual(c1.hostVersion, "0.3")
   }
 
   func testPinnedConnectToAnotherHostIdIsHostRestarted() throws {
@@ -233,11 +233,17 @@ final class HostProtocolV02Tests: XCTestCase {
     _ = try c.openSession()
     let p = try XCTUnwrap(s.opensSeen.first, "session.open was not sent")
     XCTAssertEqual(p["hostId"] as? String, "feedfacefeedface")
-    XCTAssertEqual(p["protocolVersion"] as? String, "0.2")
+    XCTAssertEqual(p["protocolVersion"] as? String, "0.3")
+    // A6.2: 0.3 client refuses data channels locally against a 0.2 host lacking data.attach.connKey.v1.
+    XCTAssertThrowsError(try c.openDataChannel(subscription: "sub-1")) { e in
+      let err = e as? MonioHostError
+      XCTAssertEqual(err?.code, "unsupported")
+      XCTAssertEqual(err?.reason, "versionMismatch")
+    }
   }
 
   func testFutureMinClientVersionIsRefusedLocallyBeforeAnySession() throws {
-    let s = try ScriptedHost(dir: newDir("c"), hello: currentHello(minClient: "0.3", protocolVersion: "0.3"))
+    let s = try ScriptedHost(dir: newDir("c"), hello: currentHello(minClient: "0.4", protocolVersion: "0.4"))
     XCTAssertThrowsError(try MonioHostClient.connect(runtimeDir: s.dir, name: "c")) { e in
       let err = e as? MonioHostError
       XCTAssertEqual(err?.code, "unsupported")
