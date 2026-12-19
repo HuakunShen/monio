@@ -233,9 +233,65 @@ pub fn peer_allowed(s: &Stream, requirement: Option<&str>) -> bool {
     }
 }
 
+#[cfg(windows)]
+mod win {
+    #![allow(unsafe_op_in_unsafe_fn)]
+    use crate::transport::Stream;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, GetLastError};
+    use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::core::PWSTR;
+
+    /// Kernel-observed client PID from `GetNamedPipeClientProcessId` and full Win32 executable
+    /// path from `QueryFullProcessImageNameW`. Never trusts any self-declared peer PID.
+    pub fn peer_identity(s: &Stream) -> Option<(i32, Option<String>)> {
+        let mut pid = 0u32;
+        unsafe {
+            GetNamedPipeClientProcessId(s.raw_handle(), &mut pid).ok()?;
+        }
+        if pid == 0 {
+            return None;
+        }
+        let pid_i32 = i32::try_from(pid).ok()?;
+        let path = unsafe { query_process_image_path(pid) };
+        Some((pid_i32, path))
+    }
+
+    unsafe fn query_process_image_path(pid: u32) -> Option<String> {
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut cap = 1024usize;
+        let out = loop {
+            let mut buf = vec![0u16; cap];
+            let mut len = buf.len() as u32;
+            match QueryFullProcessImageNameW(
+                proc_h,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            ) {
+                Ok(()) if len > 0 => {
+                    break Some(String::from_utf16_lossy(&buf[..len as usize]));
+                }
+                Ok(()) => break None,
+                Err(_) if GetLastError() == ERROR_INSUFFICIENT_BUFFER && cap < 32_768 => {
+                    cap *= 2;
+                }
+                Err(_) => break None,
+            }
+        };
+        let _ = CloseHandle(proc_h);
+        out
+    }
+}
+
 /// Who is on the other end of a connection, as seen by the kernel (not self-declared).
-/// `pid` comes from `LOCAL_PEERPID` and `path` from `proc_pidpath`, both read when the connection was accepted.
-/// Informational (shown to the user, used to key rate limits); the signing-identity gate is `peer_allowed`.
+/// `pid` comes from `LOCAL_PEERTOKEN` (macOS) or `GetNamedPipeClientProcessId` (Windows) and `path`
+/// from `SecCodeCopyPath` / `QueryFullProcessImageNameW`, read when the connection was accepted.
+/// Informational (shown to the user, used to key rate limits and bind data-channel tickets); the
+/// signing-identity gate is `peer_allowed`.
 #[derive(Clone, Debug, Default)]
 pub struct PeerInfo {
     pub pid: Option<i32>,
@@ -263,7 +319,17 @@ pub fn peer_info(s: &Stream) -> PeerInfo {
             })
             .unwrap_or_default()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        match win::peer_identity(s) {
+            Some((pid, path)) => PeerInfo {
+                pid: Some(pid),
+                path,
+            },
+            None => PeerInfo::default(),
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "linux"), not(windows)))]
     {
         let _ = s;
         PeerInfo::default()

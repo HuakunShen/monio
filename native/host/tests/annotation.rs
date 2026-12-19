@@ -1,4 +1,3 @@
-#![cfg(unix)]
 #[path = "s04_support/mod.rs"]
 mod support;
 
@@ -41,16 +40,19 @@ mod with_annotation {
     use monio_native_core::annotation::{MAX_LASER_HZ, MAX_SHAPES_PER_SESSION};
     use monio_native_core::error::ErrorCode;
     use serde_json::json;
+    #[cfg(unix)]
     use std::path::PathBuf;
     use std::thread;
     use std::time::Duration;
 
+    #[cfg(unix)]
     fn swift_build_path() -> PathBuf {
         std::env::var_os("MONIO_SWIFT_BUILD")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/Volumes/Portable2TB/build/swift"))
     }
 
+    #[cfg(unix)]
     fn locate_cursor_helper() -> Option<PathBuf> {
         let root = swift_build_path();
         for arch in [
@@ -298,6 +300,7 @@ mod with_annotation {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn unsupported_helper_without_annotation_capability_is_refused() {
         let dir = scratch("ann-old");
@@ -348,6 +351,7 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn real_monio_cursor_helper_annotation_handshake_and_session_cleanup() {
         let Some(helper) = locate_cursor_helper() else {
@@ -415,5 +419,120 @@ done
         s1.call("session.close", json!({})).unwrap();
         let s2_clear = s2.call("annotation.clear", json!({})).unwrap();
         assert_eq!(s2_clear["cleared"], 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_annotation_provider_end_to_end_through_host() {
+        use monio_native_client::Client;
+        use monio_native_core::annotation::AnnotationProvider;
+        use monio_native_core::capture::SyntheticProvider;
+        use std::sync::Arc;
+
+        let dir = scratch("ann-win32");
+        let rt = dir.join("rt");
+        let prov: Arc<dyn AnnotationProvider> =
+            Arc::new(monio_native_windows::annotation::Win32AnnotationProvider::new());
+        let h = monio_native_host::start_with(
+            monio_native_host::HostConfig {
+                runtime_dir: rt.clone(),
+                approve: monio_native_host::Approve::All,
+                granted_capabilities: vec!["screen.annotate".into()],
+                token: None,
+                preauth_ms: 0,
+                lease_ms: 0,
+                session_policy: None,
+                require_challenge: true,
+                peer_requirement: None,
+            },
+            SyntheticProvider::lab(Duration::from_millis(5)),
+            monio_native_host::DesktopBackends {
+                annotation: Some(prov),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let desc = Client::connect(&rt, "ann-win32-desc")
+            .unwrap()
+            .describe()
+            .unwrap();
+        let group = desc["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["id"] == "annotation")
+            .expect("annotation group in describe");
+        assert_eq!(group["state"], "available");
+        assert_eq!(group["provider"], "win32-layered-overlay");
+        assert_eq!(group["simulated"], false);
+
+        let mut s1 = Client::connect(&rt, "ann-win32-s1").unwrap();
+        s1.open_session_with(&["metadata.list", "screen.annotate"])
+            .unwrap();
+        let mut s2 = Client::connect(&rt, "ann-win32-s2").unwrap();
+        s2.open_session_with(&["metadata.list", "screen.annotate"])
+            .unwrap();
+
+        let d1 = s1
+            .call(
+                "annotation.draw",
+                json!({
+                    "layerId": "plan",
+                    "shape": "rectangle",
+                    "geometry": { "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2 },
+                    "style": { "color": "#7EAFFF", "strokePt": 4.0, "opacity": 0.9 },
+                    "ttlMs": 5000
+                }),
+            )
+            .unwrap();
+        let a1 = d1["annotationId"].as_str().unwrap().to_string();
+        assert_eq!(d1["provider"], "win32-layered-overlay");
+        assert_eq!(d1["simulated"], false);
+
+        let d2 = s2
+            .call(
+                "annotation.draw",
+                json!({
+                    "layerId": "plan",
+                    "shape": "arrow",
+                    "geometry": { "x1": 0.2, "y1": 0.2, "x2": 0.5, "y2": 0.5 },
+                    "ttlMs": 5000
+                }),
+            )
+            .unwrap();
+        assert!(d2["annotationId"].as_str().is_some());
+
+        // Laser pointer RPC
+        let ptr = s1
+            .call(
+                "annotation.pointer",
+                json!({ "x": 0.4, "y": 0.4, "layerId": "laser", "ttlMs": 5000 }),
+            )
+            .unwrap();
+        assert_eq!(ptr["provider"], "win32-layered-overlay");
+
+        // Update revision
+        let upd = s1
+            .call(
+                "annotation.update",
+                json!({
+                    "annotationId": a1,
+                    "revision": 2,
+                    "geometry": { "x": 0.15, "y": 0.15, "w": 0.25, "h": 0.25 }
+                }),
+            )
+            .unwrap();
+        assert_eq!(upd["revision"], 2);
+
+        // Closing s1 cleans up s1's overlay marks without touching s2's.
+        s1.call("session.close", json!({})).unwrap();
+        let s2_clear = s2.call("annotation.clear", json!({})).unwrap();
+        assert_eq!(s2_clear["cleared"], 1);
+
+        drop(s1);
+        drop(s2);
+        h.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

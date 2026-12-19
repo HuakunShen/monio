@@ -1,4 +1,4 @@
-#![cfg(all(feature = "input-hook", feature = "input-inject"))]
+#![cfg(all(unix, feature = "input-hook", feature = "input-inject"))]
 //! G14 with real `monio-host --synthetic` child processes (SIMULATED hook whose lab generator emits a fixed script:
 //! pointer, `KeyA` with character `a`, shift, button, wheel). Covers: redaction across the wire, SIGTERM releasing a
 //! grab, `kill -9` (the REAL tap's release is the OS's job; here: the process is gone and a new host starts clean),

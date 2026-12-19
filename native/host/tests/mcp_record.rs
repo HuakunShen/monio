@@ -1,4 +1,4 @@
-#![cfg(feature = "record")]
+#![cfg(all(unix, feature = "record"))]
 //! MCP record tools (group `record`, slice R8) over a real `monio-host` child (SIMULATED provider, `--record-provider
 //! synthetic`) and the `monio` CLI, on stdio and on Streamable HTTP. The tools only forward to the host's `record.*`
 //! RPCs. `record.release`, `record.discard` and any path argument stay out of MCP: the embedder owns the files.

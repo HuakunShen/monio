@@ -1,7 +1,8 @@
 #![cfg(not(unix))]
+use monio_native_client::{Client, ClientError, DataChannel};
 use monio_native_core::capture::SyntheticProvider;
+use monio_native_core::error::ErrorCode;
 use monio_native_host::{Approve, HostConfig, start};
-use std::io::ErrorKind;
 use std::process::Command;
 use std::time::Duration;
 
@@ -13,13 +14,17 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn windows_host_start_returns_unsupported_without_writing_artifacts() {
+fn windows_host_starts_over_named_pipe_and_serves_process_bound_data_channel() {
     let rt = temp_dir("start");
-    let err = start(
+    let host = start(
         HostConfig {
             runtime_dir: rt.clone(),
             approve: Approve::All,
-            granted_capabilities: vec!["screen.read".into()],
+            granted_capabilities: vec![
+                "metadata.list".into(),
+                "target.select".into(),
+                "screen.read".into(),
+            ],
             token: None,
             preauth_ms: 0,
             lease_ms: 0,
@@ -29,11 +34,47 @@ fn windows_host_start_returns_unsupported_without_writing_artifacts() {
         },
         SyntheticProvider::lab(Duration::from_millis(5)),
     )
-    .err()
-    .expect("W-S0 stub start must fail with Unsupported on Windows");
-    assert_eq!(err.kind(), ErrorKind::Unsupported);
-    assert!(!rt.join("host.sock").exists());
-    assert!(!rt.join("host.token").exists());
+    .expect("Windows named-pipe host start should succeed");
+    assert!(host.socket.exists());
+    assert!(rt.join("host.token").exists());
+
+    let mut client =
+        Client::connect(&rt, "win-seam").expect("Windows client should connect over named pipe");
+    assert!(client.hello.host_id.is_some());
+    client.open_session().unwrap();
+    let targets = client.targets().unwrap();
+    assert!(!targets.is_empty());
+    let target = targets[0].target.clone();
+    client.pick(&target).unwrap();
+    let sub = client.subscribe(&target, 30).unwrap();
+
+    // Positive: process-bound binary data channel operates natively over Windows named pipe.
+    let mut ch = client
+        .data_channel(&sub)
+        .expect("W-S5b data channel must attach over named pipe");
+    let (meta, bytes) = ch.next(2000, None, false).unwrap();
+    assert!(meta.seq >= 1 && !bytes.is_empty());
+
+    // Negative controls: unknown subscription and forged ticket fail closed as NotAuthorized.
+    let err = client
+        .data_channel("sub-missing")
+        .err()
+        .expect("unknown subscription must be refused");
+    assert!(matches!(
+        err,
+        ClientError::Rpc(ref r) if r.code == ErrorCode::NotAuthorized
+    ));
+    let forged = DataChannel::attach(&rt.join("host.sock"), "forged-ticket", 1024)
+        .err()
+        .expect("forged ticket must be refused");
+    assert!(matches!(
+        forged,
+        ClientError::Rpc(ref r) if r.code == ErrorCode::NotAuthorized
+    ));
+
+    drop(ch);
+    drop(client);
+    host.shutdown();
     let _ = std::fs::remove_dir_all(&rt);
 }
 
@@ -79,18 +120,12 @@ fn windows_host_cli_flags_compile_and_fail_closed() {
     assert_eq!(rel_appr.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&rel_appr.stderr).contains("ABSOLUTE path"));
 
-    let abs_appr = Command::new(bin)
-        .args([
-            "--runtime-dir",
-            rt_str,
-            "--synthetic",
-            "--approval-cmd",
-            r"C:\nonexistent\approver.exe",
-        ])
+    let miss = Command::new(bin)
+        .args(["--runtime-dir", rt_str])
         .output()
         .unwrap();
-    assert_eq!(abs_appr.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&abs_appr.stderr).contains("start failed"));
+    assert_eq!(miss.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&miss.stderr).contains("unsupported"));
 
     let _ = std::fs::remove_dir_all(&rt);
 }

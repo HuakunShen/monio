@@ -11,13 +11,16 @@ use monio_native_core::display::{
 use monio_native_core::error::{ErrorCode, RpcError};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 const MAGIC: &[u8; 4] = b"MDS2";
+#[cfg(unix)]
 const MAX_WIRE_PAYLOAD: usize = (MAX_SNAPSHOT_BYTES as usize) + 4096;
 
 struct BinaryState {

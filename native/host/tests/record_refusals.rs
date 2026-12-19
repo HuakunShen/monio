@@ -1,4 +1,4 @@
-#![cfg(feature = "record")]
+#![cfg(all(unix, feature = "record"))]
 //! Group `record` refusal matrix (design 05 section 1, slice R2), each with its positive control. SIMULATED provider.
 #[path = "record_support/mod.rs"]
 mod support;

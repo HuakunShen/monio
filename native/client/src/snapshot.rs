@@ -11,6 +11,7 @@ use monio_native_core::wire;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::Path;
+#[cfg(unix)]
 use std::time::Duration;
 
 const MAX_SNAPSHOT_BYTES: u64 = 160 * 1024 * 1024;

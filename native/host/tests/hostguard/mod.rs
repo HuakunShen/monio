@@ -5,6 +5,7 @@
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::process::{Child, Command};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 pub struct HostChild(Option<Child>);
@@ -42,14 +43,17 @@ impl Drop for HostChild {
         if matches!(c.try_wait(), Ok(Some(_))) {
             return;
         }
-        // SAFETY: the child is not yet reaped, so the pid is still ours.
-        unsafe { libc::kill(c.id() as i32, libc::SIGTERM) };
-        let end = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < end {
-            if matches!(c.try_wait(), Ok(Some(_))) {
-                return;
+        #[cfg(unix)]
+        {
+            // SAFETY: the child is not yet reaped, so the pid is still ours.
+            unsafe { libc::kill(c.id() as i32, libc::SIGTERM) };
+            let end = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < end {
+                if matches!(c.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
         let _ = c.kill();
         let _ = c.wait();
@@ -63,7 +67,7 @@ pub trait SpawnHost {
 impl SpawnHost for Command {
     fn spawn_host(&mut self) -> io::Result<HostChild> {
         let is_host = std::path::Path::new(self.get_program())
-            .file_name()
+            .file_stem()
             .is_some_and(|n| n == "monio-host");
         if is_host {
             self.arg("--exit-when-parent-dies");

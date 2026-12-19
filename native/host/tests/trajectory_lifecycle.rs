@@ -1,4 +1,9 @@
-#![cfg(all(feature = "trajectory", feature = "input-control", feature = "window"))]
+#![cfg(all(
+    unix,
+    feature = "trajectory",
+    feature = "input-control",
+    feature = "window"
+))]
 //! Group `trajectory` lifecycle with SIMULATED providers: start -> turns -> stop -> export, retention at session end
 //! and host exit, default OFF (hooks write nothing without an active trajectory), turn order and ownership.
 #[path = "trajectory_support/mod.rs"]

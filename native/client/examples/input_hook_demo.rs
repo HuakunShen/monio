@@ -115,7 +115,12 @@ fn main() {
     println!("stop: {:?}", c.inputhook_stop());
     drop(c);
     if let Some((mut ch, base)) = child {
-        unsafe { libc::kill(ch.id() as i32, libc::SIGTERM) };
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(ch.id() as i32, libc::SIGTERM);
+        }
+        #[cfg(not(unix))]
+        let _ = ch.kill();
         let _ = ch.wait();
         let _ = std::fs::remove_dir_all(base);
     }

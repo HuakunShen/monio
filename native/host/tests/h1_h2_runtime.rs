@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! H1 & H2 end-to-end tests against a real `monio-host` child process:
 //! - 32 concurrent `acquire()` callers produce exactly ONE `monio-host` PID and `hostId`.
 //! - Two independent sessions A and B have isolated targets, grants, tickets, and subscriptions.

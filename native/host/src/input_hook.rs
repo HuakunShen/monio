@@ -83,7 +83,6 @@ impl Default for InputHookConfig {
 /// Load the policy file: absolute path, a regular file (no symlink) owned by this uid, not writable by group or
 /// others, at most 64 KiB, then [`parse_policy`].
 pub fn load_policy(path: &std::path::Path) -> Result<HookPolicy, String> {
-    use std::os::unix::fs::MetadataExt;
     if !path.is_absolute() {
         return Err("--input-hook-policy needs an ABSOLUTE path".into());
     }
@@ -91,11 +90,15 @@ pub fn load_policy(path: &std::path::Path) -> Result<HookPolicy, String> {
     if !md.file_type().is_file() {
         return Err("policy file must be a regular file (not a symlink)".into());
     }
-    if md.uid() != unsafe { libc::geteuid() } {
-        return Err("policy file must be owned by this user".into());
-    }
-    if md.mode() & 0o022 != 0 {
-        return Err("policy file must not be writable by group or others".into());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if md.uid() != unsafe { libc::geteuid() } {
+            return Err("policy file must be owned by this user".into());
+        }
+        if md.mode() & 0o022 != 0 {
+            return Err("policy file must not be writable by group or others".into());
+        }
     }
     if md.len() > MAX_POLICY_BYTES {
         return Err("policy file is larger than 64 KiB".into());

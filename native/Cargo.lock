@@ -838,6 +838,7 @@ dependencies = [
  "monio-native-core",
  "monio-native-linux",
  "monio-native-obs",
+ "monio-native-windows",
  "monio-record-manifest",
  "rmcp",
  "serde",
@@ -871,6 +872,10 @@ dependencies = [
 [[package]]
 name = "monio-native-windows"
 version = "0.0.1"
+dependencies = [
+ "monio-native-core",
+ "windows",
+]
 
 [[package]]
 name = "monio-record-manifest"

@@ -1,4 +1,4 @@
-#![cfg(feature = "record")]
+#![cfg(all(unix, feature = "record"))]
 //! Group `record` with the real `monio-host` binary (SIMULATED provider via `--record-provider synthetic`):
 //! SIGKILL mid-recording leaves a `.partial` that the next host lists as recoverable and never deletes; no flag starts
 //! a recording; bad record flags are refused; MCP lists the record tools only when named. The REAL recorder helper

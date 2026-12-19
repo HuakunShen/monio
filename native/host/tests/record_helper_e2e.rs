@@ -1,4 +1,4 @@
-#![cfg(feature = "record")]
+#![cfg(all(unix, feature = "record"))]
 //! Slice R4: the REAL `monio-record-helper` child behind the real host, SYNTHETIC frames (no capture, no permission).
 //! Needs the Swift product built: `cd swift && swift build --product monio-record-helper` and either
 //! `MONIO_RECORD_HELPER=/abs/path/monio-record-helper` or the default `swift/.build/debug` location

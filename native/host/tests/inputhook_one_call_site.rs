@@ -17,7 +17,10 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn production_part(src: &str) -> &str {
-    match src.find("#[cfg(test)]\nmod tests") {
+    match src
+        .find("#[cfg(test)]\nmod tests")
+        .or_else(|| src.find("#[cfg(test)]\r\nmod tests"))
+    {
         Some(i) => &src[..i],
         None => src,
     }
@@ -48,7 +51,11 @@ fn hits(pred: impl Fn(&str) -> bool) -> Vec<(String, String)> {
     let mut out = vec![];
     for f in files {
         let src = std::fs::read_to_string(&f).unwrap();
-        let rel = f.strip_prefix(&root).unwrap().to_string_lossy().to_string();
+        let rel = f
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
         for line in production_part(&src).lines() {
             if pred(line) {
                 out.push((rel.clone(), line.trim().to_string()));

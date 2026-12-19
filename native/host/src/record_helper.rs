@@ -1036,321 +1036,326 @@ impl ConcurrentRecordBackend for WorkerRecordBackend {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use monio_native_core::record::RecordLimits;
-    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    mod unix_tests {
+        use super::super::*;
+        use monio_native_core::record::RecordLimits;
+        use std::os::unix::fs::PermissionsExt;
 
-    fn tmp(tag: &str) -> PathBuf {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let d = PathBuf::from(std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into()))
-            .join(format!("rh-{}-{n}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
+        fn tmp(tag: &str) -> PathBuf {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let d = PathBuf::from(std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into()))
+                .join(format!("rh-{}-{n}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
 
-    /// A fake helper: `$$` goes to `pid`, then `body`. Returns (script path, pid file).
-    fn script(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
-        let (p, pid) = (dir.join("helper.sh"), dir.join("pid"));
-        std::fs::write(
-            &p,
-            format!("#!/bin/sh\necho $$ > '{}'\n{body}\n", pid.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        (p, pid)
-    }
-
-    fn alive(pid_file: &Path) -> bool {
-        let pid: i32 = std::fs::read_to_string(pid_file)
-            .unwrap()
-            .trim()
-            .parse()
+        /// A fake helper: `$$` goes to `pid`, then `body`. Returns (script path, pid file).
+        fn script(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
+            let (p, pid) = (dir.join("helper.sh"), dir.join("pid"));
+            std::fs::write(
+                &p,
+                format!("#!/bin/sh\necho $$ > '{}'\n{body}\n", pid.display()),
+            )
             .unwrap();
-        // SAFETY: signal 0 only checks existence.
-        unsafe { libc::kill(pid, 0) == 0 }
-    }
-
-    fn quick() -> Timeouts {
-        Timeouts {
-            // Generous enough for a loaded CI/dev machine; the hang tests only need them to be finite.
-            start: Duration::from_millis(2000),
-            reply: Duration::from_millis(2000),
-            finalize: Duration::from_millis(2000),
-            exit_grace: Duration::from_millis(1000),
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (p, pid)
         }
-    }
 
-    fn spec(dir: &Path) -> RecordSpec {
-        RecordSpec {
-            recording_id: None,
-            target_id: String::new(),
-            target_kind: String::new(),
-            video: true,
-            system_audio: false,
-            mic: false,
-            limits: RecordLimits::default(),
-            output_dir: dir.to_path_buf(),
+        fn alive(pid_file: &Path) -> bool {
+            let pid: i32 = std::fs::read_to_string(pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            // SAFETY: signal 0 only checks existence.
+            unsafe { libc::kill(pid, 0) == 0 }
         }
-    }
 
-    #[test]
-    fn start_carries_the_approved_target_kind_and_id() {
-        let d = tmp("tgt");
-        let got = d.join("start.json");
-        let (p, _) = script(
-            &d,
-            &format!(
-                r#"read l; printf '%s' "$l" > '{}'; echo '{{"id":1,"ok":true,"state":"recording"}}'
-read l"#,
-                got.display()
-            ),
-        );
-        let mut r = HelperRecorder::new(p).with_timeouts(quick());
-        let mut sp = spec(&d);
-        sp.target_id = "4242".into();
-        sp.target_kind = "display".into();
-        r.start(sp).unwrap();
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(&got).unwrap()).unwrap();
-        assert_eq!(v["cmd"], "start");
-        assert_eq!(v["spec"]["target"]["kind"], "display", "{v}");
-        assert_eq!(v["spec"]["target"]["id"], 4242, "{v}");
-        let _ = std::fs::remove_dir_all(d);
-    }
+        fn quick() -> Timeouts {
+            Timeouts {
+                // Generous enough for a loaded CI/dev machine; the hang tests only need them to be finite.
+                start: Duration::from_millis(2000),
+                reply: Duration::from_millis(2000),
+                finalize: Duration::from_millis(2000),
+                exit_grace: Duration::from_millis(1000),
+            }
+        }
 
-    #[test]
-    fn mic_only_start_sends_no_target() {
-        let d = tmp("notgt");
-        let got = d.join("start.json");
-        let (p, _) = script(
-            &d,
-            &format!(
-                r#"read l; printf '%s' "$l" > '{}'; echo '{{"id":1,"ok":true,"state":"recording"}}'
-read l"#,
-                got.display()
-            ),
-        );
-        let mut r = HelperRecorder::new(p).with_timeouts(quick());
-        let mut sp = spec(&d);
-        sp.video = false;
-        sp.mic = true;
-        r.start(sp).unwrap();
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(&got).unwrap()).unwrap();
-        assert!(v["spec"].get("target").is_none(), "{v}");
-        let _ = std::fs::remove_dir_all(d);
-    }
+        fn spec(dir: &Path) -> RecordSpec {
+            RecordSpec {
+                recording_id: None,
+                target_id: String::new(),
+                target_kind: String::new(),
+                video: true,
+                system_audio: false,
+                mic: false,
+                limits: RecordLimits::default(),
+                output_dir: dir.to_path_buf(),
+            }
+        }
 
-    #[test]
-    fn missing_os_grants_are_consent_needed_and_leave_nothing() {
-        for (code, want) in [
-            ("screenRecordingNotGranted", "screenRecordingNotGranted"),
-            ("microphoneNotGranted", "microphoneNotGranted"),
-        ] {
-            let d = tmp("consent");
-            let out = d.join("rec");
-            std::fs::create_dir_all(&out).unwrap();
+        #[test]
+        fn start_carries_the_approved_target_kind_and_id() {
+            let d = tmp("tgt");
+            let got = d.join("start.json");
             let (p, _) = script(
                 &d,
-                &format!(r#"read l; echo '{{"id":1,"error":"{code}","msg":"no"}}'"#),
+                &format!(
+                    r#"read l; printf '%s' "$l" > '{}'; echo '{{"id":1,"ok":true,"state":"recording"}}'
+read l"#,
+                    got.display()
+                ),
             );
             let mut r = HelperRecorder::new(p).with_timeouts(quick());
-            let e = r.start(spec(&out)).unwrap_err();
-            assert_eq!(e, RecordError::ConsentNeeded(want));
-            assert_eq!(e.reason(), "consentNeeded");
-            assert_eq!(
-                std::fs::read_dir(&out).unwrap().count(),
-                0,
-                "no .partial/.rec"
-            );
-            // An unknown code stays SourceFailed.
-            let (p2, _) = script(&d, r#"read l; echo '{"id":1,"error":"weird","msg":"x"}'"#);
-            let mut r2 = HelperRecorder::new(p2).with_timeouts(quick());
-            assert_eq!(r2.start(spec(&out)).unwrap_err(), RecordError::SourceFailed);
+            let mut sp = spec(&d);
+            sp.target_id = "4242".into();
+            sp.target_kind = "display".into();
+            r.start(sp).unwrap();
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&got).unwrap()).unwrap();
+            assert_eq!(v["cmd"], "start");
+            assert_eq!(v["spec"]["target"]["kind"], "display", "{v}");
+            assert_eq!(v["spec"]["target"]["id"], 4242, "{v}");
             let _ = std::fs::remove_dir_all(d);
         }
-    }
 
-    #[test]
-    fn ids_are_random_safe_and_distinct() {
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..2000 {
-            let id = random_id().unwrap();
-            assert_eq!(id.len(), 32);
-            assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
-            assert!(seen.insert(id), "an id repeated");
-        }
-    }
-
-    #[test]
-    fn state_and_reason_names_round_trip_with_the_core_enums() {
-        for s in RecordState::ALL {
-            assert_eq!(parse_state(s.as_str()), Some(s), "{s:?}");
-        }
-        for r in [
-            RecordReason::Requested,
-            RecordReason::MaxDuration,
-            RecordReason::MaxBytes,
-            RecordReason::DiskLow,
-            RecordReason::LimitReached,
-            RecordReason::SessionEnded,
-            RecordReason::HostExit,
-            RecordReason::SourceLost,
-            RecordReason::SourceFailed,
-            RecordReason::WriterFailed,
-            RecordReason::Crash,
-        ] {
-            assert_eq!(parse_reason(r.as_str()), Some(r), "{r:?}");
-        }
-        assert_eq!(parse_state("bogus"), None);
-        assert_eq!(parse_reason("bogus"), None);
-    }
-
-    #[test]
-    fn well_behaved_fake_helper_start_stop() {
-        let d = tmp("ok");
-        let (p, _) = script(
-            &d,
-            r#"read l; echo '{"id":1,"ok":true,"state":"recording"}'
-read l; echo '{"id":2,"ok":true,"state":"done","reason":"requested","durationMs":1234,"dir":"/elsewhere"}'
-read l"#,
-        );
-        let mut r = HelperRecorder::new(p).with_timeouts(quick());
-        let h = r.start(spec(&d)).unwrap();
-        assert_eq!(h.partial_dir, partial_dir(&d, &h.id));
-        assert_eq!(r.state(&h), RecordState::Recording);
-        let o = r.stop(&h).unwrap();
-        assert_eq!((o.state, o.duration_ms), (RecordState::Done, 1234));
-        assert_eq!(o.reason, Some(RecordReason::Requested));
-        assert_eq!(
-            o.dir,
-            final_dir(&d, &h.id),
-            "the host computes the path, not the helper"
-        );
-        assert_eq!(r.stop(&h).unwrap(), o, "stop is idempotent");
-        let _ = std::fs::remove_dir_all(d);
-    }
-
-    #[test]
-    fn silent_helper_times_out_on_start_and_is_killed() {
-        let d = tmp("silent");
-        let (p, pid) = script(&d, "exec sleep 3600");
-        let mut r = HelperRecorder::new(p).with_timeouts(quick());
-        let t = Instant::now();
-        assert_eq!(r.start(spec(&d)).unwrap_err(), RecordError::SourceFailed);
-        assert!(t.elapsed() < Duration::from_secs(8));
-        assert!(!alive(&pid), "the hung helper must be killed");
-        let _ = std::fs::remove_dir_all(d);
-    }
-
-    #[test]
-    fn helper_that_hangs_on_stop_fails_finalize_and_is_killed() {
-        let d = tmp("hangstop");
-        let (p, pid) = script(
-            &d,
-            r#"read l; echo '{"id":1,"ok":true,"state":"recording"}'
-exec sleep 3600"#,
-        );
-        let mut r = HelperRecorder::new(p).with_timeouts(quick());
-        let h = r.start(spec(&d)).unwrap();
-        let t = Instant::now();
-        assert_eq!(r.stop(&h).unwrap_err(), RecordError::FinalizeFailed);
-        assert!(t.elapsed() < Duration::from_secs(8));
-        assert!(!alive(&pid));
-        assert_eq!(r.state(&h), RecordState::Failed);
-        let o = r.stop(&h).unwrap();
-        assert_eq!(
-            (o.state, o.dir),
-            (RecordState::Failed, h.partial_dir.clone())
-        );
-        let _ = std::fs::remove_dir_all(d);
-    }
-
-    #[test]
-    fn helper_death_mid_recording_is_failed_crash_with_the_partial() {
-        let d = tmp("die");
-        let (p, _) = script(
-            &d,
-            r#"read l; echo '{"id":1,"ok":true,"state":"recording"}'
-sleep 0.2; exit 9"#,
-        );
-        let mut r = HelperRecorder::new(p).with_timeouts(quick());
-        let h = r.start(spec(&d)).unwrap();
-        let end = Instant::now() + Duration::from_secs(3);
-        while r.state(&h) != RecordState::Failed && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(r.state(&h), RecordState::Failed);
-        let o = r.stop(&h).unwrap();
-        assert_eq!(
-            (o.state, o.reason),
-            (RecordState::Failed, Some(RecordReason::Crash))
-        );
-        assert_eq!(
-            o.dir, h.partial_dir,
-            "a crashed recording leaves the partial, never a .rec"
-        );
-        let _ = std::fs::remove_dir_all(d);
-    }
-
-    #[test]
-    fn helper_side_limit_event_ends_it_without_a_stop_command() {
-        let d = tmp("limit");
-        let (p, _) = script(
-            &d,
-            r#"read l; echo '{"id":1,"ok":true,"state":"recording"}'
-echo '{"event":"state","state":"done","reason":"maxDuration","durationMs":1000,"seq":4}'
-read l"#,
-        );
-        let mut r = HelperRecorder::new(p).with_timeouts(quick());
-        let h = r.start(spec(&d)).unwrap();
-        let end = Instant::now() + Duration::from_secs(3);
-        while r.state(&h) != RecordState::Done && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let o = r.stop(&h).unwrap();
-        assert_eq!(
-            (o.state, o.reason),
-            (RecordState::Done, Some(RecordReason::MaxDuration))
-        );
-        assert_eq!(o.dir, final_dir(&d, &h.id));
-        let _ = std::fs::remove_dir_all(d);
-    }
-
-    #[test]
-    fn helper_refusals_map_to_typed_errors() {
-        let d = tmp("refuse");
-        for (code, want) in [
-            ("unsupportedSource", RecordError::Unsupported),
-            ("pathRefused", RecordError::InsecureDir("pathRefused")),
-            ("badRequest", RecordError::SourceFailed),
-        ] {
+        #[test]
+        fn mic_only_start_sends_no_target() {
+            let d = tmp("notgt");
+            let got = d.join("start.json");
             let (p, _) = script(
                 &d,
-                &format!("read l; echo '{{\"id\":1,\"error\":\"{code}\",\"msg\":\"x\"}}'\nread l"),
+                &format!(
+                    r#"read l; printf '%s' "$l" > '{}'; echo '{{"id":1,"ok":true,"state":"recording"}}'
+read l"#,
+                    got.display()
+                ),
             );
             let mut r = HelperRecorder::new(p).with_timeouts(quick());
-            assert_eq!(r.start(spec(&d)).unwrap_err(), want, "{code}");
+            let mut sp = spec(&d);
+            sp.video = false;
+            sp.mic = true;
+            r.start(sp).unwrap();
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&got).unwrap()).unwrap();
+            assert!(v["spec"].get("target").is_none(), "{v}");
+            let _ = std::fs::remove_dir_all(d);
         }
-        let _ = std::fs::remove_dir_all(d);
-    }
 
-    #[test]
-    fn second_start_while_running_is_wrong_state_and_missing_binary_fails_closed() {
-        let d = tmp("twice");
-        let (p, _) = script(
-            &d,
-            r#"read l; echo '{"id":1,"ok":true,"state":"recording"}'
+        #[test]
+        fn missing_os_grants_are_consent_needed_and_leave_nothing() {
+            for (code, want) in [
+                ("screenRecordingNotGranted", "screenRecordingNotGranted"),
+                ("microphoneNotGranted", "microphoneNotGranted"),
+            ] {
+                let d = tmp("consent");
+                let out = d.join("rec");
+                std::fs::create_dir_all(&out).unwrap();
+                let (p, _) = script(
+                    &d,
+                    &format!(r#"read l; echo '{{"id":1,"error":"{code}","msg":"no"}}'"#),
+                );
+                let mut r = HelperRecorder::new(p).with_timeouts(quick());
+                let e = r.start(spec(&out)).unwrap_err();
+                assert_eq!(e, RecordError::ConsentNeeded(want));
+                assert_eq!(e.reason(), "consentNeeded");
+                assert_eq!(
+                    std::fs::read_dir(&out).unwrap().count(),
+                    0,
+                    "no .partial/.rec"
+                );
+                // An unknown code stays SourceFailed.
+                let (p2, _) = script(&d, r#"read l; echo '{"id":1,"error":"weird","msg":"x"}'"#);
+                let mut r2 = HelperRecorder::new(p2).with_timeouts(quick());
+                assert_eq!(r2.start(spec(&out)).unwrap_err(), RecordError::SourceFailed);
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+
+        #[test]
+        fn ids_are_random_safe_and_distinct() {
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..2000 {
+                let id = random_id().unwrap();
+                assert_eq!(id.len(), 32);
+                assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+                assert!(seen.insert(id), "an id repeated");
+            }
+        }
+
+        #[test]
+        fn state_and_reason_names_round_trip_with_the_core_enums() {
+            for s in RecordState::ALL {
+                assert_eq!(parse_state(s.as_str()), Some(s), "{s:?}");
+            }
+            for r in [
+                RecordReason::Requested,
+                RecordReason::MaxDuration,
+                RecordReason::MaxBytes,
+                RecordReason::DiskLow,
+                RecordReason::LimitReached,
+                RecordReason::SessionEnded,
+                RecordReason::HostExit,
+                RecordReason::SourceLost,
+                RecordReason::SourceFailed,
+                RecordReason::WriterFailed,
+                RecordReason::Crash,
+            ] {
+                assert_eq!(parse_reason(r.as_str()), Some(r), "{r:?}");
+            }
+            assert_eq!(parse_state("bogus"), None);
+            assert_eq!(parse_reason("bogus"), None);
+        }
+
+        #[test]
+        fn well_behaved_fake_helper_start_stop() {
+            let d = tmp("ok");
+            let (p, _) = script(
+                &d,
+                r#"read l; echo '{"id":1,"ok":true,"state":"recording"}'
+read l; echo '{"id":2,"ok":true,"state":"done","reason":"requested","durationMs":1234,"dir":"/elsewhere"}'
 read l"#,
-        );
-        let mut r = HelperRecorder::new(p).with_timeouts(quick());
-        let _h = r.start(spec(&d)).unwrap();
-        assert!(matches!(
-            r.start(spec(&d)).unwrap_err(),
-            RecordError::WrongState { .. }
-        ));
-        let mut r2 = HelperRecorder::new(d.join("does-not-exist")).with_timeouts(quick());
-        assert_eq!(r2.start(spec(&d)).unwrap_err(), RecordError::SourceFailed);
-        let _ = std::fs::remove_dir_all(d);
+            );
+            let mut r = HelperRecorder::new(p).with_timeouts(quick());
+            let h = r.start(spec(&d)).unwrap();
+            assert_eq!(h.partial_dir, partial_dir(&d, &h.id));
+            assert_eq!(r.state(&h), RecordState::Recording);
+            let o = r.stop(&h).unwrap();
+            assert_eq!((o.state, o.duration_ms), (RecordState::Done, 1234));
+            assert_eq!(o.reason, Some(RecordReason::Requested));
+            assert_eq!(
+                o.dir,
+                final_dir(&d, &h.id),
+                "the host computes the path, not the helper"
+            );
+            assert_eq!(r.stop(&h).unwrap(), o, "stop is idempotent");
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn silent_helper_times_out_on_start_and_is_killed() {
+            let d = tmp("silent");
+            let (p, pid) = script(&d, "exec sleep 3600");
+            let mut r = HelperRecorder::new(p).with_timeouts(quick());
+            let t = Instant::now();
+            assert_eq!(r.start(spec(&d)).unwrap_err(), RecordError::SourceFailed);
+            assert!(t.elapsed() < Duration::from_secs(8));
+            assert!(!alive(&pid), "the hung helper must be killed");
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn helper_that_hangs_on_stop_fails_finalize_and_is_killed() {
+            let d = tmp("hangstop");
+            let (p, pid) = script(
+                &d,
+                r#"read l; echo '{"id":1,"ok":true,"state":"recording"}'
+exec sleep 3600"#,
+            );
+            let mut r = HelperRecorder::new(p).with_timeouts(quick());
+            let h = r.start(spec(&d)).unwrap();
+            let t = Instant::now();
+            assert_eq!(r.stop(&h).unwrap_err(), RecordError::FinalizeFailed);
+            assert!(t.elapsed() < Duration::from_secs(8));
+            assert!(!alive(&pid));
+            assert_eq!(r.state(&h), RecordState::Failed);
+            let o = r.stop(&h).unwrap();
+            assert_eq!(
+                (o.state, o.dir),
+                (RecordState::Failed, h.partial_dir.clone())
+            );
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn helper_death_mid_recording_is_failed_crash_with_the_partial() {
+            let d = tmp("die");
+            let (p, _) = script(
+                &d,
+                r#"read l; echo '{"id":1,"ok":true,"state":"recording"}'
+sleep 0.2; exit 9"#,
+            );
+            let mut r = HelperRecorder::new(p).with_timeouts(quick());
+            let h = r.start(spec(&d)).unwrap();
+            let end = Instant::now() + Duration::from_secs(3);
+            while r.state(&h) != RecordState::Failed && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(r.state(&h), RecordState::Failed);
+            let o = r.stop(&h).unwrap();
+            assert_eq!(
+                (o.state, o.reason),
+                (RecordState::Failed, Some(RecordReason::Crash))
+            );
+            assert_eq!(
+                o.dir, h.partial_dir,
+                "a crashed recording leaves the partial, never a .rec"
+            );
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn helper_side_limit_event_ends_it_without_a_stop_command() {
+            let d = tmp("limit");
+            let (p, _) = script(
+                &d,
+                r#"read l; echo '{"id":1,"ok":true,"state":"recording"}'
+echo '{"event":"state","state":"done","reason":"maxDuration","durationMs":1000,"seq":4}'
+read l"#,
+            );
+            let mut r = HelperRecorder::new(p).with_timeouts(quick());
+            let h = r.start(spec(&d)).unwrap();
+            let end = Instant::now() + Duration::from_secs(3);
+            while r.state(&h) != RecordState::Done && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let o = r.stop(&h).unwrap();
+            assert_eq!(
+                (o.state, o.reason),
+                (RecordState::Done, Some(RecordReason::MaxDuration))
+            );
+            assert_eq!(o.dir, final_dir(&d, &h.id));
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn helper_refusals_map_to_typed_errors() {
+            let d = tmp("refuse");
+            for (code, want) in [
+                ("unsupportedSource", RecordError::Unsupported),
+                ("pathRefused", RecordError::InsecureDir("pathRefused")),
+                ("badRequest", RecordError::SourceFailed),
+            ] {
+                let (p, _) = script(
+                    &d,
+                    &format!(
+                        "read l; echo '{{\"id\":1,\"error\":\"{code}\",\"msg\":\"x\"}}'\nread l"
+                    ),
+                );
+                let mut r = HelperRecorder::new(p).with_timeouts(quick());
+                assert_eq!(r.start(spec(&d)).unwrap_err(), want, "{code}");
+            }
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn second_start_while_running_is_wrong_state_and_missing_binary_fails_closed() {
+            let d = tmp("twice");
+            let (p, _) = script(
+                &d,
+                r#"read l; echo '{"id":1,"ok":true,"state":"recording"}'
+read l"#,
+            );
+            let mut r = HelperRecorder::new(p).with_timeouts(quick());
+            let _h = r.start(spec(&d)).unwrap();
+            assert!(matches!(
+                r.start(spec(&d)).unwrap_err(),
+                RecordError::WrongState { .. }
+            ));
+            let mut r2 = HelperRecorder::new(d.join("does-not-exist")).with_timeouts(quick());
+            assert_eq!(r2.start(spec(&d)).unwrap_err(), RecordError::SourceFailed);
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }

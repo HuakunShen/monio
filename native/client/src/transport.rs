@@ -68,7 +68,7 @@ mod imp {
     }
 }
 
-#[cfg(all(windows, feature = "win-test-transport"))]
+#[cfg(windows)]
 mod win_imp {
     #![allow(unsafe_op_in_unsafe_fn)]
     use crate::ClientError;
@@ -104,7 +104,7 @@ mod win_imp {
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    struct OwnedHandle(HANDLE);
+    pub(super) struct OwnedHandle(pub(super) HANDLE);
     unsafe impl Send for OwnedHandle {}
     unsafe impl Sync for OwnedHandle {}
     impl Drop for OwnedHandle {
@@ -121,11 +121,11 @@ mod win_imp {
         handle: OwnedHandle,
     }
 
-    fn wide(s: &str) -> Vec<u16> {
+    pub(super) fn wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
 
-    fn create_non_inheritable_event() -> io::Result<OwnedHandle> {
+    pub(super) fn create_non_inheritable_event() -> io::Result<OwnedHandle> {
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: std::ptr::null_mut(),
@@ -257,7 +257,7 @@ mod win_imp {
         ClientError::Protocol(format!("untrusted host endpoint: {msg}"))
     }
 
-    fn sid_string(psid: PSID) -> io::Result<String> {
+    pub(super) fn sid_string(psid: PSID) -> io::Result<String> {
         unsafe {
             let mut p = PWSTR::null();
             ConvertSidToStringSidW(psid, &mut p).map_err(|_| io::Error::last_os_error())?;
@@ -353,6 +353,35 @@ mod win_imp {
         })
     }
 
+    #[cfg(test)]
+    thread_local! {
+        static BYPASS_C03_LOGON_CHECK_NC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    pub(super) struct BypassC03LogonCheckNcGuard {
+        prev: bool,
+    }
+
+    #[cfg(test)]
+    impl BypassC03LogonCheckNcGuard {
+        pub(super) fn enter() -> Self {
+            let prev = BYPASS_C03_LOGON_CHECK_NC.with(|c| c.replace(true));
+            Self { prev }
+        }
+
+        pub(super) fn is_active() -> bool {
+            BYPASS_C03_LOGON_CHECK_NC.with(|c| c.get())
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for BypassC03LogonCheckNcGuard {
+        fn drop(&mut self) {
+            BYPASS_C03_LOGON_CHECK_NC.with(|c| c.set(self.prev));
+        }
+    }
+
     pub(super) fn verify_server_identity(
         client: &TokenIdentityFacts,
         server: &TokenIdentityFacts,
@@ -363,12 +392,18 @@ mod win_imp {
         if server.session_id != client.session_id {
             return Err(bad("server session ID mismatch"));
         }
-        if client.logon_sids.is_empty()
-            || server.logon_sids.is_empty()
-            || !server
-                .logon_sids
-                .iter()
-                .any(|s| client.logon_sids.iter().any(|c| c.eq_ignore_ascii_case(s)))
+        #[cfg(test)]
+        let bypass_logon_nc = BYPASS_C03_LOGON_CHECK_NC.with(|c| c.get());
+        #[cfg(not(test))]
+        let bypass_logon_nc = false;
+
+        if !bypass_logon_nc
+            && (client.logon_sids.is_empty()
+                || server.logon_sids.is_empty()
+                || !server
+                    .logon_sids
+                    .iter()
+                    .any(|s| client.logon_sids.iter().any(|c| c.eq_ignore_ascii_case(s))))
         {
             return Err(bad("server logon SID mismatch"));
         }
@@ -595,6 +630,7 @@ mod win_imp {
 }
 
 #[cfg(not(unix))]
+#[cfg_attr(windows, allow(dead_code))]
 mod stub_imp {
     use crate::ClientError;
     use std::path::Path;
@@ -631,23 +667,26 @@ mod stub_imp {
 
 #[cfg(not(unix))]
 mod imp {
+    #[cfg(not(windows))]
     use super::stub_imp;
-    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[cfg(windows)]
     use super::win_imp;
     use crate::ClientError;
     use std::path::Path;
 
     pub enum Stream {
+        #[cfg(not(windows))]
         Stub(stub_imp::Stream),
-        #[cfg(all(windows, feature = "win-test-transport"))]
+        #[cfg(windows)]
         Win(win_imp::Stream),
     }
 
     impl std::io::Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             match self {
+                #[cfg(not(windows))]
                 Self::Stub(s) => s.read(buf),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 Self::Win(s) => s.read(buf),
             }
         }
@@ -656,27 +695,29 @@ mod imp {
     impl std::io::Write for Stream {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             match self {
+                #[cfg(not(windows))]
                 Self::Stub(s) => s.write(buf),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 Self::Win(s) => s.write(buf),
             }
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
             match self {
+                #[cfg(not(windows))]
                 Self::Stub(s) => s.flush(),
-                #[cfg(all(windows, feature = "win-test-transport"))]
+                #[cfg(windows)]
                 Self::Win(s) => s.flush(),
             }
         }
     }
 
     pub fn connect(sock: &Path) -> Result<Stream, ClientError> {
-        #[cfg(all(windows, feature = "win-test-transport"))]
+        #[cfg(windows)]
         {
-            return win_imp::connect(sock).map(Stream::Win);
+            win_imp::connect(sock).map(Stream::Win)
         }
-        #[allow(unreachable_code)]
+        #[cfg(not(windows))]
         stub_imp::connect(sock).map(Stream::Stub)
     }
 }
@@ -707,7 +748,8 @@ mod tests {
         assert_eq!(s.write(&[1u8]).unwrap_err().kind(), ErrorKind::Unsupported);
         assert_eq!(s.flush().unwrap_err().kind(), ErrorKind::Unsupported);
 
-        if !cfg!(feature = "win-test-transport") {
+        #[cfg(not(windows))]
+        {
             let err = Client::connect_with(Path::new("unused.sock"), &"t".repeat(32), "test", 0)
                 .err()
                 .expect("stub connect_with must fail");
@@ -724,9 +766,10 @@ mod tests {
                 "unexpected error: {err:?}"
             );
         }
+        let _ = (Client::connect_with, DataChannel::attach);
     }
 
-    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[cfg(windows)]
     #[test]
     fn windows_client_c03_verifies_user_session_and_logon_sid() {
         use super::win_imp::{TokenIdentityFacts, token_identity_facts, verify_server_identity};
@@ -778,5 +821,1212 @@ mod tests {
         };
         let e4 = verify_server_identity(&real, &other_user).unwrap_err();
         assert!(matches!(e4, ClientError::Protocol(ref m) if m.contains("user SID")));
+    }
+
+    #[cfg(windows)]
+    mod c03_acceptance {
+        #![allow(unsafe_op_in_unsafe_fn)]
+        use super::super::win_imp::{
+            BypassC03LogonCheckNcGuard, OwnedHandle, TokenIdentityFacts,
+            create_non_inheritable_event, token_identity_facts, verify_server_identity, wide,
+        };
+        use crate::{Client, ClientError};
+        use monio_native_core::protocol::{
+            Hello, HelloResult, Limits, PROTOCOL_MAJOR, PROTOCOL_MINOR, proof, random_hex,
+        };
+        use serde_json::{Value, json};
+        use std::io;
+        use std::path::{Path, PathBuf};
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+        use windows::Win32::Foundation::{
+            BOOL, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
+            ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, FILETIME,
+            GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+            LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        };
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
+            SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        };
+        use windows::Win32::Security::{
+            ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+            TOKEN_QUERY,
+        };
+        use windows::Win32::Storage::FileSystem::{
+            CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_FIRST_PIPE_INSTANCE,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
+            FILE_SHARE_NONE, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+            MOVEFILE_REPLACE_EXISTING, MoveFileExW, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+        };
+        use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+        use windows::Win32::System::Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        };
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcessToken,
+            WaitForSingleObject,
+        };
+        use windows::core::PCWSTR;
+
+        static C03_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum ServerStep {
+            /// Expect the client to disconnect with 0 handshake bytes (C-03 or pre-handshake refusal).
+            RefuseBeforeChallenge,
+            /// Expect a full `host.challenge` + `host.hello` handshake and return valid `hostProof`.
+            CompleteHandshake,
+        }
+
+        struct SdGuard(PSECURITY_DESCRIPTOR);
+        impl Drop for SdGuard {
+            fn drop(&mut self) {
+                if !self.0.0.is_null() {
+                    unsafe {
+                        let _ = LocalFree(Some(HLOCAL(self.0.0)));
+                    }
+                }
+            }
+        }
+
+        struct WorkCleanup {
+            dir: PathBuf,
+            remove_dir: bool,
+        }
+        impl Drop for WorkCleanup {
+            fn drop(&mut self) {
+                if self.remove_dir {
+                    let _ = std::fs::remove_dir_all(&self.dir);
+                } else {
+                    for name in [
+                        "host.endpoint",
+                        "host.endpoint.tmp",
+                        "host.token",
+                        "host.token.tmp",
+                    ] {
+                        let _ = std::fs::remove_file(self.dir.join(name));
+                    }
+                }
+            }
+        }
+
+        struct PendingPipe {
+            handle: OwnedHandle,
+            event: OwnedHandle,
+            ov: Pin<Box<OVERLAPPED>>,
+            already_connected: bool,
+            completed: bool,
+        }
+
+        impl PendingPipe {
+            fn create_and_listen(
+                pipe_name: &str,
+                first_instance: bool,
+                max_instances: u32,
+                sddl: &str,
+            ) -> io::Result<Self> {
+                let sd = parse_sddl(sddl)?;
+                let sa = SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd.0.0,
+                    bInheritHandle: false.into(),
+                };
+                let mut open_mode = FILE_FLAG_OVERLAPPED | PIPE_ACCESS_DUPLEX;
+                if first_instance {
+                    open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+                }
+                let pipe_mode =
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+                let w_pipe = wide(pipe_name);
+                let raw = unsafe {
+                    CreateNamedPipeW(
+                        PCWSTR(w_pipe.as_ptr()),
+                        open_mode,
+                        pipe_mode,
+                        max_instances,
+                        64 * 1024,
+                        64 * 1024,
+                        0,
+                        Some(&sa),
+                    )
+                };
+                if raw == INVALID_HANDLE_VALUE {
+                    return Err(io::Error::last_os_error());
+                }
+                let handle = OwnedHandle(raw);
+                let event = create_non_inheritable_event()?;
+                let mut ov = Box::pin(OVERLAPPED {
+                    hEvent: event.0,
+                    ..Default::default()
+                });
+                let mut already_connected = false;
+                let r = unsafe { ConnectNamedPipe(handle.0, Some(ov.as_mut().get_mut())) };
+                if r.is_err() {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_PIPE_CONNECTED {
+                        already_connected = true;
+                    } else if err != ERROR_IO_PENDING {
+                        return Err(io::Error::from_raw_os_error(err.0 as i32));
+                    }
+                } else {
+                    already_connected = true;
+                }
+                Ok(Self {
+                    handle,
+                    event,
+                    ov,
+                    already_connected,
+                    completed: already_connected,
+                })
+            }
+
+            fn wait_connected(&mut self, deadline: Instant) -> io::Result<()> {
+                if self.already_connected {
+                    self.completed = true;
+                    return Ok(());
+                }
+                let ms = remaining_ms(deadline)?;
+                let w = unsafe { WaitForSingleObject(self.event.0, ms) };
+                if w != WAIT_OBJECT_0 {
+                    unsafe {
+                        let _ = CancelIoEx(self.handle.0, Some(self.ov.as_ref().get_ref()));
+                        let mut tr = 0u32;
+                        let _ = GetOverlappedResult(
+                            self.handle.0,
+                            self.ov.as_ref().get_ref(),
+                            &mut tr,
+                            true,
+                        );
+                    }
+                    self.completed = true;
+                    return Err(if w == WAIT_TIMEOUT {
+                        io::Error::new(io::ErrorKind::TimedOut, "ConnectNamedPipe timed out")
+                    } else {
+                        io::Error::last_os_error()
+                    });
+                }
+                let mut tr = 0u32;
+                unsafe {
+                    GetOverlappedResult(self.handle.0, self.ov.as_ref().get_ref(), &mut tr, true)
+                        .map_err(|_| io::Error::last_os_error())?;
+                }
+                self.completed = true;
+                Ok(())
+            }
+        }
+
+        impl Drop for PendingPipe {
+            fn drop(&mut self) {
+                if !self.completed {
+                    unsafe {
+                        let _ = CancelIoEx(self.handle.0, Some(self.ov.as_ref().get_ref()));
+                        let mut tr = 0u32;
+                        let _ = GetOverlappedResult(
+                            self.handle.0,
+                            self.ov.as_ref().get_ref(),
+                            &mut tr,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+
+        fn parse_sddl(sddl: &str) -> io::Result<SdGuard> {
+            let w = wide(sddl);
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(w.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    None,
+                )
+                .map_err(|_| io::Error::last_os_error())?;
+            }
+            Ok(SdGuard(sd))
+        }
+
+        fn current_process_facts() -> io::Result<(TokenIdentityFacts, u32, u64)> {
+            let mut raw = HANDLE::default();
+            unsafe {
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw)
+                    .map_err(|_| io::Error::last_os_error())?;
+            }
+            let tok = OwnedHandle(raw);
+            let facts = token_identity_facts(tok.0)?;
+            let pid = unsafe { GetCurrentProcessId() };
+            let mut create = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            unsafe {
+                GetProcessTimes(
+                    GetCurrentProcess(),
+                    &mut create,
+                    &mut exit,
+                    &mut kernel,
+                    &mut user,
+                )
+                .map_err(|_| io::Error::last_os_error())?;
+            }
+            let ct = ((create.dwHighDateTime as u64) << 32) | (create.dwLowDateTime as u64);
+            Ok((facts, pid, ct))
+        }
+
+        fn ensure_protected_user_dir(dir: &Path, user_sid: &str) -> io::Result<()> {
+            let sddl = format!("O:{user_sid}D:P(A;OICI;FA;;;{user_sid})");
+            let sd = parse_sddl(&sddl)?;
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0.0,
+                bInheritHandle: false.into(),
+            };
+            let w_dir = wide(&dir.to_string_lossy());
+            if !dir.exists() {
+                if let Some(parent) = dir.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let res = unsafe { CreateDirectoryW(PCWSTR(w_dir.as_ptr()), Some(&sa)) };
+                if let Err(e) = res
+                    && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
+                {
+                    return Err(io::Error::from(e));
+                }
+            }
+            let attrs = unsafe { GetFileAttributesW(PCWSTR(w_dir.as_ptr())) };
+            if attrs == INVALID_FILE_ATTRIBUTES {
+                return Err(io::Error::last_os_error());
+            }
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+                || (attrs & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "runtime dir must be a plain non-reparse directory",
+                ));
+            }
+            unsafe {
+                let mut powner = PSID::default();
+                let mut psd = PSECURITY_DESCRIPTOR::default();
+                let rc = GetNamedSecurityInfoW(
+                    PCWSTR(w_dir.as_ptr()),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    Some(&mut powner),
+                    None,
+                    None,
+                    None,
+                    &mut psd,
+                );
+                let _g = SdGuard(psd);
+                if rc.0 != 0 {
+                    return Err(io::Error::from_raw_os_error(rc.0 as i32));
+                }
+                let owner = super::super::win_imp::sid_string(powner)?;
+                if !owner.eq_ignore_ascii_case(user_sid) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "runtime dir owned by another user",
+                    ));
+                }
+                let mut present = BOOL(0);
+                let mut pdacl: *mut ACL = std::ptr::null_mut();
+                let mut defaulted = BOOL(0);
+                GetSecurityDescriptorDacl(sd.0, &mut present, &mut pdacl, &mut defaulted)
+                    .map_err(|_| io::Error::last_os_error())?;
+                let set_rc = SetNamedSecurityInfoW(
+                    PCWSTR(w_dir.as_ptr()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(pdacl),
+                    None,
+                );
+                if set_rc.0 != 0 {
+                    return Err(io::Error::from_raw_os_error(set_rc.0 as i32));
+                }
+            }
+            Ok(())
+        }
+
+        fn write_protected_user_file_atomic(
+            target: &Path,
+            tmp: &Path,
+            bytes: &[u8],
+            user_sid: &str,
+        ) -> io::Result<()> {
+            let sddl = format!("O:{user_sid}D:P(A;;FA;;;{user_sid})");
+            let sd = parse_sddl(&sddl)?;
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0.0,
+                bInheritHandle: false.into(),
+            };
+            let _ = std::fs::remove_file(tmp);
+            let w_tmp = wide(&tmp.to_string_lossy());
+            {
+                let h = unsafe {
+                    CreateFileW(
+                        PCWSTR(w_tmp.as_ptr()),
+                        GENERIC_READ.0 | GENERIC_WRITE.0,
+                        FILE_SHARE_NONE,
+                        Some(&sa),
+                        CREATE_NEW,
+                        FILE_FLAGS_AND_ATTRIBUTES(
+                            FILE_ATTRIBUTE_NORMAL.0 | FILE_FLAG_OPEN_REPARSE_POINT.0,
+                        ),
+                        None,
+                    )
+                    .map_err(|_| io::Error::last_os_error())?
+                };
+                let owned = OwnedHandle(h);
+                let mut off = 0usize;
+                while off < bytes.len() {
+                    let mut written = 0u32;
+                    unsafe {
+                        WriteFile(owned.0, Some(&bytes[off..]), Some(&mut written), None)
+                            .map_err(|_| io::Error::last_os_error())?;
+                    }
+                    if written == 0 {
+                        return Err(io::Error::new(io::ErrorKind::WriteZero, "short write"));
+                    }
+                    off += written as usize;
+                }
+            }
+            let w_target = wide(&target.to_string_lossy());
+            unsafe {
+                MoveFileExW(
+                    PCWSTR(w_tmp.as_ptr()),
+                    PCWSTR(w_target.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING,
+                )
+                .map_err(|_| io::Error::last_os_error())?;
+            }
+            Ok(())
+        }
+
+        fn remaining_ms(deadline: Instant) -> io::Result<u32> {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "C-03 deadline expired"))?;
+            Ok(rem.as_millis().clamp(1, u32::MAX as u128) as u32)
+        }
+
+        fn is_pipe_eof(err: windows::Win32::Foundation::WIN32_ERROR) -> bool {
+            err == ERROR_BROKEN_PIPE
+                || err == ERROR_PIPE_NOT_CONNECTED
+                || err == ERROR_NO_DATA
+                || err == ERROR_OPERATION_ABORTED
+        }
+
+        fn read_exact_until(
+            pipe: &OwnedHandle,
+            buf: &mut [u8],
+            deadline: Instant,
+        ) -> io::Result<bool> {
+            let mut off = 0usize;
+            while off < buf.len() {
+                let ev = create_non_inheritable_event()?;
+                let mut ov = OVERLAPPED {
+                    hEvent: ev.0,
+                    ..Default::default()
+                };
+                let mut n = 0u32;
+                let r =
+                    unsafe { ReadFile(pipe.0, Some(&mut buf[off..]), Some(&mut n), Some(&mut ov)) };
+                let got = match r {
+                    Ok(()) => n as usize,
+                    Err(_) => {
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_IO_PENDING {
+                            let ms = remaining_ms(deadline)?;
+                            let w = unsafe { WaitForSingleObject(ev.0, ms) };
+                            if w != WAIT_OBJECT_0 {
+                                unsafe {
+                                    let _ = CancelIoEx(pipe.0, Some(&ov));
+                                    let mut tr = 0u32;
+                                    let _ = GetOverlappedResult(pipe.0, &ov, &mut tr, true);
+                                }
+                                return Err(if w == WAIT_TIMEOUT {
+                                    io::Error::new(io::ErrorKind::TimedOut, "pipe read timed out")
+                                } else {
+                                    io::Error::last_os_error()
+                                });
+                            }
+                            let mut tr = 0u32;
+                            match unsafe { GetOverlappedResult(pipe.0, &ov, &mut tr, true) } {
+                                Ok(()) => tr as usize,
+                                Err(_) => {
+                                    let e = unsafe { GetLastError() };
+                                    if is_pipe_eof(e) {
+                                        0
+                                    } else {
+                                        return Err(io::Error::from_raw_os_error(e.0 as i32));
+                                    }
+                                }
+                            }
+                        } else if is_pipe_eof(err) {
+                            0
+                        } else {
+                            return Err(io::Error::from_raw_os_error(err.0 as i32));
+                        }
+                    }
+                };
+                if got == 0 {
+                    if off == 0 {
+                        return Ok(false);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated pipe frame",
+                    ));
+                }
+                off += got;
+            }
+            Ok(true)
+        }
+
+        fn read_frame_until(pipe: &OwnedHandle, deadline: Instant) -> io::Result<Option<Vec<u8>>> {
+            let mut hdr = [0u8; 4];
+            if !read_exact_until(pipe, &mut hdr, deadline)? {
+                return Ok(None);
+            }
+            let len = u32::from_be_bytes(hdr) as usize;
+            if len == 0 || len > 64 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected C-03 handshake frame len {len}"),
+                ));
+            }
+            let mut body = vec![0u8; len];
+            if !read_exact_until(pipe, &mut body, deadline)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF inside C-03 handshake frame",
+                ));
+            }
+            Ok(Some(body))
+        }
+
+        fn write_all_until(pipe: &OwnedHandle, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+            let mut off = 0usize;
+            while off < bytes.len() {
+                let ev = create_non_inheritable_event()?;
+                let mut ov = OVERLAPPED {
+                    hEvent: ev.0,
+                    ..Default::default()
+                };
+                let mut n = 0u32;
+                let r =
+                    unsafe { WriteFile(pipe.0, Some(&bytes[off..]), Some(&mut n), Some(&mut ov)) };
+                let wrote = match r {
+                    Ok(()) => n as usize,
+                    Err(_) => {
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_IO_PENDING {
+                            let ms = remaining_ms(deadline)?;
+                            let w = unsafe { WaitForSingleObject(ev.0, ms) };
+                            if w != WAIT_OBJECT_0 {
+                                unsafe {
+                                    let _ = CancelIoEx(pipe.0, Some(&ov));
+                                    let mut tr = 0u32;
+                                    let _ = GetOverlappedResult(pipe.0, &ov, &mut tr, true);
+                                }
+                                return Err(if w == WAIT_TIMEOUT {
+                                    io::Error::new(io::ErrorKind::TimedOut, "pipe write timed out")
+                                } else {
+                                    io::Error::last_os_error()
+                                });
+                            }
+                            let mut tr = 0u32;
+                            unsafe {
+                                GetOverlappedResult(pipe.0, &ov, &mut tr, true)
+                                    .map_err(|_| io::Error::last_os_error())?;
+                            }
+                            tr as usize
+                        } else {
+                            return Err(io::Error::from_raw_os_error(err.0 as i32));
+                        }
+                    }
+                };
+                if wrote == 0 {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "zero pipe write"));
+                }
+                off += wrote;
+            }
+            Ok(())
+        }
+
+        fn write_frame_until(pipe: &OwnedHandle, body: &[u8], deadline: Instant) -> io::Result<()> {
+            let mut framed = Vec::with_capacity(4 + body.len());
+            framed.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            framed.extend_from_slice(body);
+            write_all_until(pipe, &framed, deadline)
+        }
+
+        fn serve_one_handshake(
+            pipe: &OwnedHandle,
+            token: &str,
+            deadline: Instant,
+        ) -> io::Result<()> {
+            let req1_raw = read_frame_until(pipe, deadline)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "no host.challenge"))?;
+            let req1: Value = serde_json::from_slice(&req1_raw)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            assert_eq!(req1["method"], "host.challenge");
+            let id1 = req1["id"].clone();
+            let sn = random_hex(32);
+            let resp1 = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id1,
+                "result": {"serverNonce": sn}
+            }))
+            .unwrap();
+            write_frame_until(pipe, &resp1, deadline)?;
+
+            let req2_raw = read_frame_until(pipe, deadline)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "no host.hello"))?;
+            let req2: Value = serde_json::from_slice(&req2_raw)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            assert_eq!(req2["method"], "host.hello");
+            let id2 = req2["id"].clone();
+            let hello: Hello = serde_json::from_value(req2["params"].clone())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let cn = hello
+                .client_nonce
+                .as_deref()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing clientNonce"))?;
+            let want_client = proof(token, "client", &[&sn, cn, &hello.client_name]);
+            if hello.proof.as_deref() != Some(want_client.as_str()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "client proof mismatch",
+                ));
+            }
+            let epoch = "c03-fake-epoch";
+            let res = HelloResult {
+                major: PROTOCOL_MAJOR,
+                minor: PROTOCOL_MINOR,
+                host_epoch: epoch.into(),
+                host_proof: Some(proof(token, "host", &[cn, &sn, epoch])),
+                features: vec![],
+                limits: Limits {
+                    max_frame_bytes: 256 * 1024,
+                    max_subscriptions_per_session: 4,
+                    max_in_flight_reads: 4,
+                },
+                host_id: None,
+                protocol_version: None,
+                min_client_version: None,
+            };
+            let resp2 = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id2,
+                "result": res
+            }))
+            .unwrap();
+            write_frame_until(pipe, &resp2, deadline)?;
+
+            // Wait for the client to read `host.hello` and drop its pipe handle before calling
+            // `DisconnectNamedPipe` (which discards unread pipe buffer data on Windows).
+            let trailing = read_frame_until(pipe, deadline)?;
+            if trailing.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected trailing frame after host.hello",
+                ));
+            }
+            Ok(())
+        }
+
+        fn run_fake_server(
+            rt: &Path,
+            pipe_name: &str,
+            steps: &[ServerStep],
+            timeout: Duration,
+            remove_dir_on_drop: bool,
+            ready_file: Option<&Path>,
+            on_ready: Option<std::sync::mpsc::Sender<(TokenIdentityFacts, u32, u64)>>,
+        ) {
+            let _cleanup = WorkCleanup {
+                dir: rt.to_path_buf(),
+                remove_dir: remove_dir_on_drop,
+            };
+            let (facts, pid, create_time) = current_process_facts().unwrap();
+            ensure_protected_user_dir(rt, &facts.user_sid).unwrap();
+            for stale in [
+                "host.endpoint",
+                "host.endpoint.tmp",
+                "host.token",
+                "host.token.tmp",
+            ] {
+                let _ = std::fs::remove_file(rt.join(stale));
+            }
+
+            // Rogue-server pipe SDDL: grants access to `user_sid` (NOT `logon_sid`) so a same-user
+            // client in another logon passes `CreateFileW` and must be stopped by C-03!
+            let pipe_sddl = format!(
+                "O:{}D:P(A;;0x0012019F;;;{})(A;;RC;;;OW)S:(ML;;NWNR;;;ME)",
+                facts.user_sid, facts.user_sid
+            );
+            let max_inst = (steps.len() as u32).max(2);
+            let mut instances = Vec::with_capacity(steps.len());
+            for i in 0..steps.len() {
+                instances.push(
+                    PendingPipe::create_and_listen(pipe_name, i == 0, max_inst, &pipe_sddl)
+                        .unwrap(),
+                );
+            }
+
+            let token = random_hex(32);
+            write_protected_user_file_atomic(
+                &rt.join("host.token"),
+                &rt.join("host.token.tmp"),
+                token.as_bytes(),
+                &facts.user_sid,
+            )
+            .unwrap();
+
+            let ep = serde_json::to_vec(&json!({
+                "pipe": pipe_name,
+                "pid": pid,
+                "createTime": create_time,
+                "hostEpoch": "c03-fake-epoch"
+            }))
+            .unwrap();
+            write_protected_user_file_atomic(
+                &rt.join("host.endpoint"),
+                &rt.join("host.endpoint.tmp"),
+                &ep,
+                &facts.user_sid,
+            )
+            .unwrap();
+
+            if let Some(rf) = ready_file {
+                write_protected_user_file_atomic(
+                    rf,
+                    &rf.with_extension("tmp"),
+                    b"ready\n",
+                    &facts.user_sid,
+                )
+                .unwrap();
+            }
+            if let Some(tx) = on_ready {
+                let _ = tx.send((facts, pid, create_time));
+            }
+
+            let deadline = Instant::now() + timeout;
+            for (idx, (mut inst, step)) in
+                instances.into_iter().zip(steps.iter().copied()).enumerate()
+            {
+                inst.wait_connected(deadline)
+                    .unwrap_or_else(|e| panic!("C-03 server step {idx} accept failed: {e}"));
+                match step {
+                    ServerStep::RefuseBeforeChallenge => {
+                        let got = read_frame_until(&inst.handle, deadline)
+                            .unwrap_or_else(|e| panic!("C-03 server step {idx} read failed: {e}"));
+                        assert!(
+                            got.is_none(),
+                            "C-03 FAILURE: client sent handshake bytes to rogue server on step {idx}"
+                        );
+                    }
+                    ServerStep::CompleteHandshake => {
+                        serve_one_handshake(&inst.handle, &token, deadline).unwrap_or_else(|e| {
+                            panic!("C-03 server step {idx} handshake failed: {e}")
+                        });
+                    }
+                }
+                unsafe {
+                    let _ = DisconnectNamedPipe(inst.handle.0);
+                }
+            }
+        }
+
+        fn connect_with_deadline(
+            rt: PathBuf,
+            name: String,
+            deadline: Instant,
+        ) -> Result<Client, ClientError> {
+            while !(rt.join("host.endpoint").is_file() && rt.join("host.token").is_file()) {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for host.endpoint and host.token in {}",
+                    rt.display()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let bypass = BypassC03LogonCheckNcGuard::is_active();
+            std::thread::spawn(move || {
+                let _g = if bypass {
+                    Some(BypassC03LogonCheckNcGuard::enter())
+                } else {
+                    None
+                };
+                let _ = tx.send(Client::connect(&rt, &name));
+            });
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .expect("C-03 client deadline expired before connect");
+            rx.recv_timeout(rem)
+                .expect("Client::connect exceeded hard C-03 timeout")
+        }
+
+        fn unique_c03_pipe(tag: &str) -> String {
+            let n = C03_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!(
+                r"\\.\pipe\monio-c03-{tag}-{}-{n}-{}",
+                std::process::id(),
+                random_hex(8)
+            )
+        }
+
+        #[test]
+        fn windows_client_c03_fake_server_same_logon_and_session0_nc() {
+            let base = std::env::temp_dir().join(format!(
+                "monio-c03-unit-{}-{}",
+                std::process::id(),
+                random_hex(4)
+            ));
+            let _base_cleanup = WorkCleanup {
+                dir: base.clone(),
+                remove_dir: true,
+            };
+
+            // 1) Same-logon positive control against real fake server speaking host.challenge + host.hello.
+            let rt_pos = base.join("pos");
+            let pipe_pos = unique_c03_pipe("pos");
+            let (tx, rx) = std::sync::mpsc::channel();
+            let rt_srv = rt_pos.clone();
+            let th_pos = std::thread::spawn(move || {
+                run_fake_server(
+                    &rt_srv,
+                    &pipe_pos,
+                    &[ServerStep::CompleteHandshake],
+                    Duration::from_secs(15),
+                    false,
+                    None,
+                    Some(tx),
+                );
+            });
+            let (facts, _, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let dl = Instant::now() + Duration::from_secs(15);
+            let client = connect_with_deadline(rt_pos, "c03-same-logon".into(), dl).unwrap();
+            assert_eq!(client.hello.host_epoch, "c03-fake-epoch");
+            assert!(client.hello.host_proof.is_some());
+            drop(client);
+            th_pos.join().unwrap();
+
+            // 2) Pre-handshake forged-pid refusal against fake server (0 handshake bytes sent).
+            let rt_pid = base.join("pid");
+            let pipe_pid = unique_c03_pipe("pid");
+            let (tx_pid, rx_pid) = std::sync::mpsc::channel();
+            let rt_srv_pid = rt_pid.clone();
+            let th_pid = std::thread::spawn(move || {
+                run_fake_server(
+                    &rt_srv_pid,
+                    &pipe_pid,
+                    &[ServerStep::RefuseBeforeChallenge],
+                    Duration::from_secs(15),
+                    false,
+                    None,
+                    Some(tx_pid),
+                );
+            });
+            let (_, real_pid, _) = rx_pid.recv_timeout(Duration::from_secs(5)).unwrap();
+            let ep_path = rt_pid.join("host.endpoint");
+            let mut ep_json: Value =
+                serde_json::from_slice(&std::fs::read(&ep_path).unwrap()).unwrap();
+            ep_json["pid"] = json!(real_pid.wrapping_add(10_000).max(1));
+            std::fs::write(&ep_path, serde_json::to_vec(&ep_json).unwrap()).unwrap();
+            let err_pid = connect_with_deadline(
+                rt_pid,
+                "c03-bad-pid".into(),
+                Instant::now() + Duration::from_secs(15),
+            )
+            .err()
+            .expect("forged pid must fail");
+            assert!(matches!(err_pid, ClientError::Protocol(ref m) if m.contains("pid mismatch")));
+            th_pid.join().unwrap();
+
+            // 3) Session 0 negative control: same user + session_id=0 + distinct logon SIDs.
+            let cli_s0 = TokenIdentityFacts {
+                user_sid: facts.user_sid.clone(),
+                session_id: 0,
+                logon_sids: vec!["S-1-5-5-0-11111111".into()],
+            };
+            let srv_s0 = TokenIdentityFacts {
+                user_sid: facts.user_sid,
+                session_id: 0,
+                logon_sids: vec!["S-1-5-5-0-22222222".into()],
+            };
+            let err_s0 = verify_server_identity(&cli_s0, &srv_s0).unwrap_err();
+            assert!(matches!(
+                err_s0,
+                ClientError::Protocol(ref m) if m.contains("logon SID mismatch")
+            ));
+            {
+                let _nc = BypassC03LogonCheckNcGuard::enter();
+                assert!(
+                    verify_server_identity(&cli_s0, &srv_s0).is_ok(),
+                    "C-03 negative control must detect removal of logon-SID check"
+                );
+            }
+            // Guard drop restores C-03 enforcement immediately.
+            assert!(verify_server_identity(&cli_s0, &srv_s0).is_err());
+
+            // 4) Real Client::connect end-to-end with the NC bypass guard active in same logon.
+            let rt_nc = base.join("nc-ok");
+            let pipe_nc = unique_c03_pipe("nc-ok");
+            let (tx_nc, rx_nc) = std::sync::mpsc::channel();
+            let rt_srv_nc = rt_nc.clone();
+            let th_nc = std::thread::spawn(move || {
+                run_fake_server(
+                    &rt_srv_nc,
+                    &pipe_nc,
+                    &[ServerStep::CompleteHandshake],
+                    Duration::from_secs(15),
+                    false,
+                    None,
+                    Some(tx_nc),
+                );
+            });
+            rx_nc.recv_timeout(Duration::from_secs(5)).unwrap();
+            let _nc = BypassC03LogonCheckNcGuard::enter();
+            let c_nc = connect_with_deadline(
+                rt_nc,
+                "c03-nc-same-logon".into(),
+                Instant::now() + Duration::from_secs(15),
+            )
+            .unwrap();
+            drop(c_nc);
+            th_nc.join().unwrap();
+        }
+
+        /// C-03 dual-logon SSH Session 0 rogue/fake server role (`#[ignore]` because plain
+        /// `cargo test` has only one logon).
+        ///
+        /// Runbook (requires TWO independent, non-reused SSH Session 0 connections to `rog16-win`
+        /// as the same user, e.g. from Mac mini with `-o ControlMaster=no -o ControlPath=none -o BatchMode=yes`):
+        ///
+        /// 1. Same-logon positive control (inside ONE SSH Session 0 connection — spawns two separate
+        ///    child processes sharing that Session 0 logon SID):
+        ///    ```powershell
+        ///    $env:CARGO_TARGET_DIR = "$env:TEMP\monio-c03-target"
+        ///    cargo test --manifest-path native/Cargo.toml -p monio-native-client --locked `
+        ///      --features win-test-transport --lib `
+        ///      transport::tests::c03_acceptance::c03_same_ssh_session0_positive `
+        ///      -- --ignored --exact --nocapture
+        ///    ```
+        ///
+        /// 2. Cross-logon C-03 refusal + C-03 removal negative control (across TWO separate non-reused
+        ///    SSH Session 0 connections; replace `<RUN_DIR>` with a task-specific temp dir and
+        ///    `<PIPE>` with a unique `\\.\pipe\monio-c03-...` name):
+        ///    - SSH Connection B (rogue fake server):
+        ///      ```powershell
+        ///      $env:CARGO_TARGET_DIR = "$env:TEMP\monio-c03-target"
+        ///      $env:MONIO_C03_RUNTIME_DIR = "<RUN_DIR>"
+        ///      $env:MONIO_C03_PIPE = "<PIPE>"
+        ///      $env:MONIO_C03_STEPS = "refuse,accept"
+        ///      $env:MONIO_C03_TIMEOUT_MS = "30000"
+        ///      cargo test --manifest-path native/Cargo.toml -p monio-native-client --locked `
+        ///        --features win-test-transport --lib `
+        ///        transport::tests::c03_acceptance::c03_two_logon_fake_server `
+        ///        -- --ignored --exact --nocapture
+        ///      ```
+        ///    - SSH Connection A (real `Client::connect` + NC bypass check, after B prints its logon SID):
+        ///      ```powershell
+        ///      $env:CARGO_TARGET_DIR = "$env:TEMP\monio-c03-target"
+        ///      $env:MONIO_C03_RUNTIME_DIR = "<RUN_DIR>"
+        ///      $env:MONIO_C03_EXPECT = "refuse_and_nc"
+        ///      $env:MONIO_C03_SERVER_LOGON_SID = "<LOGON_SID_FROM_B>"
+        ///      $env:MONIO_C03_TIMEOUT_MS = "30000"
+        ///      cargo test --manifest-path native/Cargo.toml -p monio-native-client --locked `
+        ///        --features win-test-transport --lib `
+        ///        transport::tests::c03_acceptance::c03_two_logon_client `
+        ///        -- --ignored --exact --nocapture
+        ///      ```
+        ///    Expected: step 1 (`Client::connect`) is refused with `server logon SID mismatch` before
+        ///    sending any handshake bytes; step 2 (NC with C-03 logon check bypassed) completes the
+        ///    full `host.challenge` + `host.hello` handshake against Logon B's rogue server.
+        #[ignore = "needs two SSH Session 0 logons"]
+        #[test]
+        fn c03_two_logon_fake_server() {
+            let rt = PathBuf::from(
+                std::env::var("MONIO_C03_RUNTIME_DIR").expect("MONIO_C03_RUNTIME_DIR"),
+            );
+            let pipe_name = std::env::var("MONIO_C03_PIPE").expect("MONIO_C03_PIPE");
+            let steps_raw = std::env::var("MONIO_C03_STEPS").unwrap_or_else(|_| "refuse".into());
+            let steps: Vec<ServerStep> = steps_raw
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| match s.trim() {
+                    "refuse" => ServerStep::RefuseBeforeChallenge,
+                    "accept" => ServerStep::CompleteHandshake,
+                    other => panic!("unknown MONIO_C03_STEPS entry: {other}"),
+                })
+                .collect();
+            assert!(!steps.is_empty(), "MONIO_C03_STEPS must not be empty");
+            let timeout_ms: u64 = std::env::var("MONIO_C03_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30_000);
+            let require_s0 =
+                std::env::var("MONIO_C03_REQUIRE_SESSION_0").unwrap_or_else(|_| "1".into()) == "1";
+            let ready_file = std::env::var("MONIO_C03_READY_FILE")
+                .ok()
+                .map(PathBuf::from);
+
+            let (facts, pid, _) = current_process_facts().unwrap();
+            if require_s0 {
+                assert_eq!(
+                    facts.session_id, 0,
+                    "C-03 SSH Session 0 test requires session_id == 0 (got {})",
+                    facts.session_id
+                );
+            }
+            println!(
+                "c03_two_logon_fake_server pid={} user={} session={} logon={:?} pipe={} steps={}",
+                pid, facts.user_sid, facts.session_id, facts.logon_sids, pipe_name, steps_raw
+            );
+
+            run_fake_server(
+                &rt,
+                &pipe_name,
+                &steps,
+                Duration::from_millis(timeout_ms),
+                false,
+                ready_file.as_deref(),
+                None,
+            );
+            println!("c03_two_logon_fake_server DONE");
+        }
+
+        /// C-03 dual-logon SSH Session 0 real `Client::connect` role (`#[ignore]` because plain
+        /// `cargo test` has only one logon). See `c03_two_logon_fake_server` docs for runbook.
+        #[ignore = "needs two SSH Session 0 logons"]
+        #[test]
+        fn c03_two_logon_client() {
+            let rt = PathBuf::from(
+                std::env::var("MONIO_C03_RUNTIME_DIR").expect("MONIO_C03_RUNTIME_DIR"),
+            );
+            let expect = std::env::var("MONIO_C03_EXPECT").expect(
+                "MONIO_C03_EXPECT must be ok|refuse_logon_mismatch|nc_bypass|refuse_and_nc",
+            );
+            let timeout_ms: u64 = std::env::var("MONIO_C03_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30_000);
+            let require_s0 =
+                std::env::var("MONIO_C03_REQUIRE_SESSION_0").unwrap_or_else(|_| "1".into()) == "1";
+            let srv_logon = std::env::var("MONIO_C03_SERVER_LOGON_SID").ok();
+
+            let (facts, pid, _) = current_process_facts().unwrap();
+            if require_s0 {
+                assert_eq!(
+                    facts.session_id, 0,
+                    "C-03 SSH Session 0 test requires session_id == 0 (got {})",
+                    facts.session_id
+                );
+            }
+            if let Some(ref s) = srv_logon {
+                let same = facts.logon_sids.iter().any(|c| c.eq_ignore_ascii_case(s));
+                if expect == "ok" {
+                    assert!(same, "same-logon test requires matching logon SID ({s})");
+                } else {
+                    assert!(
+                        !same,
+                        "cross-logon test requires distinct logon SIDs (both {s}); check SSH ControlMaster=no"
+                    );
+                }
+            }
+            println!(
+                "c03_two_logon_client pid={} user={} session={} logon={:?} expect={}",
+                pid, facts.user_sid, facts.session_id, facts.logon_sids, expect
+            );
+
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            match expect.as_str() {
+                "ok" => {
+                    let c = connect_with_deadline(rt, "c03-same-logon".into(), deadline)
+                        .expect("same-logon Client::connect must succeed");
+                    assert!(c.hello.host_proof.is_some());
+                    println!("c03_two_logon_client ok=PASS");
+                }
+                "refuse_logon_mismatch" => {
+                    let err = connect_with_deadline(rt, "c03-cross-logon".into(), deadline)
+                        .err()
+                        .expect("cross-logon Client::connect must fail");
+                    assert!(
+                        matches!(err, ClientError::Protocol(ref m) if m.contains("server logon SID mismatch")),
+                        "expected server logon SID mismatch, got {err:?}"
+                    );
+                    println!("c03_two_logon_client refuse_logon_mismatch=PASS");
+                }
+                "nc_bypass" => {
+                    let _nc = BypassC03LogonCheckNcGuard::enter();
+                    let c = connect_with_deadline(rt, "c03-nc-bypass".into(), deadline)
+                        .expect("C-03 bypass NC must accept cross-logon rogue server");
+                    assert!(c.hello.host_proof.is_some());
+                    println!("c03_two_logon_client nc_bypass=PASS");
+                }
+                "refuse_and_nc" => {
+                    let err = connect_with_deadline(rt.clone(), "c03-cross-logon".into(), deadline)
+                        .err()
+                        .expect("cross-logon Client::connect must fail");
+                    assert!(
+                        matches!(err, ClientError::Protocol(ref m) if m.contains("server logon SID mismatch")),
+                        "expected server logon SID mismatch, got {err:?}"
+                    );
+                    let _nc = BypassC03LogonCheckNcGuard::enter();
+                    let c = connect_with_deadline(rt, "c03-nc-bypass".into(), deadline)
+                        .expect("C-03 bypass NC must accept cross-logon rogue server");
+                    assert!(c.hello.host_proof.is_some());
+                    println!("c03_two_logon_client refuse_and_nc=PASS");
+                }
+                other => panic!("unknown MONIO_C03_EXPECT: {other}"),
+            }
+        }
+
+        /// Same-logon two-process positive control inside a single SSH Session 0 logon (`#[ignore]`
+        /// because plain `cargo test` may run in interactive Session 1).
+        /// Set `MONIO_C03_REQUIRE_SESSION_0=0` only when exercising the helper locally from Session 1.
+        #[ignore = "needs SSH Session 0 logon"]
+        #[test]
+        fn c03_same_ssh_session0_positive() {
+            struct ChildGuard(Option<std::process::Child>);
+            impl Drop for ChildGuard {
+                fn drop(&mut self) {
+                    if let Some(mut c) = self.0.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+            }
+
+            let require_s0 =
+                std::env::var("MONIO_C03_REQUIRE_SESSION_0").unwrap_or_else(|_| "1".into()) == "1";
+            let (facts, _, _) = current_process_facts().unwrap();
+            if require_s0 {
+                assert_eq!(
+                    facts.session_id, 0,
+                    "C-03 SSH Session 0 test requires session_id == 0 (got {})",
+                    facts.session_id
+                );
+            }
+            let logon_sid = facts
+                .logon_sids
+                .first()
+                .expect("process must have an enabled logon SID")
+                .clone();
+
+            let base = std::env::temp_dir().join(format!(
+                "monio-c03-s0pos-{}-{}",
+                std::process::id(),
+                random_hex(4)
+            ));
+            let _cleanup = WorkCleanup {
+                dir: base.clone(),
+                remove_dir: true,
+            };
+            let rt = base.join("rt");
+            let ready = base.join("server.ready");
+            let pipe = unique_c03_pipe("s0pos");
+            let exe = std::env::current_exe().unwrap();
+            let timeout_ms = 20_000u64;
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
+            let mut srv_guard = ChildGuard(Some(
+                std::process::Command::new(&exe)
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "transport::tests::c03_acceptance::c03_two_logon_fake_server",
+                        "--nocapture",
+                    ])
+                    .env("MONIO_C03_RUNTIME_DIR", &rt)
+                    .env("MONIO_C03_PIPE", &pipe)
+                    .env("MONIO_C03_STEPS", "accept")
+                    .env("MONIO_C03_TIMEOUT_MS", timeout_ms.to_string())
+                    .env(
+                        "MONIO_C03_REQUIRE_SESSION_0",
+                        if require_s0 { "1" } else { "0" },
+                    )
+                    .env("MONIO_C03_READY_FILE", &ready)
+                    .spawn()
+                    .unwrap(),
+            ));
+
+            while !ready.is_file() {
+                if let Some(st) = srv_guard.0.as_mut().unwrap().try_wait().unwrap() {
+                    panic!("c03_two_logon_fake_server exited early: {st}");
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for c03_two_logon_fake_server ready"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+
+            let mut cli_guard = ChildGuard(Some(
+                std::process::Command::new(&exe)
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "transport::tests::c03_acceptance::c03_two_logon_client",
+                        "--nocapture",
+                    ])
+                    .env("MONIO_C03_RUNTIME_DIR", &rt)
+                    .env("MONIO_C03_EXPECT", "ok")
+                    .env("MONIO_C03_SERVER_LOGON_SID", &logon_sid)
+                    .env("MONIO_C03_TIMEOUT_MS", timeout_ms.to_string())
+                    .env(
+                        "MONIO_C03_REQUIRE_SESSION_0",
+                        if require_s0 { "1" } else { "0" },
+                    )
+                    .spawn()
+                    .unwrap(),
+            ));
+
+            let cli_status = loop {
+                if let Some(st) = cli_guard.0.as_mut().unwrap().try_wait().unwrap() {
+                    cli_guard.0 = None;
+                    break st;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for c03_two_logon_client"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let srv_status = loop {
+                if let Some(st) = srv_guard.0.as_mut().unwrap().try_wait().unwrap() {
+                    srv_guard.0 = None;
+                    break st;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for c03_two_logon_fake_server"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert!(
+                cli_status.success(),
+                "c03_two_logon_client failed: {cli_status}"
+            );
+            assert!(
+                srv_status.success(),
+                "c03_two_logon_fake_server failed: {srv_status}"
+            );
+        }
     }
 }

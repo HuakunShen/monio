@@ -1,6 +1,12 @@
 //! Windows backends, approval dialog, cursor overlay, and media probe skeleton.
 //! Features are strictly additive (negated feature gates are forbidden).
 
+#[cfg(all(windows, feature = "desktop"))]
+pub mod desktop;
+
+#[cfg(feature = "annotation")]
+pub mod annotation;
+
 #[cfg(feature = "wgc")]
 pub mod wgc {
     #[cfg(test)]

@@ -112,7 +112,7 @@ fn concurrent_starts_share_no_state_and_one_wins_per_directory() {
 #[cfg(not(unix))]
 #[test]
 fn windows_entry_points_follow_transport_mode() {
-    #[cfg(all(windows, feature = "win-test-transport"))]
+    #[cfg(windows)]
     {
         let observe = |tag: &str, f: Start| {
             let d = dir(tag);
@@ -155,7 +155,7 @@ fn windows_entry_points_follow_transport_mode() {
     }
 }
 
-#[cfg(all(windows, feature = "win-test-transport"))]
+#[cfg(windows)]
 #[test]
 fn windows_concurrent_starts_share_no_state_and_one_wins_per_directory() {
     let (same, gate) = (dir("same"), Arc::new(std::sync::Barrier::new(8)));
@@ -184,14 +184,14 @@ fn windows_concurrent_starts_share_no_state_and_one_wins_per_directory() {
     let _ = std::fs::remove_dir_all(&same);
 }
 
-#[cfg(all(windows, feature = "win-test-transport"))]
+#[cfg(windows)]
 #[test]
-fn windows_start_with_preserves_g1_data_channel_and_attach_refusal() {
+fn windows_start_with_serves_ws5b_data_channel_and_refuses_forged_attach() {
     use monio_native_client::{Client, ClientError, DataChannel};
     use monio_native_core::error::ErrorCode;
     use serde_json::json;
 
-    let d = dir("g1-start-with");
+    let d = dir("ws5b-start-with");
     let c = HostConfig {
         runtime_dir: d.clone(),
         approve: Approve::All,
@@ -210,7 +210,7 @@ fn windows_start_with_preserves_g1_data_channel_and_attach_refusal() {
     };
     let h = START_WITH(c, lab(), HostOptions::default()).unwrap();
 
-    let mut client = Client::connect(&d, "opt-g1").unwrap();
+    let mut client = Client::connect(&d, "opt-ws5b").unwrap();
     client
         .open_session_with(&[
             "metadata.list",
@@ -228,25 +228,36 @@ fn windows_start_with_preserves_g1_data_channel_and_attach_refusal() {
         other => panic!("expected Rpc error, got {other}"),
     };
 
-    let err_cap = client
+    let cap_ticket = client
         .call("capture.dataChannel", json!({"subscription": sub}))
-        .unwrap_err();
-    assert_eq!(rpc_code(err_cap), ErrorCode::Unsupported);
-
-    let asub = client.call("audio.subscribe", json!({})).unwrap()["subscription"]
+        .unwrap()["ticket"]
         .as_str()
         .unwrap()
         .to_string();
-    let err_aud = client
-        .call("audio.dataChannel", json!({"subscription": asub}))
-        .unwrap_err();
-    assert_eq!(rpc_code(err_aud), ErrorCode::Unsupported);
+    let mut ch = DataChannel::attach(&d.join("host.sock"), &cap_ticket, 64 * 1024 * 1024).unwrap();
+    assert!(ch.next(2000, None, false).is_ok());
+
+    #[cfg(feature = "audio")]
+    {
+        let asub = client.call("audio.subscribe", json!({})).unwrap()["subscription"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let aud_ticket = client
+            .call("audio.dataChannel", json!({"subscription": asub}))
+            .unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!aud_ticket.is_empty());
+    }
 
     let err_attach = DataChannel::attach(&d.join("host.sock"), "forged-ticket", 1024)
         .err()
         .unwrap();
-    assert_eq!(rpc_code(err_attach), ErrorCode::Unsupported);
+    assert_eq!(rpc_code(err_attach), ErrorCode::NotAuthorized);
 
+    drop(ch);
     drop(client);
     h.shutdown();
     let _ = std::fs::remove_dir_all(&d);
