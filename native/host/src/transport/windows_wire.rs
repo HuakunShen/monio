@@ -3,7 +3,8 @@ use super::windows::admit::admit_with_facts;
 use super::windows::pipe::{PIPE_POOL, PipeStream};
 use super::windows::pool::{PipePoolListener, PoolLock};
 use super::windows::security::{
-    HostTokenFacts, build_pipe_sddl, host_facts_from_current_process, parse_sddl, sid_to_string,
+    HostTokenFacts, build_pipe_init_sddl, build_pipe_sddl, host_facts_from_current_process,
+    parse_sddl, sid_to_string,
 };
 use super::windows::{OwnedHandle, wide};
 use serde_json::json;
@@ -384,10 +385,16 @@ pub fn prepare_endpoint(runtime_dir: &Path) -> io::Result<(PathBuf, Lock)> {
 
 pub fn bind_listener(lock: &mut Lock, endpoint_path: &Path) -> io::Result<Listener> {
     let facts = cached_host_facts()?;
-    let sddl = build_pipe_sddl(facts);
+    let init_sddl = build_pipe_init_sddl(facts);
+    let hardened_sddl = build_pipe_sddl(facts);
     let lock_file = lock.lock_file.take();
-    let (pool, mut pool_lock) =
-        PipePoolListener::bind(&lock.pipe_name, &sddl, PIPE_POOL, lock_file)?;
+    let (pool, mut pool_lock) = PipePoolListener::bind(
+        &lock.pipe_name,
+        &init_sddl,
+        Some(&hardened_sddl),
+        PIPE_POOL,
+        lock_file,
+    )?;
     pool_lock.set_endpoint_path(endpoint_path.to_path_buf());
     lock.pool_lock = Some(pool_lock);
 

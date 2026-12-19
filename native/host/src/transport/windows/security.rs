@@ -1,18 +1,22 @@
 use super::{OwnedHandle, wide};
 use std::io;
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    LocalFree,
+    ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL,
+    INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    SE_KERNEL_OBJECT, SetSecurityInfo,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_GROUPS,
-    TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenSessionId, TokenUser,
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenSessionId,
+    TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
+    PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
     CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -22,6 +26,8 @@ use windows::core::{PCWSTR, PWSTR};
 
 const SE_GROUP_ENABLED: u32 = 0x0000_0004;
 const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
+/// `WRITE_DAC` handle access flag for Phase-1 pipe handle 0 only (never placed in any SDDL ACE).
+const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostTokenFacts {
@@ -138,13 +144,68 @@ pub(crate) fn host_facts_from_current_process() -> io::Result<HostTokenFacts> {
     host_facts_from_token(tok.raw())
 }
 
-/// Protected DACL limited to host logon SID + OWNER RIGHTS (`READ_CONTROL`), explicit owner,
-/// and Medium mandatory integrity label (`NWNR`). Omits `G:<user SID>` per R2-C-07.
+/// Hardened protected DACL limited to host logon SID (no `FILE_CREATE_PIPE_INSTANCE` `0x0004`)
+/// and OWNER RIGHTS (`READ_CONTROL`), explicit owner, and Medium mandatory integrity label
+/// (`NWNR`). Omits `G:<user SID>` per R2-C-07.
 pub(crate) fn build_pipe_sddl(facts: &HostTokenFacts) -> String {
     format!(
-        "O:{}D:P(A;;0x0012019F;;;{})(A;;RC;;;OW)S:(ML;;NWNR;;;ME)",
+        "O:{}D:P(A;;0x0012019B;;;{})(A;;RC;;;OW)S:(ML;;NWNR;;;ME)",
         facts.user_sid, facts.logon_sid
     )
+}
+
+/// Phase-1 pipe creation SDDL for `P2-8` two-phase binding.
+///
+/// Grants `FILE_CREATE_PIPE_INSTANCE` (`0x0004`) via `0x0012019F` so the pool can create
+/// instances `1..pool_size-1`, and intentionally omits `(A;;RC;;;OW)` during Phase 1: on
+/// Windows 11, including `(A;;RC;;;OW)` at creation time strips owner `WRITE_DAC` from handle 0
+/// even when `dwOpenMode |= WRITE_DAC` is passed, causing Phase-2 `SetSecurityInfo` to fail with
+/// `ERROR_ACCESS_DENIED` (5). Immediately after all instances exist and are armed (and strictly
+/// before publishing any endpoint file), Phase 2 calls [`apply_hardened_pipe_dacl`] on handle 0 to
+/// switch to [`build_pipe_sddl`] (`0x0012019B` + `(A;;RC;;;OW)`).
+///
+/// Security note (Win11 probe Part 3D): handle 0 retains its handle-level `WRITE_DAC` access right
+/// even after `(A;;RC;;;OW)` is applied; it must remain strictly private to the host pool and
+/// never be duplicated or exposed.
+pub(crate) fn build_pipe_init_sddl(facts: &HostTokenFacts) -> String {
+    format!(
+        "O:{}D:P(A;;0x0012019F;;;{})S:(ML;;NWNR;;;ME)",
+        facts.user_sid, facts.logon_sid
+    )
+}
+
+/// Applies the protected DACL from `hardened_sddl` onto an existing pipe handle via
+/// `SetSecurityInfo(DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION)`.
+pub(crate) fn apply_hardened_pipe_dacl(handle: HANDLE, hardened_sddl: &str) -> io::Result<()> {
+    let sd = parse_sddl(hardened_sddl)?;
+    let mut present = false.into();
+    let mut defaulted = false.into();
+    let mut pdacl: *mut ACL = std::ptr::null_mut();
+    unsafe {
+        GetSecurityDescriptorDacl(sd.0, &mut present, &mut pdacl, &mut defaulted)
+            .map_err(|_| io::Error::last_os_error())?;
+    }
+    if !present.as_bool() || pdacl.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "hardened pipe SDDL must contain a present DACL",
+        ));
+    }
+    let rc = unsafe {
+        SetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(pdacl),
+            None,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(rc.0 as i32));
+    }
+    Ok(())
 }
 
 pub(crate) struct SecurityDescriptor(pub(crate) PSECURITY_DESCRIPTOR);
@@ -198,6 +259,26 @@ pub(crate) fn create_pipe_instance_with_flags(
     buffer_bytes: u32,
     reject_remote: bool,
 ) -> io::Result<OwnedHandle> {
+    create_pipe_instance_inner(
+        pipe_name,
+        first_instance,
+        max_instances,
+        sddl,
+        buffer_bytes,
+        reject_remote,
+        false,
+    )
+}
+
+pub(crate) fn create_pipe_instance_inner(
+    pipe_name: &str,
+    first_instance: bool,
+    max_instances: u32,
+    sddl: &str,
+    buffer_bytes: u32,
+    reject_remote: bool,
+    grant_handle_write_dac: bool,
+) -> io::Result<OwnedHandle> {
     let sd = parse_sddl(sddl)?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -208,6 +289,9 @@ pub(crate) fn create_pipe_instance_with_flags(
     let mut open_mode = FILE_FLAG_OVERLAPPED | PIPE_ACCESS_DUPLEX;
     if first_instance {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    if grant_handle_write_dac {
+        open_mode |= FILE_FLAGS_AND_ATTRIBUTES(WRITE_DAC_ACCESS);
     }
     let mut pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT;
     if reject_remote {

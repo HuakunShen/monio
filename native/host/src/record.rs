@@ -1644,4 +1644,67 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn patch_manifest_updates_regular_file_and_rejects_reparse_points() {
+        let base =
+            std::env::temp_dir().join(format!("monio-patch-manifest-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("rec");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("manifest.json");
+        std::fs::write(&manifest, br#"{"version":1,"state":"recording"}"#).unwrap();
+
+        patch_manifest(&dir, "state", json!("stopped")).unwrap();
+        let parsed: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(parsed["state"], "stopped");
+
+        // File symlink at manifest.json must be rejected via FILE_FLAG_OPEN_REPARSE_POINT +
+        // FILE_ATTRIBUTE_REPARSE_POINT without modifying the symlink target.
+        let target = base.join("target.json");
+        std::fs::write(&target, br#"{"version":1,"secret":"keep"}"#).unwrap();
+        let sym_dir = base.join("sym-rec");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        let sym_manifest = sym_dir.join("manifest.json");
+        let sym_res = std::os::windows::fs::symlink_file(&target, &sym_manifest);
+        match sym_res {
+            Ok(()) => {
+                let err = patch_manifest(&sym_dir, "secret", json!("overwritten"))
+                    .expect_err("symlinked manifest.json must be rejected");
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+                assert!(err.to_string().contains("reparse point"));
+                let target_parsed: Value =
+                    serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
+                assert_eq!(target_parsed["secret"], "keep");
+            }
+            // Non-elevated machines without Developer Mode return ERROR_PRIVILEGE_NOT_HELD (1314).
+            Err(e) if e.raw_os_error() == Some(1314) => {}
+            Err(e) => panic!("unexpected symlink_file error: {e}"),
+        }
+
+        // Unprivileged NTFS directory junction at manifest.json must also be rejected cleanly.
+        let junc_target = base.join("junc-target");
+        std::fs::create_dir_all(&junc_target).unwrap();
+        let junc_dir = base.join("junc-rec");
+        std::fs::create_dir_all(&junc_dir).unwrap();
+        let junc_manifest = junc_dir.join("manifest.json");
+        let st = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junc_manifest.to_str().unwrap(),
+                junc_target.to_str().unwrap(),
+            ])
+            .status()
+            .expect("spawn cmd mklink /J");
+        assert!(st.success(), "mklink /J failed: {st}");
+        assert!(
+            patch_manifest(&junc_dir, "state", json!("bad")).is_err(),
+            "junction at manifest.json must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

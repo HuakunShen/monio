@@ -565,12 +565,8 @@ struct Shared {
             feature = "window",
             feature = "ui-tree",
             feature = "input-control",
-            feature = "display",
             feature = "menu",
-            feature = "cursor",
-            feature = "encode",
-            feature = "scroll-capture",
-            feature = "obs"
+            feature = "record"
         )),
         allow(dead_code)
     )]
