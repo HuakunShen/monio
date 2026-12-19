@@ -961,6 +961,7 @@ fn data_channel_fds_are_released_per_connection_and_capped() {
 /// The listener is real and must see zero client connections. It closes whatever it accepts, so a
 /// client that does connect fails here instead of hanging. The positive control at 0600 must reach
 /// it exactly once.
+#[cfg(unix)]
 #[test]
 fn client_never_connects_to_a_socket_that_is_not_private() {
     use std::os::unix::fs::PermissionsExt;

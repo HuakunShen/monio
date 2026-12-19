@@ -1,6 +1,8 @@
 use super::OwnedHandle;
 use super::pipe::{PIPE_BUFFER_BYTES, PipeStream};
-use super::security::{create_non_inheritable_event, create_pipe_instance_with_flags};
+use super::security::{
+    apply_hardened_pipe_dacl, create_non_inheritable_event, create_pipe_instance_inner,
+};
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -669,26 +671,37 @@ pub(crate) struct PipePoolListener {
 
 impl PipePoolListener {
     /// Creates all `pool_size` instances (instance 0 with `FILE_FLAG_FIRST_PIPE_INSTANCE`),
-    /// arms every instance before returning, and starts the single pool thread.
+    /// arms every instance, optionally applies Phase-2 `hardened_sddl` via `SetSecurityInfo` on
+    /// handle 0 before returning, and starts the single pool thread.
     pub(crate) fn bind(
         pipe_name: &str,
-        sddl: &str,
+        init_sddl: &str,
+        hardened_sddl: Option<&str>,
         pool_size: u32,
         lock_file: Option<OwnedHandle>,
     ) -> io::Result<(Self, PoolLock)> {
-        Self::bind_with_max(pipe_name, sddl, pool_size, pool_size, lock_file)
+        Self::bind_with_max(
+            pipe_name,
+            init_sddl,
+            hardened_sddl,
+            pool_size,
+            pool_size,
+            lock_file,
+        )
     }
 
     pub(crate) fn bind_with_max(
         pipe_name: &str,
-        sddl: &str,
+        init_sddl: &str,
+        hardened_sddl: Option<&str>,
         pool_size: u32,
         max_instances: u32,
         lock_file: Option<OwnedHandle>,
     ) -> io::Result<(Self, PoolLock)> {
         Self::bind_inner(
             pipe_name,
-            sddl,
+            init_sddl,
+            hardened_sddl,
             pool_size,
             max_instances,
             lock_file,
@@ -705,7 +718,8 @@ impl PipePoolListener {
     #[cfg(test)]
     pub(crate) fn bind_with_test_hooks<F>(
         pipe_name: &str,
-        sddl: &str,
+        init_sddl: &str,
+        hardened_sddl: Option<&str>,
         pool_size: u32,
         lock_file: Option<OwnedHandle>,
         drop_audit: Option<Arc<SlotDropAudit>>,
@@ -716,7 +730,8 @@ impl PipePoolListener {
     {
         Self::bind_inner(
             pipe_name,
-            sddl,
+            init_sddl,
+            hardened_sddl,
             pool_size,
             pool_size,
             lock_file,
@@ -725,9 +740,11 @@ impl PipePoolListener {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bind_inner<F>(
         pipe_name: &str,
-        sddl: &str,
+        init_sddl: &str,
+        hardened_sddl: Option<&str>,
         pool_size: u32,
         max_instances: u32,
         lock_file: Option<OwnedHandle>,
@@ -747,13 +764,18 @@ impl PipePoolListener {
 
         let mut slots = Vec::with_capacity(pool_size as usize);
         for i in 0..pool_size {
-            let h = create_pipe_instance_with_flags(
+            // P2-8 Phase 1: grant `WRITE_DAC` only as a handle access flag on instance 0 when
+            // Phase-2 tightening is requested (never in any SDDL ACE). Handle 0 remains strictly
+            // private inside the host pool (it retains handle-level WRITE_DAC after Phase 2).
+            let grant_write_dac = i == 0 && hardened_sddl.is_some();
+            let h = create_pipe_instance_inner(
                 pipe_name,
                 i == 0,
                 max_instances,
-                sddl,
+                init_sddl,
                 PIPE_BUFFER_BYTES,
                 true,
+                grant_write_dac,
             )?;
             #[cfg(test)]
             raw_handles.push(h.raw().0 as usize);
@@ -772,6 +794,22 @@ impl PipePoolListener {
         // Arm all instances before exposing the listener or writing any endpoint file (M-02 I-1/I-2).
         for s in &mut slots {
             if let Err(e) = s.arm() {
+                for slot in &mut slots {
+                    drop(slot.cancel_and_park());
+                }
+                return Err(e);
+            }
+        }
+
+        // P2-8 Phase 2: strip `FILE_CREATE_PIPE_INSTANCE` (0x0004) and restore `(A;;RC;;;OW)` on
+        // the shared pipe object via handle 0 strictly before returning / publishing endpoint.
+        if let Some(hardened) = hardened_sddl {
+            let h0 = slots[0]
+                .handle
+                .as_ref()
+                .expect("slot 0 handle present during bind")
+                .raw();
+            if let Err(e) = apply_hardened_pipe_dacl(h0, hardened) {
                 for slot in &mut slots {
                     drop(slot.cancel_and_park());
                 }

@@ -1,6 +1,7 @@
 //! Socket publication through the public `start()` (design 31, review 32 MF-1). No timing is used:
 //! each test checks the result of one call. Only synthetic providers are used, and nothing here
 //! touches a display, a bus or a device.
+#![cfg(unix)]
 use monio_native_core::capture::SyntheticProvider;
 use monio_native_host::{Approve, HostConfig, start};
 use std::os::unix::fs::PermissionsExt;

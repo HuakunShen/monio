@@ -963,11 +963,11 @@ fn discover_sibling_helper(name: &str, hint_helper: Option<&str>) -> Option<std:
     feature = "scroll-capture"
 ))]
 fn is_executable_file(path: &std::path::Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
+        if !path.is_file() {
+            return false;
+        }
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path)
             .map(|m| (m.permissions().mode() & 0o111) != 0)
@@ -975,7 +975,7 @@ fn is_executable_file(path: &std::path::Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        true
+        path.is_file()
     }
 }
 

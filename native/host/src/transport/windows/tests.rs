@@ -2,8 +2,9 @@ use super::admit::{AdmitRefusal, admit_with_facts, evaluate_client_token};
 use super::pipe::{PIPE_BUFFER_BYTES, PIPE_POOL, PipeStream};
 use super::pool::{PipePoolListener, SlotDropAudit};
 use super::security::{
-    HostTokenFacts, build_pipe_sddl, create_non_inheritable_event, create_pipe_instance,
-    create_pipe_instance_with_flags, host_facts_from_current_process, parse_sddl, sid_to_string,
+    HostTokenFacts, build_pipe_init_sddl, build_pipe_sddl, create_non_inheritable_event,
+    create_pipe_instance, create_pipe_instance_with_flags, host_facts_from_current_process,
+    parse_sddl, sid_to_string,
 };
 use super::{OwnedHandle, wide};
 use monio_native_core::wire;
@@ -153,6 +154,23 @@ fn spawn_pipe_pair(tag: &str, sddl: &str, client_flags: u32) -> (String, PipeStr
     (name, stream, cli_h)
 }
 
+fn bind_pool_two_phase(
+    pipe_name: &str,
+    hardened_sddl: &str,
+    pool_size: u32,
+    lock_file: Option<OwnedHandle>,
+) -> std::io::Result<(PipePoolListener, super::pool::PoolLock)> {
+    let facts = host_facts_from_current_process().unwrap();
+    let init_sddl = build_pipe_init_sddl(&facts);
+    PipePoolListener::bind(
+        pipe_name,
+        &init_sddl,
+        Some(hardened_sddl),
+        pool_size,
+        lock_file,
+    )
+}
+
 #[test]
 fn ws1a_host_facts_has_logon_sid_and_sddl_omits_group() {
     let facts = host_facts_from_current_process().unwrap();
@@ -160,9 +178,15 @@ fn ws1a_host_facts_has_logon_sid_and_sddl_omits_group() {
     assert!(facts.logon_sid.starts_with("S-1-5-5-"));
     let sddl = build_pipe_sddl(&facts);
     assert!(sddl.contains(&format!("O:{}D:P", facts.user_sid)));
-    assert!(sddl.contains(&format!("(A;;0x0012019F;;;{})", facts.logon_sid)));
+    assert!(sddl.contains(&format!("(A;;0x0012019B;;;{})", facts.logon_sid)));
     assert!(sddl.contains("(A;;RC;;;OW)S:(ML;;NWNR;;;ME)"));
+    assert!(!sddl.contains("0x0012019F"));
     assert!(!sddl.contains("G:"));
+    let init_sddl = build_pipe_init_sddl(&facts);
+    assert!(init_sddl.contains(&format!("O:{}D:P", facts.user_sid)));
+    assert!(init_sddl.contains(&format!("(A;;0x0012019F;;;{})", facts.logon_sid)));
+    assert!(!init_sddl.contains("(A;;RC;;;OW)"));
+    assert!(!init_sddl.contains("G:"));
 }
 
 #[test]
@@ -794,7 +818,7 @@ fn ws1a_child_helper() {
             let facts = host_facts_from_current_process().unwrap();
             let sddl = build_pipe_sddl(&facts);
             let (listener, mut lock) =
-                PipePoolListener::bind(&pipe_name, &sddl, PIPE_POOL, None).unwrap();
+                bind_pool_two_phase(&pipe_name, &sddl, PIPE_POOL, None).unwrap();
             let cli_blocked = open_client_handle(&pipe_name, 0);
             let stream_blocked = listener.accept().unwrap();
             if buggy {
@@ -835,8 +859,7 @@ fn ws1a_child_helper() {
             let make_inheritable = role == "nc12ec_host_inheritable";
             let facts = host_facts_from_current_process().unwrap();
             let sddl = build_pipe_sddl(&facts);
-            let (listener, lock) =
-                PipePoolListener::bind(&pipe_name, &sddl, PIPE_POOL, None).unwrap();
+            let (listener, lock) = bind_pool_two_phase(&pipe_name, &sddl, PIPE_POOL, None).unwrap();
             let cli = open_client_handle(&pipe_name, 0);
             let stream = listener.accept().unwrap();
             if make_inheritable {
@@ -984,7 +1007,7 @@ fn ws1a_child_helper() {
             let lf = OwnedHandle::new(lf);
 
             let (listener, mut lock) =
-                PipePoolListener::bind(&pipe_name, &sddl, PIPE_POOL, Some(lf)).unwrap();
+                bind_pool_two_phase(&pipe_name, &sddl, PIPE_POOL, Some(lf)).unwrap();
             lock.set_endpoint_path(ep_path.clone());
             let (stall_tx, stall_rx) = mpsc::channel();
             lock.core().set_test_stall_rx(stall_rx);
@@ -1055,7 +1078,7 @@ fn ws1a_nc_3_normal_descriptor_kernel_rejects_low_il() {
     let facts = host_facts_from_current_process().unwrap();
     let sddl = build_pipe_sddl(&facts);
     let name = unique_test_pipe("nc3");
-    let (listener, mut lock) = PipePoolListener::bind(&name, &sddl, PIPE_POOL, None).unwrap();
+    let (listener, mut lock) = bind_pool_two_phase(&name, &sddl, PIPE_POOL, None).unwrap();
 
     let primary = make_low_il_primary_token();
     let child_pi = spawn_child_with_primary_token(
@@ -1078,7 +1101,7 @@ fn ws1a_adm_p1_lua_token_accepted_over_pipe() {
     let facts = host_facts_from_current_process().unwrap();
     let sddl = build_pipe_sddl(&facts);
     let name = unique_test_pipe("admp1");
-    let (listener, mut lock) = PipePoolListener::bind(&name, &sddl, PIPE_POOL, None).unwrap();
+    let (listener, mut lock) = bind_pool_two_phase(&name, &sddl, PIPE_POOL, None).unwrap();
 
     let primary = make_lua_primary_token();
     let child_pi = spawn_child_with_primary_token(
@@ -1102,7 +1125,7 @@ fn ws1a_nc_adm_6_restricted_sids_refused_over_pipe() {
     let facts = host_facts_from_current_process().unwrap();
     let sddl = build_pipe_sddl(&facts);
     let name = unique_test_pipe("ncadm6");
-    let (listener, mut lock) = PipePoolListener::bind(&name, &sddl, PIPE_POOL, None).unwrap();
+    let (listener, mut lock) = bind_pool_two_phase(&name, &sddl, PIPE_POOL, None).unwrap();
 
     let primary = make_restricted_primary_token(&facts, CREATE_RESTRICTED_TOKEN_FLAGS(0));
     let child_pi = spawn_child_with_primary_token(
@@ -1131,7 +1154,7 @@ fn ws1a_nc_adm_7_write_restricted_refused_over_pipe() {
     let facts = host_facts_from_current_process().unwrap();
     let sddl = build_pipe_sddl(&facts);
     let name = unique_test_pipe("ncadm7");
-    let (listener, mut lock) = PipePoolListener::bind(&name, &sddl, PIPE_POOL, None).unwrap();
+    let (listener, mut lock) = bind_pool_two_phase(&name, &sddl, PIPE_POOL, None).unwrap();
 
     let primary = make_restricted_primary_token(&facts, WRITE_RESTRICTED);
     let child_pi = spawn_child_with_primary_token(
@@ -1152,7 +1175,7 @@ fn ws1a_nc_adm_8_token_query_failure_refused_over_pipe() {
     let facts = host_facts_from_current_process().unwrap();
     let sddl = build_pipe_sddl(&facts);
     let name = unique_test_pipe("ncadm8");
-    let (listener, mut lock) = PipePoolListener::bind(&name, &sddl, PIPE_POOL, None).unwrap();
+    let (listener, mut lock) = bind_pool_two_phase(&name, &sddl, PIPE_POOL, None).unwrap();
 
     // Positive control over same pool
     let cli_ok = open_client_handle(&name, 0);
@@ -1489,17 +1512,18 @@ fn ws1a_pool_48_rejects_squatter_and_rearms_across_500_cycles() {
     let facts = host_facts_from_current_process().unwrap();
     let sddl = build_pipe_sddl(&facts);
     let pname = unique_test_pipe("pool500");
-    let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+    let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
     assert_eq!(listener.open_handle_count(), PIPE_POOL as usize);
 
-    // NC-12a: squatter fails (FIRST_PIPE_INSTANCE -> 5 ERROR_ACCESS_DENIED, ordinary -> 231 ERROR_PIPE_BUSY)
+    // NC-12a / P2-8: squatter fails with ERROR_ACCESS_DENIED (5) for BOTH FIRST_PIPE_INSTANCE
+    // and ordinary CreateNamedPipeW once Phase-2 strips FILE_CREATE_PIPE_INSTANCE (0x0004).
     assert_eq!(
         try_create_raw_pipe(&pname, true, PIPE_POOL),
         Err(ERROR_ACCESS_DENIED.0)
     );
     assert_eq!(
         try_create_raw_pipe(&pname, false, PIPE_POOL),
-        Err(ERROR_PIPE_BUSY.0)
+        Err(ERROR_ACCESS_DENIED.0)
     );
 
     // NC-12b: 500 connect/disconnect cycles (half write+read reply, half send header+abrupt close)
@@ -1547,7 +1571,7 @@ fn ws1a_pool_48_rejects_squatter_and_rearms_across_500_cycles() {
     );
     assert_eq!(
         try_create_raw_pipe(&pname, false, PIPE_POOL),
-        Err(ERROR_PIPE_BUSY.0)
+        Err(ERROR_ACCESS_DENIED.0)
     );
 
     // I-3 / NC-12c: holding an old clone keeps its handle InUse and prevents premature re-arm;
@@ -1556,12 +1580,12 @@ fn ws1a_pool_48_rejects_squatter_and_rearms_across_500_cycles() {
     let s_hold = listener.accept().unwrap();
     let s_clone = s_hold.try_clone().unwrap();
     drop(s_hold);
-    // Clone still held: shutdown does not close or re-arm; 48 instances remain busy.
+    // Clone still held: shutdown does not close or re-arm; 48 instances remain busy and 0x0004 absent.
     s_clone.shutdown(std::net::Shutdown::Both).unwrap();
     assert_eq!(listener.open_handle_count(), PIPE_POOL as usize);
     assert_eq!(
         try_create_raw_pipe(&pname, false, PIPE_POOL),
-        Err(ERROR_PIPE_BUSY.0)
+        Err(ERROR_ACCESS_DENIED.0)
     );
     drop(s_clone);
     drop(cli_hold);
@@ -1583,7 +1607,7 @@ fn ws1a_mf1_stop_unblocks_blocked_accept_and_negative_control() {
     // Positive control: stop() wakes blocked accept() via AcceptQueue and returns < 1 s.
     {
         let pname = unique_test_pipe("mf1-ok");
-        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
         let listener = Arc::new(listener);
         let l2 = listener.clone();
         let (started_tx, started_rx) = mpsc::channel();
@@ -1612,7 +1636,7 @@ fn ws1a_mf1_stop_unblocks_blocked_accept_and_negative_control() {
     // has not exited yet, accept() stays blocked instead of unblocking on stop().
     {
         let pname = unique_test_pipe("mf1-nc");
-        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
         lock.core().set_test_skip_accept_wake_on_stop(true);
         let (stall_tx, stall_rx) = mpsc::channel();
         lock.core().set_test_stall_before_park_rx(stall_rx);
@@ -1679,8 +1703,7 @@ fn ws1a_mf6_stuck_pool_with_blocked_accept_bounds_stop_and_drop() {
         };
         let lf = OwnedHandle::new(lf);
 
-        let (listener, mut lock) =
-            PipePoolListener::bind(&pname, &sddl, PIPE_POOL, Some(lf)).unwrap();
+        let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, Some(lf)).unwrap();
         lock.set_endpoint_path(ep.clone());
         lock.set_join_timeout(Duration::from_millis(150));
         let (stall_tx, stall_rx) = mpsc::channel();
@@ -1755,7 +1778,7 @@ fn ws1a_mf6_stuck_pool_with_blocked_accept_bounds_stop_and_drop() {
     // pool thread stalls before dropping tx), `accept` stays wedged past the timeout and blocks stop.
     {
         let pname = unique_test_pipe("mf6-nc");
-        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
         lock.set_join_timeout(Duration::from_millis(150));
         lock.core().set_test_skip_accept_wake_on_stop(true);
         let (stall_tx, stall_rx) = mpsc::channel();
@@ -1850,7 +1873,7 @@ fn ws1a_mf7_running_panic_parks_all_48_while_endpoint_exists() {
         let ep = tmp.join("mf7p.endpoint");
         std::fs::write(&ep, pname.as_bytes()).unwrap();
 
-        let (listener, lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let (listener, lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
         let mut lock = lock;
         lock.set_endpoint_path(ep.clone());
         let core_ref = lock.core().clone();
@@ -1891,8 +1914,8 @@ fn ws1a_mf7_running_panic_parks_all_48_while_endpoint_exists() {
         );
         assert_eq!(
             try_create_raw_pipe(&pname, false, PIPE_POOL),
-            Err(ERROR_PIPE_BUSY.0),
-            "squatter (b) must fail while endpoint exists"
+            Err(ERROR_ACCESS_DENIED.0),
+            "squatter (b) must fail with ERROR_ACCESS_DENIED under P2-8 while endpoint exists"
         );
 
         drop(listener);
@@ -1912,7 +1935,7 @@ fn ws1a_mf7_running_panic_parks_all_48_while_endpoint_exists() {
         let ep = tmp.join("mf7p-nc.endpoint");
         std::fs::write(&ep, pname.as_bytes()).unwrap();
 
-        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
         lock.set_endpoint_path(ep.clone());
         let core_ref = lock.core().clone();
         core_ref.set_test_skip_park_on_panic(true);
@@ -1950,7 +1973,7 @@ fn ws1a_nc_2_write_dac_refused_and_missing_ow_negative_control() {
         let real_sddl = build_pipe_sddl(&facts);
         let pname = unique_test_pipe("nc2-ok");
         let (listener, mut lock) =
-            PipePoolListener::bind(&pname, &real_sddl, PIPE_POOL, None).unwrap();
+            bind_pool_two_phase(&pname, &real_sddl, PIPE_POOL, None).unwrap();
 
         let st = std::process::Command::new(&exe)
             .args([
@@ -1983,7 +2006,7 @@ fn ws1a_nc_2_write_dac_refused_and_missing_ow_negative_control() {
         );
         let pname = unique_test_pipe("nc2-nc");
         let (listener, mut lock) =
-            PipePoolListener::bind(&pname, &no_ow_sddl, PIPE_POOL, None).unwrap();
+            PipePoolListener::bind(&pname, &no_ow_sddl, None, PIPE_POOL, None).unwrap();
 
         let st = std::process::Command::new(&exe)
             .args([
@@ -2029,8 +2052,7 @@ fn ws1a_mf2_drop_timeout_bounds_stuck_pool_thread_and_negative_control() {
         };
         let lf = OwnedHandle::new(lf);
 
-        let (listener, mut lock) =
-            PipePoolListener::bind(&pname, &sddl, PIPE_POOL, Some(lf)).unwrap();
+        let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, Some(lf)).unwrap();
         let (stall_tx, stall_rx) = mpsc::channel();
         lock.core().set_test_stall_rx(stall_rx);
         lock.set_join_timeout(Duration::from_millis(150));
@@ -2078,7 +2100,7 @@ fn ws1a_mf2_drop_timeout_bounds_stuck_pool_thread_and_negative_control() {
     // Negative control (MF-2c): unbounded join (simulated with 5 s timeout) blocks while thread is stuck.
     {
         let pname = unique_test_pipe("mf2-nc");
-        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
         let (stall_tx, stall_rx) = mpsc::channel();
         lock.core().set_test_stall_rx(stall_rx);
         lock.set_join_timeout(Duration::from_secs(5));
@@ -2112,6 +2134,8 @@ fn ws1a_mf3_overlapped_cancelled_before_drop_on_spawn_fail_and_panic_and_nc() {
     let facts = host_facts_from_current_process().unwrap();
     let sddl = build_pipe_sddl(&facts);
 
+    let init_sddl = build_pipe_init_sddl(&facts);
+
     // 1) Spawn failure after arming all 48 slots: returns Err (no panic), WaitingSlot::drop
     // cancels and waits for GetOverlappedResult before freeing Box<OVERLAPPED>.
     {
@@ -2119,7 +2143,8 @@ fn ws1a_mf3_overlapped_cancelled_before_drop_on_spawn_fail_and_panic_and_nc() {
         let audit = SlotDropAudit::new();
         let res = PipePoolListener::bind_with_test_hooks(
             &pname,
-            &sddl,
+            &init_sddl,
+            Some(&sddl),
             PIPE_POOL,
             None,
             Some(audit.clone()),
@@ -2155,7 +2180,8 @@ fn ws1a_mf3_overlapped_cancelled_before_drop_on_spawn_fail_and_panic_and_nc() {
         let audit = SlotDropAudit::new();
         let (listener, mut lock) = PipePoolListener::bind_with_test_hooks(
             &pname,
-            &sddl,
+            &init_sddl,
+            Some(&sddl),
             PIPE_POOL,
             None,
             Some(audit.clone()),
@@ -2272,7 +2298,7 @@ fn ws1a_t_shut_2_3_and_4p_basics() {
     // T-SHUT-3: idle pool shutdown removes name and closes all 48 handles
     {
         let p_idle = unique_test_pipe("tshut3");
-        let (listener, mut lock) = PipePoolListener::bind(&p_idle, &sddl, PIPE_POOL, None).unwrap();
+        let (listener, mut lock) = bind_pool_two_phase(&p_idle, &sddl, PIPE_POOL, None).unwrap();
         std::fs::write(&ep, p_idle.as_bytes()).unwrap();
         lock.set_endpoint_path(ep.clone());
         let t0 = Instant::now();
@@ -2287,15 +2313,33 @@ fn ws1a_t_shut_2_3_and_4p_basics() {
         );
     }
 
-    // T-SHUT-4p positive control: a 47-of-48 pool MUST allow ordinary create with nMaxInstances=48
+    // T-SHUT-4p / P2-8: hardened 47-of-48 pool MUST refuse ordinary CreateNamedPipeW with
+    // ERROR_ACCESS_DENIED (5) even though a free slot exists; un-hardened negative control confirms
+    // the free slot truly exists in the kernel when 0x0004 is left in the DACL.
     {
-        let p_47 = unique_test_pipe("tshut4p");
+        let init_sddl = build_pipe_init_sddl(&facts);
+        let p_47 = unique_test_pipe("tshut4p-hardened");
         let (l47, mut lock47) =
-            PipePoolListener::bind_with_max(&p_47, &sddl, 47, 48, None).unwrap();
-        assert_eq!(try_create_raw_pipe(&p_47, false, 48), Ok(()));
+            PipePoolListener::bind_with_max(&p_47, &init_sddl, Some(&sddl), 47, 48, None).unwrap();
+        assert_eq!(
+            try_create_raw_pipe(&p_47, true, 48),
+            Err(ERROR_ACCESS_DENIED.0)
+        );
+        assert_eq!(
+            try_create_raw_pipe(&p_47, false, 48),
+            Err(ERROR_ACCESS_DENIED.0)
+        );
         l47.stop(&mut lock47);
         drop(l47);
         drop(lock47);
+
+        let p_47_nc = unique_test_pipe("tshut4p-nc");
+        let (l47_nc, mut lock47_nc) =
+            PipePoolListener::bind_with_max(&p_47_nc, &init_sddl, None, 47, 48, None).unwrap();
+        assert_eq!(try_create_raw_pipe(&p_47_nc, false, 48), Ok(()));
+        l47_nc.stop(&mut lock47_nc);
+        drop(l47_nc);
+        drop(lock47_nc);
     }
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -2316,7 +2360,7 @@ fn ws1a_t_shut_4_and_4c_second_process_and_endpoint_ordering() {
         let out = tmp.join("out4.txt");
         let ready = tmp.join("ready4.txt");
         let p_main = unique_test_pipe("tshut4");
-        let (listener, mut lock) = PipePoolListener::bind(&p_main, &sddl, PIPE_POOL, None).unwrap();
+        let (listener, mut lock) = bind_pool_two_phase(&p_main, &sddl, PIPE_POOL, None).unwrap();
         std::fs::write(&ep, p_main.as_bytes()).unwrap();
         lock.set_endpoint_path(ep.clone());
         let core_ref = lock.core().clone();
@@ -2386,7 +2430,7 @@ fn ws1a_t_shut_4_and_4c_second_process_and_endpoint_ordering() {
 
         // T-SHUT-2: new pool starts before blocked approval finishes
         let p_new = unique_test_pipe("tshut2-from4");
-        let (l2, mut lock2) = PipePoolListener::bind(&p_new, &sddl, PIPE_POOL, None).unwrap();
+        let (l2, mut lock2) = bind_pool_two_phase(&p_new, &sddl, PIPE_POOL, None).unwrap();
         let c_new = open_client_handle(&p_new, 0);
         let _s_new = l2.accept().unwrap();
         drop((c_new, _s_new));
@@ -2397,15 +2441,39 @@ fn ws1a_t_shut_4_and_4c_second_process_and_endpoint_ordering() {
         assert_eq!(core_ref.open_handle_count(), 0);
     }
 
-    // T-SHUT-4c negative control (v0.4 §1.4): v0.3 rule closes 47 parked handles BEFORE unlinking ep
-    // while 1 approval handle remains open -> (a) FIRST_PIPE_INSTANCE still fails, (b) ordinary
-    // nMaxInstances=48 SUCCEEDS while ep exists!
-    {
-        let ep = tmp.join("ep4c.txt");
-        let out = tmp.join("out4c.txt");
-        let ready = tmp.join("ready4c.txt");
-        let p_bug = unique_test_pipe("tshut4c");
-        let (listener, mut lock) = PipePoolListener::bind(&p_bug, &sddl, PIPE_POOL, None).unwrap();
+    // T-SHUT-4c / P2-8: under two-phase hardening, even the v0.3 close-before-unlink order blocks
+    // ordinary CreateNamedPipeW(nMaxInstances=48) while 1 approval handle remains open (nums[2] == 0).
+    // The un-hardened negative control below preserves proof that the harness catches the old bug.
+    for hardened in [true, false] {
+        let ep = tmp.join(if hardened {
+            "ep4c-hard.txt"
+        } else {
+            "ep4c-nc.txt"
+        });
+        let out = tmp.join(if hardened {
+            "out4c-hard.txt"
+        } else {
+            "out4c-nc.txt"
+        });
+        let ready = tmp.join(if hardened {
+            "ready4c-hard.txt"
+        } else {
+            "ready4c-nc.txt"
+        });
+        let p_bug = unique_test_pipe(if hardened {
+            "tshut4c-hard"
+        } else {
+            "tshut4c-nc"
+        });
+        let init_sddl = build_pipe_init_sddl(&facts);
+        let (listener, mut lock) = PipePoolListener::bind(
+            &p_bug,
+            &init_sddl,
+            if hardened { Some(&sddl) } else { None },
+            PIPE_POOL,
+            None,
+        )
+        .unwrap();
         std::fs::write(&ep, p_bug.as_bytes()).unwrap();
         lock.set_endpoint_path(ep.clone());
         lock.set_test_v03_close_before_unlink(true);
@@ -2450,12 +2518,19 @@ fn ws1a_t_shut_4_and_4c_second_process_and_endpoint_ordering() {
         assert!(nums[0] >= 10, "T-SHUT-4c needs attempts while ep existed");
         assert_eq!(
             nums[1], 0,
-            "FIRST_PIPE_INSTANCE still fails due to held handle (explains old blind test)"
+            "FIRST_PIPE_INSTANCE still fails due to held handle"
         );
-        assert!(
-            nums[2] > 0,
-            "T-SHUT-4c must catch ordinary nMaxInstances=48 succeeding while ep existed (got 0)"
-        );
+        if hardened {
+            assert_eq!(
+                nums[2], 0,
+                "P2-8 hardened DACL must block ordinary nMaxInstances=48 even in v0.3 order"
+            );
+        } else {
+            assert!(
+                nums[2] > 0,
+                "T-SHUT-4c un-hardened negative control must catch ordinary nMaxInstances=48 succeeding (got 0)"
+            );
+        }
         drop((stream_blocked, cli_blocked));
     }
 
@@ -2504,7 +2579,7 @@ fn ws1a_t_shut_4r_200_cycles_second_process() {
 
     for _ in 0..200 {
         let pname = unique_test_pipe("tshut4r");
-        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
         std::fs::write(&ep, pname.as_bytes()).unwrap();
         lock.set_endpoint_path(ep.clone());
         listener.stop(&mut lock);
@@ -2541,7 +2616,7 @@ fn ws1a_t_shut_6_closing_instances_parked_and_never_rearmed() {
     let ep = tmp.join("ep6.txt");
 
     let pname = unique_test_pipe("tshut6");
-    let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+    let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
     std::fs::write(&ep, pname.as_bytes()).unwrap();
     lock.set_endpoint_path(ep.clone());
     let core_ref = lock.core().clone();
@@ -2704,7 +2779,7 @@ fn ws1a_two_logon_accept_timeout_bounds_missing_client() {
     let facts = host_facts_from_current_process().unwrap();
     let sddl = build_pipe_sddl(&facts);
     let pname = unique_test_pipe("accept-to");
-    let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+    let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
     let t0 = Instant::now();
     let res = listener.accept_timeout(Duration::from_millis(120));
     assert!(
@@ -2728,7 +2803,7 @@ fn ws1a_q01_failed_start_stops_pool_and_closes_all_48() {
     {
         let pname = unique_test_pipe("tshut5");
         let ep = tmp.join("ep5.json");
-        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
         std::fs::write(&ep, b"{\"pipe\":\"test\"}").unwrap();
         lock.set_endpoint_path(ep.clone());
         let core_ref = lock.core().clone();
@@ -2748,7 +2823,7 @@ fn ws1a_q01_failed_start_stops_pool_and_closes_all_48() {
     {
         let pname = unique_test_pipe("tshut5a");
         let ep = tmp.join("ep5a.json");
-        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
         std::fs::write(&ep, b"{\"pipe\":\"test\"}").unwrap();
         lock.set_endpoint_path(ep.clone());
         let core_ref = lock.core().clone();
@@ -2784,7 +2859,7 @@ fn ws1a_q01_failed_start_stops_pool_and_closes_all_48() {
     {
         let pname = unique_test_pipe("tshut5c");
         let ep = tmp.join("ep5c.json");
-        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
         std::fs::write(&ep, b"{\"pipe\":\"test\"}").unwrap();
         lock.set_endpoint_path(ep.clone());
         lock.set_test_skip_stop_on_drop(true);
@@ -2820,7 +2895,7 @@ fn ws1a_q01_failed_start_stops_pool_and_closes_all_48() {
             .unwrap()
         };
         let ep_lock = OwnedHandle::new(ep_lock);
-        let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+        let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
         lock.set_endpoint_path(ep.clone());
         let core_ref = lock.core().clone();
         let t0 = Instant::now();
@@ -2843,7 +2918,7 @@ fn ws1a_t_close_1_and_6_pooled_nonblocking_drain_and_200_final_replies() {
     let facts = host_facts_from_current_process().unwrap();
     let sddl = build_pipe_sddl(&facts);
     let pname = unique_test_pipe("tclose16");
-    let (listener, mut lock) = PipePoolListener::bind(&pname, &sddl, PIPE_POOL, None).unwrap();
+    let (listener, mut lock) = bind_pool_two_phase(&pname, &sddl, PIPE_POOL, None).unwrap();
 
     // T-CLOSE-1: 200 final error replies delivered cleanly before disconnect/re-arm
     let pname_c1 = pname.clone();
@@ -2904,6 +2979,96 @@ fn ws1a_t_close_1_and_6_pooled_nonblocking_drain_and_200_final_replies() {
     drop(lock);
 }
 
+#[test]
+fn ws1a_p2_8_two_phase_client_connect_recycle_and_free_slot_block() {
+    let facts = host_facts_from_current_process().unwrap();
+    let init_sddl = build_pipe_init_sddl(&facts);
+    let hardened_sddl = build_pipe_sddl(&facts);
+
+    // 1) Positive check: GENERIC_READ | GENERIC_WRITE client connects cleanly after Phase-2
+    //    tightening and across DisconnectNamedPipe recycle cycles on a 4-slot pool.
+    {
+        let pname = unique_test_pipe("p28-pos");
+        let (listener, mut lock) =
+            PipePoolListener::bind(&pname, &init_sddl, Some(&hardened_sddl), 4, None).unwrap();
+        for i in 0..12u32 {
+            let cli = open_client_handle(&pname, 0);
+            let mut srv = listener.accept().unwrap();
+            let req = format!("P28-{i:02}");
+            write_all_sync_handle(cli.raw(), req.as_bytes());
+            let mut got = vec![0u8; req.len()];
+            srv.read_exact(&mut got).unwrap();
+            assert_eq!(got, req.as_bytes());
+            srv.write_all(b"OK").unwrap();
+            srv.shutdown(std::net::Shutdown::Both).unwrap();
+            drop(srv);
+            let mut ack = [0u8; 2];
+            let n = read_all_sync_handle(cli.raw(), &mut ack);
+            assert_eq!(&ack[..n], b"OK");
+            drop(cli);
+        }
+        listener.stop(&mut lock);
+        drop(listener);
+        drop(lock);
+    }
+
+    // 2) Negative check: with a FREE instance slot (4 of 5 created), same-logon CreateNamedPipeW
+    //    fails with ERROR_ACCESS_DENIED (5) for init SDDL, NULL SD, and FIRST_PIPE_INSTANCE.
+    {
+        let pname = unique_test_pipe("p28-neg-free");
+        let (listener, mut lock) =
+            PipePoolListener::bind_with_max(&pname, &init_sddl, Some(&hardened_sddl), 4, 5, None)
+                .unwrap();
+        assert_eq!(
+            try_create_raw_pipe(&pname, true, 5),
+            Err(ERROR_ACCESS_DENIED.0),
+            "FIRST_PIPE_INSTANCE must fail with ERROR_ACCESS_DENIED"
+        );
+        assert_eq!(
+            try_create_raw_pipe(&pname, false, 5),
+            Err(ERROR_ACCESS_DENIED.0),
+            "NULL-SD CreateNamedPipeW with free slot must fail with ERROR_ACCESS_DENIED"
+        );
+        let init_err =
+            create_pipe_instance_with_flags(&pname, false, 5, &init_sddl, PIPE_BUFFER_BYTES, true)
+                .err()
+                .expect("init-SDDL CreateNamedPipeW with free slot must fail");
+        assert_eq!(
+            init_err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED.0 as i32),
+            "init-SDDL CreateNamedPipeW with free slot must fail with ERROR_ACCESS_DENIED"
+        );
+
+        // Hardened pool still serves clients cleanly after failed squatter attempts.
+        let cli = open_client_handle(&pname, 0);
+        let mut srv = listener.accept().unwrap();
+        write_all_sync_handle(cli.raw(), b"HI");
+        let mut got = [0u8; 2];
+        srv.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"HI");
+        drop((srv, cli));
+        listener.stop(&mut lock);
+        drop(listener);
+        drop(lock);
+    }
+
+    // 3) Phase-2 fail-closed check (Win11 Part 2 regression): if Phase-1 includes (A;;RC;;;OW),
+    //    SetSecurityInfo fails with ERROR_ACCESS_DENIED (5) and bind closes all pool handles.
+    {
+        let pname = unique_test_pipe("p28-phase2-fail");
+        let res = PipePoolListener::bind(&pname, &hardened_sddl, Some(&hardened_sddl), 2, None);
+        let err = match res {
+            Ok(_) => panic!("Phase 2 must fail when Phase-1 SDDL includes (A;;RC;;;OW)"),
+            Err(e) => e,
+        };
+        assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32));
+        assert_eq!(
+            try_open_raw_client(&pname).err(),
+            Some(ERROR_FILE_NOT_FOUND.0)
+        );
+    }
+}
+
 /// P-02 SSH Session 0 server role (marked #[ignore] because plain cargo test has only one logon).
 /// Asserts expected admit outcome(s) and enforces an accept deadline (`MONIO_TWO_LOGON_TIMEOUT_MS`).
 #[ignore = "needs two SSH logons"]
@@ -2935,7 +3100,11 @@ fn two_logon_server() {
         "two_logon_server user={} logon={} session={} mode={} expect={} timeout_ms={}",
         facts.user_sid, facts.logon_sid, facts.session_id, mode, expect, timeout_ms
     );
-    let (listener, mut lock) = PipePoolListener::bind(&pipe_name, &sddl, PIPE_POOL, None).unwrap();
+    let (listener, mut lock) = if mode.starts_with("widened:") {
+        PipePoolListener::bind(&pipe_name, &sddl, None, PIPE_POOL, None).unwrap()
+    } else {
+        bind_pool_two_phase(&pipe_name, &sddl, PIPE_POOL, None).unwrap()
+    };
     let timeout = Duration::from_millis(timeout_ms);
 
     for step in expect.split('+') {
