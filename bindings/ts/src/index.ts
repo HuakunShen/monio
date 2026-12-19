@@ -355,7 +355,7 @@ export class MonioClient implements AsyncDisposable {
     });
   }
 
-  /** Per-connection key derived at handshake (never the raw host token). */
+  /** Per-connection key derived at handshake (never the raw host token). Secret credential: MUST NOT be logged. */
   get connKey(): string { return this.#connKey; }
 
   /** Large-frame channel for a subscription: raw bytes, no base64, no 256 KiB limit. */

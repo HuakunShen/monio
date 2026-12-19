@@ -140,13 +140,7 @@ fn dup_fd_cloexec_ge_10(raw: std::os::fd::RawFd) -> std::io::Result<std::os::fd:
 fn write_all_nosigpipe(fd: &std::os::fd::OwnedFd, data: &[u8]) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let raw = fd.as_raw_fd();
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
+    #[cfg(target_os = "macos")]
     {
         let one: libc::c_int = 1;
         unsafe {
@@ -369,6 +363,7 @@ impl HostHandle {
     }
 
     /// In-memory token handed to the current child over `--token-fd` (`None` on Windows file-token mode).
+    /// Secret credential: MUST NOT be logged or persisted.
     pub fn token(&self) -> Option<String> {
         lock(&self.inner.state).token.clone()
     }

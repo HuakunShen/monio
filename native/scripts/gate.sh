@@ -66,6 +66,9 @@ echo "gate: MONIO_RECORD_HELPER=${MONIO_RECORD_HELPER:-unset} MONIO_ENCODE_HELPE
 run_profile feat "$FEAT" -p monio-native-core -p monio-native-host -p monio-native-client
 FEAT_HOST="${GATE}-feat/debug/monio-host"
 if [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>&1; then
+  step "swift snapshot connKey test" env MONIO_HOST_BIN="$FEAT_HOST" TMPDIR="$TMPDIR" \
+    swift test --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" \
+    --filter "MonioHostClientTests/testDisplaySnapshotV1AndCGImage"
   step "swift studio & helper tests" env MONIO_HOST_BIN="$FEAT_HOST" TMPDIR="$TMPDIR" \
     swift test --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" \
     --filter "MonioStudioTests|MonioRecordManifestTests|MonioRecorderTests|MonioMenuHelperTests|MonioEncodeHelperTests|MonioCursorHelperTests|MonioScrollHelperTests|MonioWindowManageHelperTests|MonioDisplayHelperTests"
