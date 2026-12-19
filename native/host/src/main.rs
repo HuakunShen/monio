@@ -1,5 +1,8 @@
 //! monio-host: sidecar. Usage:
 //!   monio-host --runtime-dir DIR [--synthetic] [--approve none|all|App1,App2] [--grant cap,cap] [--require-challenge]
+//! Providers: `--synthetic` (SIMULATED), `--helper PATH` (macOS ScreenCaptureKit helper), and on
+//! Linux `--x11 [--x11-display :N] [--x11-full] [--x11-no-shm]` (real X11 window capture through
+//! XComposite/XDamage/MIT-SHM; refused with a typed message when the session is not plain X11).
 //!   [--window-helper PATH]  group `window`: REAL window list via swift `monio-window-helper` (with `--helper`)
 //!   [--window-manage-helper PATH] group `window`: REAL window/app management via swift `monio-window-manage-helper`
 //!   [--ui-tree-helper PATH] group `ui-tree`: REAL accessibility snapshots via swift `monio-ui-tree-helper`
@@ -68,6 +71,10 @@ fn main() {
     let mut helper_full = false; // full-resolution frames: readable only over the data channel
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut token: Option<String> = None;
+    let mut x11 = false;
+    let mut x11_display: Option<String> = None;
+    let mut x11_full = false;
+    let mut x11_no_shm = false;
     let mut window_helper: Option<String> = None;
     let mut window_manage_helper: Option<String> = None;
     let mut ui_tree_helper: Option<String> = None;
@@ -172,6 +179,16 @@ fn main() {
             }
             "--allow-weak-peer-requirement" => allow_weak_peer = true,
             "--helper" => helper = a.next(),
+            "--x11" => x11 = true,
+            "--x11-display" => {
+                x11_display = a.next().filter(|d| d.starts_with(':'));
+                if x11_display.is_none() {
+                    eprintln!("--x11-display needs a display such as :1");
+                    std::process::exit(2);
+                }
+            }
+            "--x11-full" => x11_full = true,
+            "--x11-no-shm" => x11_no_shm = true,
             "--window-helper" => {
                 if !cfg!(feature = "window") {
                     eprintln!("--window-helper: group window is not compiled into this host");
@@ -372,6 +389,8 @@ fn main() {
     let watch_parent = (token_from_fd && !no_parent_watch) || exit_when_parent_dies;
     let provider: std::sync::Arc<dyn monio_native_core::capture::Provider> = if synthetic {
         SyntheticProvider::lab(Duration::from_millis(10))
+    } else if x11 {
+        x11_provider(x11_display.clone(), x11_full, x11_no_shm)
     } else if let Some(ref h) = helper {
         match monio_native_host::helper::HelperProvider::spawn_with(
             std::path::Path::new(h),
@@ -389,8 +408,14 @@ fn main() {
             }
         }
     } else {
-        eprintln!("unsupported: pass --synthetic (SIMULATED) or --helper <monio-capture-helper>");
+        eprintln!(
+            "unsupported: pass --synthetic (SIMULATED), --helper <monio-capture-helper>, or --x11 (Linux)"
+        );
         std::process::exit(3);
+    };
+    let provider_label = {
+        let (n, sim) = (provider.name(), provider.is_simulated());
+        format!("{n}{}", if sim { " (synthetic, simulated)" } else { "" })
     };
     if let Some(r) = &peer_requirement
         && let Err(e) = monio_native_host::peer::validate_requirement(r, allow_weak_peer)
@@ -496,7 +521,21 @@ fn main() {
                 }
             }
         } else {
-            None
+            #[cfg(all(target_os = "linux", feature = "x11"))]
+            {
+                monio_native_linux::x11::X11DisplayProvider::connect(
+                    monio_native_linux::x11::X11DisplayOptions {
+                        display: x11_display.clone(),
+                        use_shm: !x11_no_shm,
+                    },
+                )
+                .ok()
+                .map(|d| std::sync::Arc::new(d) as std::sync::Arc<dyn DisplayProvider>)
+            }
+            #[cfg(not(all(target_os = "linux", feature = "x11")))]
+            {
+                None
+            }
         };
     }
     #[cfg(feature = "record")]
@@ -588,7 +627,17 @@ fn main() {
                 monio_native_host::annotation::HelperAnnotation::new(p),
             ) as std::sync::Arc<dyn AnnotationProvider>);
         } else {
-            desktop.annotation = None;
+            #[cfg(all(target_os = "linux", feature = "x11"))]
+            {
+                desktop.annotation =
+                    monio_native_linux::x11::X11AnnotationProvider::connect(x11_display.clone())
+                        .ok()
+                        .map(|a| std::sync::Arc::new(a) as std::sync::Arc<dyn AnnotationProvider>);
+            }
+            #[cfg(not(all(target_os = "linux", feature = "x11")))]
+            {
+                desktop.annotation = None;
+            }
         }
     }
     #[cfg(feature = "encode")]
@@ -642,6 +691,8 @@ fn main() {
         desktop.obs_enabled = synthetic || enable_obs;
     }
     let _ = (
+        &x11_display,
+        x11_no_shm,
         &window_helper,
         &window_manage_helper,
         &ui_tree_helper,
@@ -678,8 +729,9 @@ fn main() {
         Ok(h) => {
             // Credentials live in a 0600 file, never argv/env/logs.
             eprintln!(
-                "monio-host ready socket={} (synthetic, simulated)",
-                h.socket.display()
+                "monio-host ready socket={} provider={}",
+                h.socket.display(),
+                provider_label
             );
             let (tx, rx) = std::sync::mpsc::channel();
             if watch_parent {
@@ -713,6 +765,48 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+/// The X11 provider, or exit 3 with the typed refusal.
+#[cfg(all(target_os = "linux", feature = "x11"))]
+fn x11_provider(
+    display: Option<String>,
+    full: bool,
+    no_shm: bool,
+) -> std::sync::Arc<dyn monio_native_core::capture::Provider> {
+    use monio_native_linux::x11::{X11Options, X11Provider};
+    match X11Provider::connect(X11Options {
+        display,
+        full,
+        use_shm: !no_shm,
+        ..Default::default()
+    }) {
+        Ok(p) => std::sync::Arc::new(p),
+        Err(r) => {
+            eprintln!("unsupported: {r}");
+            std::process::exit(3);
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", not(feature = "x11")))]
+fn x11_provider(
+    _: Option<String>,
+    _: bool,
+    _: bool,
+) -> std::sync::Arc<dyn monio_native_core::capture::Provider> {
+    eprintln!("unsupported: NOT_COMPILED_IN: this monio-host was built without the `x11` feature");
+    std::process::exit(3);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn x11_provider(
+    _: Option<String>,
+    _: bool,
+    _: bool,
+) -> std::sync::Arc<dyn monio_native_core::capture::Provider> {
+    eprintln!("unsupported: UNSUPPORTED_ON_PLATFORM: --x11 exists only on Linux");
+    std::process::exit(3);
 }
 
 #[cfg(any(

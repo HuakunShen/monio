@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "host", "client", "record-manifest", "windows", "obs"]
+members = ["core", "host", "client", "cursor-motion", "linux", "record-manifest", "windows", "obs"]
 
 [workspace.package]
 version = "0.0.1"

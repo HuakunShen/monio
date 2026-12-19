@@ -916,3 +916,39 @@ fn data_channel_fds_are_released_per_connection_and_capped() {
     );
     drop(open);
 }
+
+/// The client never connects to a socket that is not private, however briefly (design 31, test 3).
+/// The listener is real and must see zero client connections. It closes whatever it accepts, so a
+/// client that does connect fails here instead of hanging. The positive control at 0600 must reach
+/// it exactly once.
+#[test]
+fn client_never_connects_to_a_socket_that_is_not_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("insecure");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = d.join("host.sock");
+    let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = accepted.clone();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(c);
+        }
+    });
+    let refused = |e: ClientError| matches!(&e, ClientError::Protocol(m) if m.contains("socket must be owned"));
+    for mode in [
+        0o755, 0o775, 0o777, 0o666, 0o660, 0o620, 0o602, 0o640, 0o604, 0o610, 0o601,
+    ] {
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(mode)).unwrap();
+        let e = Client::connect_with(&sock, &"t".repeat(64), "x", 0);
+        assert!(e.err().is_some_and(refused), "control, mode {mode:o}");
+        let e = DataChannel::attach(&sock, "ticket", 1);
+        assert!(e.err().is_some_and(refused), "data, mode {mode:o}");
+    }
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(Client::connect_with(&sock, &"t".repeat(64), "x", 0).is_err());
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let _ = std::fs::remove_dir_all(&d);
+}

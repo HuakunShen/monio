@@ -1,0 +1,9 @@
+[package]
+name = "monio-cursor-motion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Monio cursor motion planning: pure Bezier arc, minimum-jerk speed, Fitts duration (no OS, graphics or input APIs)"
+
+[dependencies]

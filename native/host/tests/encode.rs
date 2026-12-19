@@ -10,6 +10,7 @@ mod with_encode {
     use serde_json::json;
     use std::path::{Path, PathBuf};
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn find_encode_helper() -> Option<PathBuf> {
         if let Ok(p) = std::env::var("MONIO_ENCODE_HELPER")
             && !p.is_empty()

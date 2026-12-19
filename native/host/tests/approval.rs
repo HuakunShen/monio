@@ -250,7 +250,7 @@ fn approver_sees_the_kernel_observed_peer_not_just_the_label() {
     let _ = open(&w, "claims-to-be-safari", &["screen.read"]);
     let text = std::fs::read_to_string(&log).unwrap();
     let (pid, path) = text.trim().split_once('|').unwrap();
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
         assert_eq!(pid, std::process::id().to_string());
         assert_eq!(
             std::fs::canonicalize(path).unwrap(),

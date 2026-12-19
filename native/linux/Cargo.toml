@@ -1,0 +1,86 @@
+[package]
+name = "monio-native-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Monio native host Linux providers (LS-0 skeleton: empty, Linux-only; compiles to nothing elsewhere)"
+
+# Linux dependencies go in the target table below, never in [dependencies], so that the crate
+# pulls nothing on macOS or Windows (MF-11 rule 3). x11rb is pure Rust, MIT OR Apache-2.0, pinned
+# exactly and built with no default features (no libX11, no unsafe-code feature).
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "=0.13.2", default-features = false, features = ["composite", "damage", "randr", "shape", "shm", "xfixes"] }
+monio-native-core.workspace = true
+libc.workspace = true
+# PNG encoder for window frames (MIT OR Apache-2.0, pure Rust).
+png = { version = "=0.18.1", default-features = false }
+
+# Test-only: flate2 (MIT OR Apache-2.0) measures that the --big fixture cannot be compressed below
+# the 256 KiB limit (review 09 R-04).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+# Test-only: drives the real monio-host over its socket in tests/x11_host_e2e.rs.
+monio-native-client.workspace = true
+serde_json.workspace = true
+
+# Sample binary that proves the rule in README.md (review 26, MF-1). It has a `main` for Linux and a
+# second `main` for every other OS, so `--all-features` builds on every target (no missing `main`, E0601).
+#
+# LS-D fixture binaries (review 09 R-04, R-06): window A/B, executable C, the XID-reuse client and a
+# minimal reparenting WM. They need a display, so they are behind `x11-fixtures` and off by default.
+[features]
+default = ["display", "annotation"]
+display = ["monio-native-core/display"]
+annotation = ["monio-native-core/annotation"]
+test-bins = []
+x11-fixtures = ["display", "annotation"]
+
+[[bin]]
+name = "monio-linux-sample"
+path = "src/bin/sample.rs"
+required-features = ["test-bins"]
+
+[[bin]]
+name = "monio-fixture-x11"
+path = "src/bin/fixture_x11.rs"
+required-features = ["x11-fixtures"]
+
+[[bin]]
+name = "monio-fixture-x11-other"
+path = "src/bin/fixture_x11_other.rs"
+required-features = ["x11-fixtures"]
+
+[[bin]]
+name = "monio-fixture-xid-reuse"
+path = "src/bin/fixture_xid_reuse.rs"
+required-features = ["x11-fixtures"]
+
+[[bin]]
+name = "monio-fixture-wm"
+path = "src/bin/fixture_wm.rs"
+required-features = ["x11-fixtures"]
+
+[[test]]
+name = "sample_bin"
+required-features = ["test-bins"]
+
+[[test]]
+name = "fixture_bins"
+required-features = ["x11-fixtures"]
+
+[[test]]
+name = "x11_capture"
+required-features = ["x11-fixtures"]
+
+[[test]]
+name = "x11_host_e2e"
+required-features = ["x11-fixtures"]
+
+[[test]]
+name = "x11_display_e2e"
+required-features = ["x11-fixtures"]
+
+[[test]]
+name = "x11_annotation_e2e"
+required-features = ["x11-fixtures"]

@@ -114,6 +114,8 @@ fn cli_token_fd_does_not_hang_when_the_parent_never_writes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// macOS arm: the code-signing requirement gate exists only on macOS (`peer::SUPPORTED`).
+#[cfg(target_os = "macos")]
 #[test]
 fn weak_or_malformed_peer_requirement_is_refused_at_startup() {
     let dir = std::path::PathBuf::from(std::env::var("TMPDIR").unwrap_or("/tmp".into()))
@@ -270,5 +272,52 @@ fn monio_cli_reads_a_running_host() {
     assert_eq!(run(&["bogus"]).status.code(), Some(2));
     let _ = host.kill();
     let _ = host.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Linux and other non-macOS twin (LS-A): there is no code-signing requirement gate, so every
+/// `--peer-requirement`, strong or weak, valid or malformed, must exit 2 with the same message
+/// that `main.rs` printed at 8fa0b91. The host never starts, so `output()` returns at once.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn peer_requirement_is_refused_on_non_macos_with_the_macos_only_message() {
+    let dir = std::path::PathBuf::from(std::env::var("TMPDIR").unwrap_or("/tmp".into()))
+        .join(format!("cli-nonmacos-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let requirements = [
+        "anchor apple generic and identifier \"x\"",
+        "identifier \"x\"",
+        "this is not ((( a requirement",
+    ];
+    for req in requirements {
+        for extra in [&[][..], &["--allow-weak-peer-requirement"][..]] {
+            let out = Command::new(env!("CARGO_BIN_EXE_monio-host"))
+                .args([
+                    "--runtime-dir",
+                    dir.join("rt").to_str().unwrap(),
+                    "--synthetic",
+                    "--approve",
+                    "all",
+                    "--grant",
+                    "screen.read",
+                    "--peer-requirement",
+                    req,
+                ])
+                .args(extra)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{req:?} {extra:?}: {err}");
+            assert!(
+                err.contains(
+                    "--peer-requirement needs a code-signing requirement and is macOS only"
+                ),
+                "{req:?} {extra:?}: {err}"
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
