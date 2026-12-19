@@ -86,6 +86,7 @@ enum RefusalText {
     "tooManySnapshots": "Too many unclaimed screenshots are already queued. Finish reading or release one first.",
     "snapshotBudgetExceeded": "The host screenshot buffer is full. Try again after reading or releasing a previous snapshot.",
     "peerMismatch": "The connection does not match the client process that opened the session.",
+    "peerIdentityUnavailable": "The host could not verify the client process identity for a data channel.",
     "staleTarget": "The display layout or target changed; list it again.",
     // other requests
     "badParams": "A parameter was missing or of the wrong type.",
