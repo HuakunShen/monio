@@ -1,0 +1,14 @@
+{
+  "schema": "monio.pointer",
+  "version": 1,
+  "coordinateSpace": "display",
+  "includeClicks": true,
+  "includeKeys": false,
+  "samples": [
+    { "tNs": "0", "x": 120.5, "y": 240.25, "event": "move", "displayId": "1" },
+    { "tNs": "16666667", "x": 125.0, "y": 242.0, "event": "down", "button": "left", "displayId": "1" },
+    { "tNs": "33333333", "x": 160.5, "y": 280.75, "event": "drag", "button": "left", "displayId": "1" },
+    { "tNs": "50000000", "x": 160.5, "y": 280.75, "event": "up", "button": "left", "displayId": "1" },
+    { "tNs": "66666667", "x": 160.5, "y": 280.75, "event": "scroll" }
+  ]
+}

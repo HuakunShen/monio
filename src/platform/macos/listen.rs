@@ -11,7 +11,7 @@ use crate::state::{
     MASK_CTRL, MASK_META, MASK_SHIFT,
 };
 use core::ptr::NonNull;
-use objc2_core_foundation::{CFMachPort, CFRunLoop, kCFRunLoopCommonModes};
+use objc2_core_foundation::{CFMachPort, CFRunLoop, kCFRunLoopCommonModes, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventTapCallBack, CGEventTapLocation, CGEventTapOptions,
     CGEventTapPlacement, CGEventTapProxy, CGEventType, kCGEventMaskForAllEvents,
@@ -500,7 +500,8 @@ pub fn run_hook<H: EventHandler + 'static>(running: &Arc<AtomicBool>, handler: H
         }
 
         // Run the loop
-        CFRunLoop::run();
+        run_loop_until_stopped(running);
+        CGEvent::tap_enable(&tap, false);
 
         // Send hook disabled event
         {
@@ -639,7 +640,8 @@ pub fn run_grab_hook<H: GrabHandler + 'static>(
         }
 
         // Run the loop
-        CFRunLoop::run();
+        run_loop_until_stopped(running);
+        CGEvent::tap_enable(&tap, false);
 
         // Send hook disabled event
         {
@@ -681,6 +683,18 @@ pub fn run_grab_hook<H: GrabHandler + 'static>(
     Ok(())
 }
 
+fn run_loop_until_stopped(running: &Arc<AtomicBool>) {
+    while running.load(Ordering::SeqCst) {
+        // Bounded 50 ms slice prevents a deadlock if stop_hook() raced before
+        // HOOK_RUN_LOOP was stored or before CFRunLoopRunInMode entered its wait.
+        // During steady-state execution, stop_hook() calls stop() + wake_up()
+        // so the run loop exits immediately (< 1 ms).
+        unsafe {
+            let _ = CFRunLoop::run_in_mode(kCFRunLoopDefaultMode, 0.05, false);
+        }
+    }
+}
+
 /// Stop the event hook by stopping the hook thread's run loop.
 ///
 /// Previously this incorrectly called `CFRunLoop::main()` which returns the
@@ -691,11 +705,13 @@ pub fn stop_hook() -> Result<()> {
         && let Some(ref rl) = *guard
         && !rl.0.is_null()
     {
-        // Safety: CFRunLoopStop is thread-safe per Apple docs.
+        // Safety: CFRunLoopStop and CFRunLoopWakeUp are thread-safe per Apple docs.
         // The pointer is valid because the hook thread's run loop is
         // still alive (Hook::stop sets the flag, calls us, then joins).
         unsafe {
-            (&*rl.0).stop();
+            let run_loop = &*rl.0;
+            run_loop.stop();
+            run_loop.wake_up();
         }
     }
     Ok(())
@@ -795,6 +811,36 @@ mod tests {
                 delta_x: -9.0,
                 delta_y: 6.0,
             })
+        );
+    }
+
+    #[test]
+    fn run_loop_until_stopped_returns_immediately_when_already_false() {
+        let running = Arc::new(AtomicBool::new(false));
+        let start = std::time::Instant::now();
+        run_loop_until_stopped(&running);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(100),
+            "took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_loop_until_stopped_exits_when_flag_cleared_from_another_thread() {
+        let running = Arc::new(AtomicBool::new(true));
+        let flag = running.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            flag.store(false, Ordering::SeqCst);
+        });
+        let start = std::time::Instant::now();
+        run_loop_until_stopped(&running);
+        handle.join().expect("stopper thread should finish");
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "took {:?}",
+            start.elapsed()
         );
     }
 }

@@ -1,0 +1,14 @@
+{
+  "schema": "monio.recording",
+  "version": 2,
+  "recordingId": "future0000000001",
+  "complete": true,
+  "recovered": false,
+  "state": "done",
+  "createdAt": "2027-01-01T00:00:00Z",
+  "durationSec": 1,
+  "pausedSec": 0,
+  "segments": [],
+  "tracks": [],
+  "extensions": {}
+}

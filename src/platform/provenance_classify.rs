@@ -10,8 +10,7 @@ pub(crate) fn is_console_session(
     process_session: Option<u32>,
     active_console_session: u32,
 ) -> bool {
-    active_console_session != NO_CONSOLE_SESSION
-        && process_session == Some(active_console_session)
+    active_console_session != NO_CONSOLE_SESSION && process_session == Some(active_console_session)
 }
 
 pub(crate) fn classify_windows_keyboard(

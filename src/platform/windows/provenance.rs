@@ -80,7 +80,10 @@ pub(super) fn refresh_console_session() -> bool {
     let mut process_session = 0u32;
     let process_ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut process_session) };
     let active_console = unsafe { WTSGetActiveConsoleSessionId() };
-    let on_console = is_console_session(process_ok.is_ok().then_some(process_session), active_console);
+    let on_console = is_console_session(
+        process_ok.is_ok().then_some(process_session),
+        active_console,
+    );
     ON_CONSOLE_SESSION.store(on_console, Ordering::Release);
     on_console
 }
@@ -149,12 +152,7 @@ mod tests {
         let recognized = recognized_tags().unwrap();
 
         assert_eq!(
-            classify_windows_keyboard(
-                LLKHF_INJECTED.0,
-                session_tag().unwrap(),
-                &recognized,
-                true
-            ),
+            classify_windows_keyboard(LLKHF_INJECTED.0, session_tag().unwrap(), &recognized, true),
             expected
         );
         assert_eq!(

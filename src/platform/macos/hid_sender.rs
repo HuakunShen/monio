@@ -263,7 +263,9 @@ pub(super) fn initialize() {
                 }
             }
             Err(error) => {
-                log_refresh_failure_once(&format!("failed to spawn HID sender refresh thread: {error}"));
+                log_refresh_failure_once(&format!(
+                    "failed to spawn HID sender refresh thread: {error}"
+                ));
             }
         }
     });
@@ -362,7 +364,10 @@ mod tests {
         cache.replace(entries);
 
         assert_eq!(cache.lookup(0x0001_0006_177d), Some(SenderKind::Physical));
-        assert_eq!(cache.lookup(0x007b_cad0_a800_0e4e), Some(SenderKind::Virtual));
+        assert_eq!(
+            cache.lookup(0x007b_cad0_a800_0e4e),
+            Some(SenderKind::Virtual)
+        );
         assert!(!cache.refresh_requested.load(Ordering::Acquire));
     }
 

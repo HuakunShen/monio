@@ -1,0 +1,169 @@
+# Single source for capability groups (design doc 19, section 4). core/src/registry.rs mirrors this table and a test
+# fails when they differ. A group is what a build trims (cargo feature), what a host refuses (NOT_COMPILED_IN is derived
+# from it) and what `host.describe` reports. Profiles list groups, not capabilities.
+# risk: read | observe | act | export | none
+# rpc_methods: methods that exist only with the group (others answer `unsupported` + reason `notCompiledIn`).
+# mcp_tools: MCP tools owned by the group; client/src/mcp.rs TOOLS must match (test `tools_match_registry`).
+
+[group.core]
+capabilities = ["target.select", "metadata.list"]
+mcp_tools = ["monio_describe"]
+risk = "read"
+
+[group.screen]
+capabilities = ["screen.read"]
+mcp_tools = ["monio_list_targets", "monio_read_frame"]
+risk = "read"
+
+[group.audio-system]
+capabilities = ["audio.system"]
+cargo_feature = "audio"
+rpc_methods = ["audio.subscribe", "audio.unsubscribe", "audio.dataChannel"]
+risk = "observe"
+
+[group.audio-mic]
+capabilities = ["audio.mic"]
+risk = "observe"
+
+[group.audio-playback]
+capabilities = ["audio.playback"]
+risk = "act"
+
+[group.camera]
+capabilities = ["camera.read"]
+risk = "observe"
+
+[group.input-observe]
+capabilities = ["input.observe", "input.grab"]
+risk = "observe"
+
+[group.input-control]
+# Background actions in ONE approved window: by ui-tree element token (AX actions, set value) or by window-relative
+# pixels (events posted to the window's process). input.control.foreground additionally allows the foreground
+# fallback (raises the window, moves the real pointer); never implied by input.control.
+capabilities = ["input.control", "input.control.foreground"]
+cargo_feature = "input-control"
+rpc_methods = ["input.act"]
+mcp_tools = ["monio_click", "monio_type_text", "monio_press_key", "monio_scroll", "monio_drag", "monio_set_value"]
+risk = "act"
+
+[group.ui-tree]
+capabilities = ["ui.read"]
+cargo_feature = "ui-tree"
+rpc_methods = ["ui.snapshot", "ui.element"]
+mcp_tools = ["monio_get_window_state"]
+risk = "read"
+
+[group.ui-act]
+capabilities = ["ui.act"]
+risk = "act"
+
+[group.window]
+# window.list is read-only (no titles for unapproved windows); window.manage (focus, setFrame, launchApp, killApp) is the act part.
+capabilities = ["window.list", "window.manage"]
+cargo_feature = "window"
+rpc_methods = ["window.list", "window.manage"]
+mcp_tools = ["monio_list_windows", "monio_manage_window"]
+risk = "act"
+
+# record: owns `screen.record` (the capability was registered here before R0; it stays here, not in `screen`). Cargo
+# feature `record` is off by default; nothing is implemented yet (R2 wires the host), so the host says notCompiledIn.
+# Only an explicit `record.start` RPC may start a recording, and the MCP tools are off unless named in `--tools`.
+[group.record]
+capabilities = ["screen.record"]
+cargo_feature = "record"
+rpc_methods = ["record.start", "record.pause", "record.resume", "record.stop", "record.state", "record.list", "record.release", "record.discard"]
+mcp_tools = ["monio_record_start", "monio_record_stop", "monio_record_state"]
+risk = "export"
+
+# trajectory: an audit folder of what an agent did through this host (`trajectory.record` writes it, `artifact.export`
+# hands the folder over). Cargo feature `trajectory` off by default; nothing implemented yet.
+[group.trajectory]
+capabilities = ["trajectory.record", "artifact.export"]
+cargo_feature = "trajectory"
+rpc_methods = ["trajectory.start", "trajectory.stop", "trajectory.state", "trajectory.export", "trajectory.discard"]
+mcp_tools = ["monio_trajectory_start", "monio_trajectory_stop", "monio_trajectory_state"]
+risk = "export"
+
+# G14 (input-hook / input-inject): monio's global hook, grab and simulate. Cargo features off by default, never in a
+# default profile, NO MCP tools (embedder-only RPC). Needs a host-owner policy (--input-hook-policy) and an indicator.
+[group.input-hook]
+capabilities = ["input.hook.listen", "input.hook.listen.keys", "input.hook.grab"]
+cargo_feature = "input-hook"
+rpc_methods = ["inputhook.start", "inputhook.stop", "inputhook.state", "inputhook.poll"]
+risk = "observe"
+
+[group.input-inject]
+capabilities = ["input.inject", "input.inject.keys"]
+cargo_feature = "input-inject"
+rpc_methods = ["inputinject.send", "inputinject.state"]
+risk = "act"
+
+# display (G7): one-shot screenshot of a whole display or a region (`display.capture`), distinct from `screen.read`
+# (frames of an approved window). Reading a display shows everything on it, so besides the grant the host needs a
+# per-session approval of that display id (`display.pick`, same consent model as `targets.pick`). Cargo feature
+# `display` is off by default; the MCP tools are off unless named in `--tools`.
+[group.display]
+capabilities = ["screen.display.read"]
+cargo_feature = "display"
+rpc_methods = ["display.list", "display.pick", "display.capture", "display.snapshot", "display.snapshotRelease"]
+mcp_tools = ["monio_list_displays", "monio_screenshot_display", "monio_zoom"]
+risk = "read"
+
+# batch (G11): `batch.run` and `batch.script` run RPC calls in order. Always compiled and owns NO capability: each
+# step goes through the same dispatch, grant check, approver and token validation as the same call made alone, so a
+# batch or script can never do what its session could not do call by call. MCP tools are off unless named in `--tools`.
+[group.batch]
+capabilities = []
+rpc_methods = ["batch.run", "batch.script"]
+mcp_tools = ["monio_batch", "monio_run_script"]
+risk = "none"
+
+# menu (G6): list and invoke application menu items by path (`menu.list`, `menu.invoke`). Cargo feature `menu` off by default.
+[group.menu]
+capabilities = ["menu.read", "menu.invoke"]
+cargo_feature = "menu"
+rpc_methods = ["menu.list", "menu.invoke"]
+mcp_tools = ["monio_list_menus", "monio_invoke_menu"]
+risk = "act"
+
+# encode (G16): H.264/Opus stream encoding for remote media. Cargo feature `encode` off by default; embedder-only RPC.
+[group.encode]
+capabilities = ["stream.encode"]
+cargo_feature = "encode"
+rpc_methods = ["encode.capabilities", "encode.start", "encode.pull", "encode.keyframe", "encode.stop", "encode.state"]
+risk = "export"
+
+# scroll-capture (G17): scrolling capture and vertical PNG stitching. Cargo feature `scroll-capture` off by default.
+[group.scroll-capture]
+capabilities = ["screen.scroll"]
+cargo_feature = "scroll-capture"
+rpc_methods = ["scroll.capture"]
+mcp_tools = ["monio_scroll_capture"]
+risk = "act"
+
+# obs: loopback HTTP+WebSocket OBS browser-source bridge (`monio-native-obs`). Cargo feature `obs` off by default; no MCP tools.
+[group.obs]
+capabilities = ["obs.publish"]
+cargo_feature = "obs"
+rpc_methods = ["obs.start", "obs.publish", "obs.unpublish", "obs.stop", "obs.status", "obs.pushFrame", "obs.pushAudio"]
+risk = "export"
+
+# cursor (G8): click-through agent cursor overlay. Cargo feature `cursor` off by default.
+[group.cursor]
+capabilities = ["cursor.control"]
+cargo_feature = "cursor"
+rpc_methods = ["cursor.show", "cursor.move", "cursor.click", "cursor.hide", "cursor.state"]
+mcp_tools = ["monio_cursor_move", "monio_cursor_click", "monio_cursor_hide"]
+risk = "none"
+
+# annotation (A0-A1): click-through transparent vector annotation overlay. Cargo feature `annotation` off by default.
+[group.annotation]
+capabilities = ["screen.annotate"]
+cargo_feature = "annotation"
+rpc_methods = ["annotation.draw", "annotation.update", "annotation.remove", "annotation.clear", "annotation.pointer"]
+risk = "act"
+
+[group.mcp]
+capabilities = []
+risk = "none"

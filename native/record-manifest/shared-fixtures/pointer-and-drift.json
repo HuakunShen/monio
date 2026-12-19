@@ -1,0 +1,36 @@
+{
+  "schema": "monio.recording",
+  "version": 1,
+  "recordingId": "a1b2c3d4e5f60708",
+  "complete": true,
+  "recovered": false,
+  "state": "done",
+  "reason": "requested",
+  "createdAt": "2026-12-18T12:00:00Z",
+  "clock": {
+    "base": "hostMonotonicNs",
+    "t0HostNs": "5000000000"
+  },
+  "durationSec": 12.0,
+  "pausedSec": 0.0,
+  "segments": [
+    { "mediaStartSec": 0, "mediaEndSec": 12.0, "hostStartNs": "5000000000", "hostEndNs": "17000000000" }
+  ],
+  "tracks": [
+    { "id": "video", "kind": "video", "file": "video.mp4", "trackIndex": 0, "codec": "h264",
+      "width": 1280, "height": 720, "fpsNominal": 30, "framesWritten": 360, "framesDropped": 0 },
+    { "id": "system-audio", "kind": "audio", "file": "video.mp4", "trackIndex": 1, "codec": "aac",
+      "sampleRate": 48000, "channels": 2, "chunksDropped": 0, "firstHostNs": "5000000000",
+      "lastHostNs": "17000000000", "lastHostFrame": 576000, "driftPpm": 18.5,
+      "driftCorrectedFrames": 0, "driftCorrectionApplied": false },
+    { "id": "mic", "kind": "audio", "file": "mic.m4a", "codec": "aac",
+      "sampleRate": 48000, "channels": 1, "chunksDropped": 0, "firstHostNs": "5000000000",
+      "lastHostNs": "17000000000", "lastHostFrame": 576000, "driftPpm": 850.5,
+      "driftCorrectedFrames": 490, "driftCorrectionApplied": true },
+    { "id": "pointer", "kind": "pointer", "file": "pointer.json",
+      "sampleCount": 5, "coordinateSpace": "display", "includeClicks": true, "includeKeys": false }
+  ],
+  "driftWarning": false,
+  "nonMonotonic": 0,
+  "extensions": {}
+}

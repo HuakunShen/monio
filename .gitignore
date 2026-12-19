@@ -5,3 +5,5 @@ TODO.md
 .build
 .DS_Store
 docs
+target/
+native/.build-profiles/

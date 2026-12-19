@@ -143,6 +143,31 @@ neutral key vocabulary, the same provenance scheme), not code, so a Swift head
 and a Rust head on the same Mac agree key for key. See
 [`swift/README.md`](swift/README.md).
 
+### Native host: sidecar, clients and agent cursor (`native/`, `bindings/ts/`)
+
+For apps that need to read pixels of specific, approved windows (and show what an AI agent is doing), this repo also
+holds a cua-style **sidecar**: `monio-host` (Rust, headless) with a Rust client, a pure TypeScript client, a `monio`
+command-line client, a Swift ScreenCaptureKit helper, permission and approval UI, and a Swift **agent cursor**
+overlay (click-through, glowing, with states, status text, glyphs, motion and click effects). It is designed to be
+embedded or copied into your app and changed freely. Start with [`native/README.md`](native/README.md) (status,
+honest results) and the `monio-native` skill:
+
+```bash
+npx skills add https://github.com/HuakunShen/monio/skills --skill monio-native
+```
+
+Quick try (macOS): build, start a host with simulated windows, then use the CLI.
+
+```bash
+cd native && cargo build --workspace
+target/debug/monio-host --runtime-dir /tmp/mh --synthetic --approve all --grant screen.read &
+target/debug/monio --runtime-dir /tmp/mh targets
+target/debug/monio --runtime-dir /tmp/mh read 0 --out frame.bin
+cd ../swift && swift run monio-cursor demo      # the agent cursor
+```
+
+Windows and Linux ports are in progress on separate branches; they are not part of this branch.
+
 ## Ecosystem
 
 | Project | What it provides |

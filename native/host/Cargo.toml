@@ -1,0 +1,84 @@
+[package]
+name = "monio-native-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Monio sidecar host: private local IPC server for sessions and capture"
+
+[lib]
+name = "monio_native_host"
+
+[[bin]]
+name = "monio-host"
+path = "src/main.rs"
+
+[features]
+default = ["audio", "window", "ui-tree", "input-control", "x11"]
+audio = ["monio-native-core/audio"]
+# Real X11 window capture (Linux only). On other targets the dependency is not pulled and `--x11`
+# is refused with UNSUPPORTED_ON_PLATFORM.
+x11 = ["dep:monio-native-linux"]
+# Group `window`: window list with pid/geometry (real provider: swift `monio-window-helper`, CGWindowList).
+window = ["monio-native-core/window"]
+# Group `ui-tree`: accessibility snapshot of one approved window (real provider: swift `monio-ui-tree-helper`, AX).
+ui-tree = ["monio-native-core/ui-tree"]
+# Group `input-control`: background click/type/key/scroll/drag/set value in an approved window (real provider:
+# swift `monio-input-helper`). Compiled by default for development; never granted without --grant, and its MCP
+# tools are off unless named in `monio mcp --tools`.
+input-control = ["ui-tree", "monio-native-core/input-control"]
+# Group `record` (R2: host wiring with the SIMULATED provider; not default). Group `trajectory` (R7: pure-Rust
+# agent audit folder, off by default, started only by the `trajectory.start` RPC). Neither may enlarge the default build.
+record = ["monio-native-core/record"]
+# Group `display` (G7): screenshot of a display or region; REAL provider swift `monio-display-helper` (macOS) or X11 (Linux); off by default.
+display = ["monio-native-core/display", "monio-native-linux?/display"]
+trajectory = ["monio-native-core/trajectory"]
+# G14 groups `input-hook` (global listen/grab) and `input-inject` (simulate). Off by default and never in a default
+# profile; the monio library (CGEventTap/CGEventPost) is linked ONLY with one of them. No MCP tools exist for either.
+input-hook = ["monio-native-core/input-hook", "dep:monio"]
+input-inject = ["monio-native-core/input-inject", "dep:monio"]
+# G6/G8/G16/G17/OBS opt-in groups (all off by default so cua/minimal embeds pay zero size cost).
+menu = ["monio-native-core/menu"]
+cursor = ["monio-native-core/cursor"]
+annotation = ["monio-native-core/annotation", "monio-native-linux?/annotation", "monio-native-windows/annotation"]
+encode = ["monio-native-core/encode"]
+scroll-capture = ["monio-native-core/scroll-capture"]
+obs = ["monio-native-core/obs", "dep:monio-native-obs"]
+# Deprecated compatibility no-op: Windows named-pipe transport is now wired by default.
+win-test-transport = ["monio-native-client/win-test-transport"]
+
+[dependencies]
+monio-native-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+getrandom.workspace = true
+monio = { path = "../..", optional = true, default-features = false }
+monio-native-obs = { path = "../obs", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+monio-native-windows = { path = "../windows", features = ["desktop"] }
+sha2.workspace = true
+windows = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+monio-native-linux = { path = "../linux", optional = true, default-features = false }
+
+[dev-dependencies]
+monio-native-client.workspace = true
+monio-record-manifest = { path = "../record-manifest" }
+rmcp = { version = "3", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
+tokio = { version = "1", features = ["rt", "macros", "process", "time"] }
