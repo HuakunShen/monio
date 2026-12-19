@@ -130,7 +130,14 @@ mod tests {
     #[test]
     fn zero_tag_is_never_classified_as_this_monio_session() {
         assert_eq!(
-            classify_source(0, 0, 4000, 4000, PHYSICAL_SENDER_ID, Some(SenderKind::Physical)),
+            classify_source(
+                0,
+                0,
+                4000,
+                4000,
+                PHYSICAL_SENDER_ID,
+                Some(SenderKind::Physical)
+            ),
             InputOrigin::Unknown
         );
     }
