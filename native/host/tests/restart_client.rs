@@ -109,10 +109,14 @@ fn a_call_racing_the_restart_is_typed_too() {
 fn connect_pinned_refuses_a_different_host_process() {
     let base = scratch("pin");
     let h = HostHandle::start(opts(&base)).unwrap();
+    let tok1 = h.token().expect("unix HostHandle supplies in-memory token");
     let id1 = h.connect("a").unwrap().host_id().to_string();
-    assert!(Client::connect_pinned(&base.join("rt"), "same", &id1).is_ok());
+    assert!(Client::connect_pinned_with_token(&base.join("rt"), "same", &tok1, &id1).is_ok());
     h.restart().unwrap();
-    let e = Client::connect_pinned(&base.join("rt"), "pinned", &id1)
+    let tok2 = h
+        .token()
+        .expect("restarted HostHandle supplies fresh token");
+    let e = Client::connect_pinned_with_token(&base.join("rt"), "pinned", &tok2, &id1)
         .err()
         .expect("another host process");
     assert!(e.is_host_restarted(), "{e}");

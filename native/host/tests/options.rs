@@ -234,7 +234,17 @@ fn windows_start_with_serves_ws5b_data_channel_and_refuses_forged_attach() {
         .as_str()
         .unwrap()
         .to_string();
-    let mut ch = DataChannel::attach(&d.join("host.sock"), &cap_ticket, 64 * 1024 * 1024).unwrap();
+    let cap_proof =
+        monio_native_core::protocol::proof(client.conn_key(), "capture", &[&sub, &cap_ticket]);
+    let mut ch = DataChannel::attach_with_proof(
+        &d.join("host.sock"),
+        "capture",
+        &sub,
+        &cap_ticket,
+        &cap_proof,
+        64 * 1024 * 1024,
+    )
+    .unwrap();
     assert!(ch.next(2000, None, false).is_ok());
 
     #[cfg(feature = "audio")]

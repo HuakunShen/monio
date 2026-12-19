@@ -51,8 +51,9 @@ Never present a SIMULATED result as a real-machine result.
 - Methods: `host.health`, `session.open|stop|close`, `permissions.check`, `targets.list|pick`,
   `capture.subscribe|next|latest|unsubscribe|dataChannel`, `action.commit`.
 - Frames: small ones are base64 in the JSON result; large ones go through a data channel (second connection to the
-  same socket, `data.attach {ticket}`, then `data.read` returns a JSON header plus raw bytes). Details:
-  `native/DESIGN-data-channel.md`.
+  same socket, `data.attach {kind, subscription|snapshotId, ticket, proof}` with a `connKey`-keyed HMAC-SHA256
+  holder proof and protocol `0.3`+ feature `data.attach.connKey.v1`, then `data.read`/`data.readAudio`/`data.readSnapshot`
+  returns a JSON header plus raw bytes). Details: `native/DESIGN-data-channel.md`.
 - Errors carry a closed code, a stage, a retry hint and a next step. Branch on the code, never on message text.
 - Pixel format on macOS: PNG (default) or full-resolution frames with `--helper-full`. For high-performance
   streaming the planned direction is a raw-BGRA format first, then IOSurface sharing for same-machine Swift clients

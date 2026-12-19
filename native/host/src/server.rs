@@ -19,6 +19,8 @@ const MAX_OPS: usize = 256;
 #[cfg_attr(windows, allow(dead_code))]
 const MAX_TICKETS: usize = 64;
 #[cfg_attr(windows, allow(dead_code))]
+const MAX_TICKETS_PER_SESSION: usize = 8;
+#[cfg_attr(windows, allow(dead_code))]
 const MAX_DATA_PER_SESSION: usize = 4;
 /// Hard cap for one raw data-channel frame; a larger one is dropped (the reader gets an error header).
 #[cfg_attr(windows, allow(dead_code))]
@@ -499,12 +501,22 @@ struct Session {
     ops: Mutex<HashMap<String, (u64, Value)>>, // opId -> (params hash, result); bounded
     lease_until: Mutex<std::time::Instant>,
     hard_until: std::time::Instant, // a lease can be renewed, never past this
+    /// Per-connection key derived at the first successful challenge `host.hello` (`None` for legacy bearer).
+    conn_key: Option<String>,
+    /// Declared client protocol version `(major, minor)` from `session.open`.
+    client_version: (u32, u32),
     /// Attached data connections; closed when the session stops.
     data_streams: Mutex<Vec<(u64, Stream)>>,
 }
 
 enum TicketKind {
-    Subscription(String),
+    Capture {
+        subscription_id: String,
+    },
+    #[cfg(feature = "audio")]
+    Audio {
+        subscription_id: String,
+    },
     #[cfg(feature = "display")]
     Snapshot {
         snapshot_id: String,
@@ -514,6 +526,7 @@ enum TicketKind {
 struct TicketEntry {
     session_id: String,
     owner_pid: Option<i32>,
+    owner_pid_version: Option<i32>,
     kind: TicketKind,
     expires_at: std::time::Instant,
 }
@@ -532,6 +545,7 @@ struct Shared {
     policy: Option<SessionPolicy>,
     require_challenge: bool,
     peer_requirement: Option<String>,
+    peer_anchor: crate::peer::PeerAnchor,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// One-time data-channel tickets: ticket -> TicketEntry.
     tickets: Mutex<HashMap<String, TicketEntry>>,
@@ -584,15 +598,14 @@ pub fn start(cfg: HostConfig, provider: Arc<dyn Provider>) -> std::io::Result<Ru
     start_with(cfg, provider, DesktopBackends::default())
 }
 
-/// `start` with explicit [`HostOptions`] (Windows-branch API; the options are empty today and map to the default
-/// desktop backends). Merge note I-1: the macOS `start_with` takes [`DesktopBackends`], so this one has its own name.
+/// `start` with explicit [`HostOptions`] (Windows-branch API; also carries [`HostOptions::peer_anchor`]).
+/// Merge note I-1: the macOS `start_with` takes [`DesktopBackends`], so this one has its own name.
 pub fn start_with_options(
     cfg: HostConfig,
     provider: Arc<dyn Provider>,
     opts: HostOptions,
 ) -> std::io::Result<RunningHost> {
-    let HostOptions {} = opts; // exhaustive: a new field does not compile until it is handled here
-    start_with(cfg, provider, DesktopBackends::default())
+    start_with_backends_and_options(cfg, provider, DesktopBackends::default(), opts)
 }
 
 /// `start` plus desktop-control providers (groups `window`, ...). Groups without a provider are `backendUnavailable`.
@@ -601,6 +614,17 @@ pub fn start_with(
     provider: Arc<dyn Provider>,
     desktop: DesktopBackends,
 ) -> std::io::Result<RunningHost> {
+    start_with_backends_and_options(cfg, provider, desktop, HostOptions::default())
+}
+
+/// `start` plus desktop-control providers and optional [`HostOptions`].
+pub fn start_with_backends_and_options(
+    cfg: HostConfig,
+    provider: Arc<dyn Provider>,
+    desktop: DesktopBackends,
+    opts: HostOptions,
+) -> std::io::Result<RunningHost> {
+    let HostOptions { peer_anchor } = opts; // exhaustive: a new field does not compile until it is handled here
     let (socket, mut lock) = transport::prepare_endpoint(&cfg.runtime_dir)?;
     if cfg.token.as_ref().is_some_and(|t| t.len() < 32) {
         return Err(std::io::Error::new(
@@ -649,6 +673,7 @@ pub fn start_with(
         tickets: Mutex::new(HashMap::new()),
         require_challenge: cfg.require_challenge,
         peer_requirement: cfg.peer_requirement,
+        peer_anchor,
         lease: Duration::from_millis(if cfg.lease_ms == 0 {
             15 * 60_000
         } else {
@@ -904,6 +929,7 @@ fn route_request(
     session: &mut Option<Arc<Session>>,
     challenge: &mut Option<String>,
     client_ver: &mut Option<(u32, u32)>,
+    conn_key: &mut Option<String>,
 ) -> Result<Value, RpcError> {
     if !*authed && method != "host.hello" && method != "host.challenge" {
         return Err(RpcError::new(
@@ -918,23 +944,25 @@ fn route_request(
     }
     if method == "batch.run" {
         return run_batch(
-            sh, peer_info, params, authed, session, challenge, client_ver,
+            sh, peer_info, params, authed, session, challenge, client_ver, conn_key,
         );
     }
     if method == "batch.script" {
         need_session(session)?;
         return monio_native_core::script::run_script(&params, BATCH_MAX_RESULT_BYTES, |m, sp| {
             lease_tick(sh, session, m);
-            route_request(sh, peer_info, m, sp, authed, session, challenge, client_ver)
+            route_request(
+                sh, peer_info, m, sp, authed, session, challenge, client_ver, conn_key,
+            )
         });
     }
     #[cfg(feature = "trajectory")]
     let r = traj_dispatch(
-        sh, peer_info, method, params, authed, session, challenge, client_ver,
+        sh, peer_info, method, params, authed, session, challenge, client_ver, conn_key,
     );
     #[cfg(not(feature = "trajectory"))]
     let r = dispatch(
-        sh, peer_info, method, params, authed, session, challenge, client_ver,
+        sh, peer_info, method, params, authed, session, challenge, client_ver, conn_key,
     );
     r
 }
@@ -948,6 +976,7 @@ const BATCH_MAX_RESULT_BYTES: usize = MAX_FRAME / 4;
 /// approver, session / ticket / element-token validation and error codes of the same call made alone. It grants
 /// nothing itself and needs no capability of its own: a step the session lacks the grant for fails that step
 /// with the single-call error. No nesting; connection-level methods are not batchable.
+#[allow(clippy::too_many_arguments)]
 fn run_batch(
     sh: &Arc<Shared>,
     peer_info: &crate::peer::PeerInfo,
@@ -956,6 +985,7 @@ fn run_batch(
     session: &mut Option<Arc<Session>>,
     challenge: &mut Option<String>,
     client_ver: &mut Option<(u32, u32)>,
+    conn_key: &mut Option<String>,
 ) -> Result<Value, RpcError> {
     let bad = |m: &str| RpcError::new(ErrorCode::BadRequest, "batch.run", m.to_string());
     need_session(session)?;
@@ -1021,7 +1051,9 @@ fn run_batch(
             .reason("notBatchable"))
         } else {
             lease_tick(sh, session, m);
-            route_request(sh, peer_info, m, sp, authed, session, challenge, client_ver)
+            route_request(
+                sh, peer_info, m, sp, authed, session, challenge, client_ver, conn_key,
+            )
         };
         let mut entry = match r {
             Ok(v) => json!({"ok": true, "result": v}),
@@ -1064,10 +1096,13 @@ fn handle(sh: &Arc<Shared>, mut c: Stream) {
     if !transport::admit(&mut c, due) {
         return;
     }
-    if !crate::peer::peer_allowed(&c, sh.peer_requirement.as_deref()) {
+    // A3: sample peer credentials once, enforce both operator requirement and host anchor on that
+    // single guest object, and derive peer_info from the same sample.
+    let Some(peer_info) =
+        crate::peer::inspect_and_authorize(&c, sh.peer_requirement.as_deref(), &sh.peer_anchor)
+    else {
         return; // not the signed embedder we were told to serve
-    }
-    let peer_info = crate::peer::peer_info(&c);
+    };
     let peer_info_reader = peer_info.clone();
     let _ = c.set_write_timeout(Some(Duration::from_secs(5))); // a non-reader cannot pin us
     let slot: Arc<Mutex<Option<Arc<Session>>>> = Arc::new(Mutex::new(None));
@@ -1125,6 +1160,7 @@ fn handle(sh: &Arc<Shared>, mut c: Stream) {
     let mut authed = false;
     let mut challenge: Option<String> = None; // outstanding server nonce, single use
     let mut client_ver: Option<(u32, u32)> = None; // protocol version the client declared at hello
+    let mut conn_key: Option<String> = None; // derived once at first successful challenge hello
     let mut session: Option<Arc<Session>> = None;
     while let Ok(req) = rx.recv() {
         lease_tick(sh, &session, &req.method);
@@ -1137,6 +1173,7 @@ fn handle(sh: &Arc<Shared>, mut c: Stream) {
             &mut session,
             &mut challenge,
             &mut client_ver,
+            &mut conn_key,
         );
         authed_flag.store(authed, Ordering::SeqCst);
         *slot.lock().unwrap() = session.clone();
@@ -1157,6 +1194,73 @@ fn handle(sh: &Arc<Shared>, mut c: Stream) {
     }
 }
 
+fn single_peer_matches(
+    owner_pid: Option<i32>,
+    owner_pid_version: Option<i32>,
+    peer: &crate::peer::PeerInfo,
+) -> bool {
+    match (owner_pid, peer.pid) {
+        (Some(op), Some(cp)) => op == cp && owner_pid_version == peer.pid_version,
+        _ => false,
+    }
+}
+
+fn require_data_channel_ready(
+    s: &Session,
+    peer_info: &crate::peer::PeerInfo,
+    method: &str,
+) -> Result<(), RpcError> {
+    if s.client_version < (0, 3) {
+        return Err(RpcError::new(
+            ErrorCode::Unsupported,
+            method,
+            "data channels require client protocol 0.3 or newer",
+        )
+        .reason("versionMismatch")
+        .next("upgrade"));
+    }
+    if s.conn_key.is_none() {
+        return Err(RpcError::new(
+            ErrorCode::NotAuthorized,
+            method,
+            "data channels require challenge handshake authentication",
+        )
+        .reason("challengeRequired"));
+    }
+    if peer_info.pid.is_none() {
+        return Err(RpcError::new(
+            ErrorCode::NotAuthorized,
+            method,
+            "unable to verify peer process id for data channel ticket",
+        )
+        .reason("peerIdentityUnavailable"));
+    }
+    Ok(())
+}
+
+fn check_ticket_quota(
+    tickets: &mut HashMap<String, TicketEntry>,
+    session_id: &str,
+    now: std::time::Instant,
+    method: &str,
+) -> Result<(), RpcError> {
+    tickets.retain(|_, v| v.expires_at > now);
+    if tickets.len() >= MAX_TICKETS
+        || tickets
+            .values()
+            .filter(|v| v.session_id == session_id)
+            .count()
+            >= MAX_TICKETS_PER_SESSION
+    {
+        return Err(RpcError::new(
+            ErrorCode::ResourceLimit,
+            method,
+            "too many outstanding tickets",
+        ));
+    }
+    Ok(())
+}
+
 /// Data connection: a JSON header frame, then raw bytes or snapshot chunks per request.
 fn serve_data(
     sh: &Arc<Shared>,
@@ -1164,7 +1268,7 @@ fn serve_data(
     id: &Value,
     p: &Value,
     authed: &AtomicBool,
-    peer_info: &crate::peer::PeerInfo,
+    accept_peer_info: &crate::peer::PeerInfo,
 ) {
     let fail = |c: &mut Stream, e: RpcError| {
         let _ = wire::write_frame(
@@ -1173,6 +1277,15 @@ fn serve_data(
         );
     };
     let bad = || RpcError::new(ErrorCode::NotAuthorized, "data.attach", "bad ticket");
+    let invalid_proof = || {
+        RpcError::new(
+            ErrorCode::NotAuthorized,
+            "data.attach",
+            "missing or invalid data channel proof",
+        )
+        .reason("invalidProof")
+        .next("upgrade")
+    };
     let Some(ticket) = p.get("ticket").and_then(Value::as_str) else {
         return fail(c, bad());
     };
@@ -1180,8 +1293,12 @@ fn serve_data(
     if let Some(e) = stale_host_ref(sh, "data.attach", p) {
         return fail(c, e);
     }
-    // Validate peer PID binding & snapshot proof BEFORE atomically consuming a valid ticket so an
-    // unauthorized caller cannot burn or hijack another process's ticket.
+    // F1/N2: sample peer credentials a second time AFTER reading the data.attach frame so the frame
+    // writer is reflected in macOS LOCAL_PEERTOKEN (`last_pid`). Both samples must match the ticket owner;
+    // connKey below is the cryptographic binding that holds even against a polling confused deputy.
+    let attach_peer_info = crate::peer::peer_info(c);
+    // Validate peer binding, kind, resource id, and connKey proof BEFORE atomically consuming a valid
+    // ticket so an unauthorized caller cannot burn or hijack another process's ticket.
     let (entry, s) = {
         let mut tickets = sh.tickets.lock().unwrap();
         let now = std::time::Instant::now();
@@ -1197,16 +1314,8 @@ fn serve_data(
                 RpcError::new(ErrorCode::Stopped, "data.attach", "session stopped"),
             );
         }
-        #[cfg(windows)]
-        let pid_ok = match (peek.owner_pid, peer_info.pid) {
-            (Some(op), Some(cp)) => op == cp,
-            _ => false,
-        };
-        #[cfg(not(windows))]
-        let pid_ok = match (peek.owner_pid, peer_info.pid) {
-            (Some(op), Some(cp)) => op == cp,
-            _ => true,
-        };
+        let pid_ok = single_peer_matches(peek.owner_pid, peek.owner_pid_version, accept_peer_info)
+            && single_peer_matches(peek.owner_pid, peek.owner_pid_version, &attach_peer_info);
         if !pid_ok {
             return fail(
                 c,
@@ -1218,48 +1327,72 @@ fn serve_data(
                 .reason("peerMismatch"),
             );
         }
-        #[cfg(feature = "display")]
-        if let TicketKind::Snapshot { snapshot_id } = &peek.kind {
-            if p.get("snapshotId").and_then(Value::as_str) != Some(snapshot_id.as_str()) {
-                return fail(c, bad());
+        let Some(conn_key) = sess.conn_key.as_deref() else {
+            return fail(c, invalid_proof());
+        };
+        let got_kind = p.get("kind").and_then(Value::as_str);
+        let got_proof = p.get("proof").and_then(Value::as_str).unwrap_or("");
+        let proof_ok = match &peek.kind {
+            TicketKind::Capture { subscription_id } => {
+                got_kind == Some("capture")
+                    && p.get("subscription").and_then(Value::as_str)
+                        == Some(subscription_id.as_str())
+                    && ct_eq(
+                        got_proof,
+                        &proof(conn_key, "capture", &[subscription_id.as_str(), ticket]),
+                    )
             }
-            let want_proof = monio_native_core::protocol::proof(
-                &sh.token,
-                "snapshot",
-                &[snapshot_id.as_str(), ticket],
-            );
-            let got_proof = p.get("proof").and_then(Value::as_str).unwrap_or("");
-            if !ct_eq(got_proof, &want_proof) {
-                return fail(
-                    c,
-                    RpcError::new(
-                        ErrorCode::NotAuthorized,
-                        "data.attach",
-                        "missing or invalid snapshot holder proof",
-                    ),
-                );
+            #[cfg(feature = "audio")]
+            TicketKind::Audio { subscription_id } => {
+                got_kind == Some("audio")
+                    && p.get("subscription").and_then(Value::as_str)
+                        == Some(subscription_id.as_str())
+                    && ct_eq(
+                        got_proof,
+                        &proof(conn_key, "audio", &[subscription_id.as_str(), ticket]),
+                    )
             }
+            #[cfg(feature = "display")]
+            TicketKind::Snapshot { snapshot_id } => {
+                got_kind == Some("snapshot")
+                    && p.get("snapshotId").and_then(Value::as_str) == Some(snapshot_id.as_str())
+                    && ct_eq(
+                        got_proof,
+                        &proof(conn_key, "snapshot", &[snapshot_id.as_str(), ticket]),
+                    )
+            }
+        };
+        if !proof_ok {
+            // F21: uniform error for kind, resource-id, and proof mismatches to avoid an oracle.
+            return fail(c, invalid_proof());
         }
         let consumed = tickets.remove(ticket).unwrap();
         (consumed, sess)
     };
-    let sub_id = match &entry.kind {
-        TicketKind::Subscription(id) => Some(id.clone()),
+    let (cap_sub_id, aud_sub_id) = match &entry.kind {
+        TicketKind::Capture { subscription_id } => (Some(subscription_id.clone()), None),
+        #[cfg(feature = "audio")]
+        TicketKind::Audio { subscription_id } => (None, Some(subscription_id.clone())),
         #[cfg(feature = "display")]
-        TicketKind::Snapshot { .. } => None,
+        TicketKind::Snapshot { .. } => (None, None),
     };
+    #[cfg(not(feature = "audio"))]
+    let _ = aud_sub_id;
     #[cfg(feature = "display")]
     let snap_id = match &entry.kind {
-        TicketKind::Snapshot { snapshot_id, .. } => Some(snapshot_id.clone()),
-        TicketKind::Subscription(_) => None,
+        TicketKind::Snapshot { snapshot_id } => Some(snapshot_id.clone()),
+        TicketKind::Capture { .. } => None,
+        #[cfg(feature = "audio")]
+        TicketKind::Audio { .. } => None,
     };
-    let sub = sub_id.as_deref().and_then(|id| sh.hub.subscription(id));
+    let sub = cap_sub_id.as_deref().and_then(|id| sh.hub.subscription(id));
     #[cfg(feature = "audio")]
-    let asub = sub_id.as_deref().and_then(|id| sh.hub.audio.get(id));
+    let asub = aud_sub_id.as_deref().and_then(|id| sh.hub.audio.get(id));
     #[cfg(feature = "audio")]
-    let unbound_sub = sub_id.is_some() && sub.is_none() && asub.is_none();
+    let unbound_sub =
+        (cap_sub_id.is_some() && sub.is_none()) || (aud_sub_id.is_some() && asub.is_none());
     #[cfg(not(feature = "audio"))]
-    let unbound_sub = sub_id.is_some() && sub.is_none();
+    let unbound_sub = cap_sub_id.is_some() && sub.is_none();
     if unbound_sub {
         return fail(c, bad());
     }
@@ -1684,10 +1817,6 @@ fn param<'a>(p: &'a Value, k: &str) -> Result<&'a str, RpcError> {
         )
     })
 }
-fn ct_eq(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |x, (p, q)| x | (p ^ q)) == 0
-}
-
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
     sh: &Arc<Shared>,
@@ -1698,6 +1827,7 @@ fn dispatch(
     session: &mut Option<Arc<Session>>,
     challenge: &mut Option<String>,
     client_ver: &mut Option<(u32, u32)>,
+    conn_key: &mut Option<String>,
 ) -> Result<Value, RpcError> {
     match method {
         "host.challenge" => {
@@ -1713,9 +1843,18 @@ fn dispatch(
             Ok(json!({"serverNonce": n}))
         }
         "host.hello" => {
+            if *authed {
+                // A6.5: connKey and declared version are set once per connection and immutable.
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    "hello",
+                    "already authenticated",
+                ));
+            }
             let h: Hello = serde_json::from_value(p)
                 .map_err(|e| RpcError::new(ErrorCode::BadRequest, "hello", e.to_string()))?;
             let mut host_proof = None;
+            let mut derived_conn_key = None;
             let bad = || RpcError::new(ErrorCode::NotAuthorized, "hello", "bad credentials");
             match (&h.proof, &h.client_nonce) {
                 (Some(pr), Some(cn)) => {
@@ -1729,6 +1868,11 @@ fn dispatch(
                     if !ct_eq(pr, &want) {
                         return Err(bad());
                     }
+                    derived_conn_key = Some(monio_native_core::protocol::proof(
+                        &sh.token,
+                        "conn",
+                        &[&sn, cn],
+                    ));
                     host_proof = Some(monio_native_core::protocol::proof(
                         &sh.token,
                         "host",
@@ -1749,6 +1893,7 @@ fn dispatch(
             }
             *authed = true;
             *client_ver = Some((h.major, h.minor));
+            *conn_key = derived_conn_key;
             let (name, sim) = sh.hub.provider_name();
             Ok(serde_json::to_value(HelloResult {
                 major: PROTOCOL_MAJOR,
@@ -1756,11 +1901,10 @@ fn dispatch(
                 host_epoch: sh.hub.host_epoch.clone(),
                 host_proof,
                 features: {
-                    #[allow(unused_mut)] // audio feature may push a second entry
-                    let mut f = vec![format!(
-                        "capture.{name}{}",
-                        if sim { ".simulated" } else { "" }
-                    )];
+                    let mut f = vec![
+                        format!("capture.{name}{}", if sim { ".simulated" } else { "" }),
+                        DATA_CONN_KEY_FEATURE.into(),
+                    ];
                     #[cfg(feature = "audio")]
                     if sh.hub.provider_supports_audio() {
                         f.push(format!(
@@ -1769,7 +1913,7 @@ fn dispatch(
                         ));
                     }
                     #[cfg(feature = "display")]
-                    f.push("display.snapshot.v1".into());
+                    f.push(DISPLAY_SNAPSHOT_FEATURE.into());
                     f
                 },
                 limits: Limits {
@@ -1874,6 +2018,8 @@ fn dispatch(
                 ops: Mutex::new(HashMap::new()),
                 lease_until: Mutex::new(std::time::Instant::now() + sh.lease),
                 hard_until: std::time::Instant::now() + sh.lease * 32,
+                conn_key: conn_key.clone(),
+                client_version: ver,
             });
             let out = json!({"session": s.id, "generation": 1, "granted": granted, "denied": denied,
                 "deniedReasons": reasons, "hostId": sh.hub.host_epoch,
@@ -2031,15 +2177,7 @@ fn dispatch(
         "capture.dataChannel" => {
             let s = need_session(session)?;
             require(&s, "screen.read", "capture.dataChannel")?;
-            #[cfg(windows)]
-            if peer_info.pid.is_none() {
-                return Err(RpcError::new(
-                    ErrorCode::NotAuthorized,
-                    "capture.dataChannel",
-                    "unable to verify peer process id for data channel ticket",
-                )
-                .reason("peerIdentityUnavailable"));
-            }
+            require_data_channel_ready(&s, peer_info, "capture.dataChannel")?;
             let sid = param(&p, "subscription")?;
             if sh.hub.session_of(sid).as_deref() != Some(&s.id)
                 || !s.writable.load(Ordering::SeqCst)
@@ -2052,21 +2190,17 @@ fn dispatch(
             }
             let mut t = sh.tickets.lock().unwrap();
             let now = std::time::Instant::now();
-            t.retain(|_, v| v.expires_at > now);
-            if t.len() >= MAX_TICKETS {
-                return Err(RpcError::new(
-                    ErrorCode::ResourceLimit,
-                    "capture.dataChannel",
-                    "too many outstanding tickets",
-                ));
-            }
+            check_ticket_quota(&mut t, &s.id, now, "capture.dataChannel")?;
             let ticket = format!("{}.{}", sh.hub.host_epoch, random_hex(24));
             t.insert(
                 ticket.clone(),
                 TicketEntry {
                     session_id: s.id.clone(),
                     owner_pid: peer_info.pid,
-                    kind: TicketKind::Subscription(sid.to_string()),
+                    owner_pid_version: peer_info.pid_version,
+                    kind: TicketKind::Capture {
+                        subscription_id: sid.to_string(),
+                    },
                     expires_at: now + Duration::from_secs(10),
                 },
             );
@@ -2112,15 +2246,7 @@ fn dispatch(
         "audio.dataChannel" => {
             let s = need_session(session)?;
             require(&s, "audio.system", "audio.dataChannel")?;
-            #[cfg(windows)]
-            if peer_info.pid.is_none() {
-                return Err(RpcError::new(
-                    ErrorCode::NotAuthorized,
-                    "audio.dataChannel",
-                    "unable to verify peer process id for data channel ticket",
-                )
-                .reason("peerIdentityUnavailable"));
-            }
+            require_data_channel_ready(&s, peer_info, "audio.dataChannel")?;
             let sid = param(&p, "subscription")?;
             if sh.hub.audio.session_of(sid).as_deref() != Some(&s.id)
                 || !s.writable.load(Ordering::SeqCst)
@@ -2134,22 +2260,17 @@ fn dispatch(
             }
             let mut t = sh.tickets.lock().unwrap();
             let now = std::time::Instant::now();
-            t.retain(|_, v| v.expires_at > now);
-            if t.len() >= MAX_TICKETS {
-                return Err(RpcError::new(
-                    ErrorCode::ResourceLimit,
-                    #[cfg(feature = "audio")]
-                    "audio.dataChannel",
-                    "too many outstanding tickets",
-                ));
-            }
+            check_ticket_quota(&mut t, &s.id, now, "audio.dataChannel")?;
             let ticket = format!("{}.{}", sh.hub.host_epoch, random_hex(24));
             t.insert(
                 ticket.clone(),
                 TicketEntry {
                     session_id: s.id.clone(),
                     owner_pid: peer_info.pid,
-                    kind: TicketKind::Subscription(sid.to_string()),
+                    owner_pid_version: peer_info.pid_version,
+                    kind: TicketKind::Audio {
+                        subscription_id: sid.to_string(),
+                    },
                     expires_at: now + Duration::from_secs(10),
                 },
             );
@@ -2972,15 +3093,7 @@ fn display_call(
         return Err(stopped());
     }
     if method == "display.snapshot" {
-        #[cfg(windows)]
-        if peer_info.pid.is_none() {
-            return Err(RpcError::new(
-                ErrorCode::NotAuthorized,
-                method,
-                "unable to verify peer process id for snapshot ticket",
-            )
-            .reason("peerIdentityUnavailable"));
-        }
+        require_data_channel_ready(&s, peer_info, method)?;
         let meta = sh.display.stage_snapshot(&sh.hub.host_epoch, &s.id, p)?;
         if !s.writable.load(Ordering::SeqCst) {
             sh.display.release_snapshot(&s.id, &meta.snapshot_id);
@@ -2990,21 +3103,17 @@ fn display_call(
         {
             let mut t = sh.tickets.lock().unwrap();
             let now = std::time::Instant::now();
-            t.retain(|_, v| v.expires_at > now);
-            if t.len() >= MAX_TICKETS {
+            if let Err(e) = check_ticket_quota(&mut t, &s.id, now, method) {
                 drop(t);
                 sh.display.release_snapshot(&s.id, &meta.snapshot_id);
-                return Err(RpcError::new(
-                    ErrorCode::ResourceLimit,
-                    method,
-                    "too many outstanding tickets",
-                ));
+                return Err(e);
             }
             t.insert(
                 ticket.clone(),
                 TicketEntry {
                     session_id: s.id.clone(),
                     owner_pid: peer_info.pid,
+                    owner_pid_version: peer_info.pid_version,
                     kind: TicketKind::Snapshot {
                         snapshot_id: meta.snapshot_id.clone(),
                     },
@@ -3042,10 +3151,10 @@ fn display_call(
         && let Some(sid) = p.get("snapshotId").and_then(Value::as_str)
     {
         sh.tickets.lock().unwrap().retain(|_, v| match &v.kind {
-            TicketKind::Snapshot { snapshot_id, .. } => {
-                !(v.session_id == s.id && snapshot_id == sid)
-            }
-            TicketKind::Subscription(_) => true,
+            TicketKind::Snapshot { snapshot_id } => !(v.session_id == s.id && snapshot_id == sid),
+            TicketKind::Capture { .. } => true,
+            #[cfg(feature = "audio")]
+            TicketKind::Audio { .. } => true,
         });
     }
     // Stop wins: an image taken while the session was being stopped is dropped, never delivered.
@@ -3365,19 +3474,20 @@ fn traj_dispatch(
     session: &mut Option<Arc<Session>>,
     challenge: &mut Option<String>,
     client_ver: &mut Option<(u32, u32)>,
+    conn_key: &mut Option<String>,
 ) -> Result<Value, RpcError> {
     let watched = session
         .clone()
         .filter(|_| sh.traj.watching() && crate::trajectory::observed(method));
     let Some(s) = watched else {
         return dispatch(
-            sh, peer_info, method, p, authed, session, challenge, client_ver,
+            sh, peer_info, method, p, authed, session, challenge, client_ver, conn_key,
         );
     };
     sh.traj.gate(&s.id, method)?;
     let params = p.clone();
     let res = dispatch(
-        sh, peer_info, method, p, authed, session, challenge, client_ver,
+        sh, peer_info, method, p, authed, session, challenge, client_ver, conn_key,
     );
     sh.traj.after(
         &s.id,
@@ -4210,21 +4320,34 @@ mod tests {
             monio_native_client::ClientError::Rpc(ref r) if r.code == ErrorCode::NotAuthorized
         ));
 
-        // 5) Restore real owner_pid: attach succeeds, streams a frame, and double-attach fails.
+        // 5) Restore real owner_pid: attach succeeds with connKey proof, streams a frame, and double-attach fails.
         {
             let mut guard = h.shared.tickets.lock().unwrap();
             guard.get_mut(&t1).unwrap().owner_pid = Some(my_pid);
         }
-        let mut ch =
-            monio_native_client::DataChannel::attach(&rt.join("host.sock"), &t1, 64 * 1024 * 1024)
-                .expect("matching PID attaches cleanly");
+        let p1 = monio_native_core::protocol::proof(c.conn_key(), "capture", &[&sub, &t1]);
+        let mut ch = monio_native_client::DataChannel::attach_with_proof(
+            &rt.join("host.sock"),
+            "capture",
+            &sub,
+            &t1,
+            &p1,
+            64 * 1024 * 1024,
+        )
+        .expect("matching PID and connKey proof attaches cleanly");
         let (meta, bytes) = ch.next(2000, None, false).unwrap();
         assert!(meta.seq >= 1 && !bytes.is_empty());
 
-        let e_dup =
-            monio_native_client::DataChannel::attach(&rt.join("host.sock"), &t1, 64 * 1024 * 1024)
-                .err()
-                .unwrap();
+        let e_dup = monio_native_client::DataChannel::attach_with_proof(
+            &rt.join("host.sock"),
+            "capture",
+            &sub,
+            &t1,
+            &p1,
+            64 * 1024 * 1024,
+        )
+        .err()
+        .unwrap();
         assert!(matches!(
             e_dup,
             monio_native_client::ClientError::Rpc(ref r) if r.code == ErrorCode::NotAuthorized
@@ -4278,6 +4401,7 @@ mod tests {
             tickets: Mutex::new(HashMap::new()),
             require_challenge: true,
             peer_requirement: None,
+            peer_anchor: crate::peer::PeerAnchor::default(),
             lease: Duration::from_secs(60),
             preauth: Duration::from_secs(10),
             sessions: Mutex::new(HashMap::new()),
@@ -4370,5 +4494,103 @@ mod tests {
         drop(tx);
         host.shutdown();
         let _ = std::fs::remove_dir_all(&rt);
+    }
+
+    #[test]
+    fn p1_4_unit_fail_closed_peer_matching_and_issuance_guards() {
+        use crate::peer::PeerInfo;
+        let owner = PeerInfo::new(Some(100), Some("/bin/a".into()), Some(7));
+        let same = PeerInfo::new(Some(100), Some("/bin/a".into()), Some(7));
+        let diff_pid = PeerInfo::new(Some(101), Some("/bin/a".into()), Some(7));
+        let diff_ver = PeerInfo::new(Some(100), Some("/bin/a".into()), Some(8));
+        let missing = PeerInfo::new(None, None, None);
+
+        // Fail closed on any None or mismatched pid / pid_version (double-sample check).
+        assert!(single_peer_matches(owner.pid, owner.pid_version, &same));
+        assert!(!single_peer_matches(
+            owner.pid,
+            owner.pid_version,
+            &diff_pid
+        ));
+        assert!(!single_peer_matches(
+            owner.pid,
+            owner.pid_version,
+            &diff_ver
+        ));
+        assert!(!single_peer_matches(owner.pid, owner.pid_version, &missing));
+        assert!(!single_peer_matches(None, None, &same));
+        assert!(!single_peer_matches(None, None, &missing));
+
+        let make_sess = |conn_key: Option<&str>, ver: (u32, u32)| Session {
+            id: "s".into(),
+            generation: AtomicU64::new(1),
+            writable: AtomicBool::new(true),
+            approved: Mutex::new(HashSet::new()),
+            caps: HashSet::new(),
+            released: std::sync::atomic::AtomicUsize::new(0),
+            ops: Mutex::new(HashMap::new()),
+            lease_until: Mutex::new(std::time::Instant::now() + Duration::from_secs(60)),
+            hard_until: std::time::Instant::now() + Duration::from_secs(60),
+            conn_key: conn_key.map(String::from),
+            client_version: ver,
+            data_streams: Mutex::new(Vec::new()),
+        };
+
+        // Version < 0.3 refused with unsupported + versionMismatch + upgrade.
+        let e_ver =
+            require_data_channel_ready(&make_sess(Some("k"), (0, 2)), &owner, "display.snapshot")
+                .unwrap_err();
+        assert_eq!(e_ver.code, ErrorCode::Unsupported);
+        assert_eq!(e_ver.reason.as_deref(), Some("versionMismatch"));
+        assert_eq!(e_ver.next_action.as_deref(), Some("upgrade"));
+
+        // Legacy bearer session (conn_key = None) refused with challengeRequired.
+        let e_ch =
+            require_data_channel_ready(&make_sess(None, (0, 3)), &owner, "capture.dataChannel")
+                .unwrap_err();
+        assert_eq!(e_ch.code, ErrorCode::NotAuthorized);
+        assert_eq!(e_ch.reason.as_deref(), Some("challengeRequired"));
+
+        // Missing peer PID refused with peerIdentityUnavailable.
+        let e_pid = require_data_channel_ready(
+            &make_sess(Some("k"), (0, 3)),
+            &missing,
+            "audio.dataChannel",
+        )
+        .unwrap_err();
+        assert_eq!(e_pid.code, ErrorCode::NotAuthorized);
+        assert_eq!(e_pid.reason.as_deref(), Some("peerIdentityUnavailable"));
+
+        assert!(
+            require_data_channel_ready(
+                &make_sess(Some("k"), (0, 3)),
+                &owner,
+                "capture.dataChannel"
+            )
+            .is_ok()
+        );
+
+        // Per-session ticket cap (F18): session A capped at MAX_TICKETS_PER_SESSION while B is free.
+        let mut tickets = HashMap::new();
+        let now = std::time::Instant::now();
+        for i in 0..MAX_TICKETS_PER_SESSION {
+            check_ticket_quota(&mut tickets, "sess-a", now, "capture.dataChannel").unwrap();
+            tickets.insert(
+                format!("t-{i}"),
+                TicketEntry {
+                    session_id: "sess-a".into(),
+                    owner_pid: Some(100),
+                    owner_pid_version: Some(7),
+                    kind: TicketKind::Capture {
+                        subscription_id: "sub".into(),
+                    },
+                    expires_at: now + Duration::from_secs(10),
+                },
+            );
+        }
+        let e_cap =
+            check_ticket_quota(&mut tickets, "sess-a", now, "capture.dataChannel").unwrap_err();
+        assert_eq!(e_cap.code, ErrorCode::ResourceLimit);
+        assert!(check_ticket_quota(&mut tickets, "sess-b", now, "capture.dataChannel").is_ok());
     }
 }

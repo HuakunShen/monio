@@ -6,9 +6,10 @@ import path from "node:path";
 import crypto from "node:crypto";
 
 export const PROTOCOL_MAJOR = 0;
-/** Protocol 0.2: `hostId` pinning, `protocolVersion` at `session.open`, `hostRestarted`, `minClientVersion`. */
-export const PROTOCOL_MINOR = 2;
+/** Protocol 0.3: per-connection `connKey` derived at handshake, `connKey`-bound `data.attach` proofs, fail-closed peer binding. */
+export const PROTOCOL_MINOR = 3;
 export const PROTOCOL_VERSION = `${PROTOCOL_MAJOR}.${PROTOCOL_MINOR}`;
+const DATA_CONN_KEY_FEATURE = "data.attach.connKey.v1";
 const MAX_FRAME = 256 * 1024;
 
 /** The host's closed code set (wire strings of `monio-native-core` `ErrorCode`, camelCase). */
@@ -38,6 +39,8 @@ export const ERROR_REASONS = [
   "hostRestarted", "versionMismatch", "unknownCapability",
   // Batch (G11): `batch.run` step and whole-batch refusals.
   "tooManySteps", "nestedBatch", "notBatchable", "batchResultTooLarge",
+  // Protocol 0.3: data-channel peer binding and connKey holder proofs.
+  "peerMismatch", "peerIdentityUnavailable", "invalidProof", "challengeRequired",
 ] as const;
 export type ErrorReason = (typeof ERROR_REASONS)[number] | (string & {});
 
@@ -219,6 +222,8 @@ export class MonioClient implements AsyncDisposable {
   #invalidated = false; // set by HostHandle.restart() BEFORE it kills the old child
   #hostId = "";
   #hostVersion = "";
+  #connKey = "";
+  #dataConnKeySupported = false;
   hello!: { major: number; minor: number; hostEpoch: string; hostProof?: string; features: string[];
     hostId?: string; protocolVersion?: string; minClientVersion?: string };
 
@@ -280,6 +285,11 @@ export class MonioClient implements AsyncDisposable {
       }
       c.#hostId = c.hello.hostId || c.hello.hostEpoch;
       c.#hostVersion = c.hello.protocolVersion ?? `${c.hello.major}.${c.hello.minor}`;
+      // A6.2: check host version/feature support for connKey-bound data channels BEFORE dropping raw token.
+      const hv = parseVersion(c.#hostVersion) ?? { major: c.hello.major, minor: c.hello.minor };
+      c.#dataConnKeySupported = (hv.major > 0 || hv.minor >= 3) &&
+        Array.isArray(c.hello.features) && c.hello.features.includes(DATA_CONN_KEY_FEATURE);
+      c.#connKey = proof(token, "conn", [serverNonce, clientNonce]);
       if (opts.expectedHostId !== undefined && opts.expectedHostId !== c.#hostId) throw hostRestartedError("connect");
     } catch (e) { c.dispose(); throw e; }
     return c;
@@ -345,10 +355,18 @@ export class MonioClient implements AsyncDisposable {
     });
   }
 
+  /** Per-connection key derived at handshake (never the raw host token). */
+  get connKey(): string { return this.#connKey; }
+
   /** Large-frame channel for a subscription: raw bytes, no base64, no 256 KiB limit. */
   async openDataChannel(subscription: string): Promise<DataChannel> {
+    if (!this.#dataConnKeySupported) {
+      throw new MonioError("unsupported", "capture.dataChannel",
+        "host does not support protocol 0.3 connKey data-channel proofs", false, "upgrade", "", "none", "versionMismatch");
+    }
     const t = await this.call("capture.dataChannel", { subscription });
-    return DataChannel.attach(this.#sockPath, t.ticket, t.maxFrameBytes);
+    const p = proof(this.#connKey, "capture", [subscription, t.ticket]);
+    return DataChannel.attachWithProof(this.#sockPath, "capture", subscription, t.ticket, p, t.maxFrameBytes);
   }
 
   /** Opens a session on the pinned host, declaring the protocol version this client speaks (`session.open`). */
@@ -384,7 +402,7 @@ export class MonioClient implements AsyncDisposable {
     return parseScriptResult(raw);
   }
 
-  dispose() { this.#closed = true; this.#sock.destroy(); }
+  dispose() { this.#closed = true; this.#connKey = ""; this.#sock.destroy(); }
   async [Symbol.asyncDispose]() { this.dispose(); }
 }
 
@@ -441,6 +459,22 @@ export class DataChannel implements AsyncDisposable {
     await new Promise<void>((res, rej) => { sock.once("connect", () => res()); sock.once("error", rej); });
     const d = new DataChannel(sock, max);
     try { await d.#rpc("data.attach", { ticket }); } catch (e) { d.dispose(); throw e; }
+    return d;
+  }
+  static async attachWithProof(
+    sockPath: string,
+    kind: string,
+    subscription: string,
+    ticket: string,
+    holderProof: string,
+    max: number,
+  ): Promise<DataChannel> {
+    const sock = net.createConnection(sockPath);
+    await new Promise<void>((res, rej) => { sock.once("connect", () => res()); sock.once("error", rej); });
+    const d = new DataChannel(sock, max);
+    try {
+      await d.#rpc("data.attach", { kind, subscription, ticket, proof: holderProof });
+    } catch (e) { d.dispose(); throw e; }
     return d;
   }
   /** Next frame; `latest: true` returns the newest without waiting. */

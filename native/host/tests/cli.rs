@@ -140,41 +140,59 @@ fn weak_or_malformed_peer_requirement_is_refused_at_startup() {
         .stderr(Stdio::piped());
         c.spawn_host().unwrap()
     };
-    // unanchored: exit 2 with a hint
-    let out = run("identifier \"x\"", &[]).wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("anchor"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    // A4: closed --peer-anchor values are enforced; invalid or weak anchors without the weak flag exit 2.
+    for bad_anchor in ["always", "(anchor trusted)", "root:0123", "cdhash:nope"] {
+        let out = run("identifier \"x\"", &["--peer-anchor", bad_anchor])
+            .wait_with_output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "anchor {bad_anchor}");
+    }
+    for weak_anchor in ["none", "trusted"] {
+        let out = run("identifier \"x\"", &["--peer-anchor", weak_anchor])
+            .wait_with_output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "weak anchor {weak_anchor}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--allow-weak-peer-requirement"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     // malformed: exit 2 even with the weak flag
     let out = run(
         "this is not ((( a requirement",
-        &["--allow-weak-peer-requirement"],
+        &["--peer-anchor", "none", "--allow-weak-peer-requirement"],
     )
     .wait_with_output()
     .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("does not parse"));
-    // weak but valid with the explicit flag: the host starts (so it is still running after 1 s)
-    let mut ok = run("identifier \"x\"", &["--allow-weak-peer-requirement"]);
+    // weak anchor with the explicit flag: the host starts (still running after 1 s)
+    let mut ok = run(
+        "identifier \"x\"",
+        &["--peer-anchor", "none", "--allow-weak-peer-requirement"],
+    );
     std::thread::sleep(Duration::from_millis(1000));
     assert!(
         ok.try_wait().unwrap().is_none(),
-        "weak requirement with the flag must start"
+        "weak anchor with the flag must start"
     );
     let _ = ok.kill();
     let _ = ok.wait();
-    // anchored requirement starts without the flag
-    let mut good = run("anchor apple generic and identifier \"x\"", &[]);
+    // default apple-generic anchor starts without weak flag and emits F15 warning for unpinned identifier
+    let mut good = run("identifier \"x\"", &[]);
     std::thread::sleep(Duration::from_millis(1000));
     assert!(
         good.try_wait().unwrap().is_none(),
-        "anchored requirement must start"
+        "default apple-generic anchor must start"
     );
     let _ = good.kill();
-    let _ = good.wait();
+    let out = good.wait_with_output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("warning:"),
+        "expected unpinned anchor warning, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

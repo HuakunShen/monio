@@ -1,4 +1,4 @@
-//! One-shot high-resolution `SnapshotReader` / `SnapshotChannel` (`display.snapshot.v1`).
+//! One-shot high-resolution `SnapshotReader` / `SnapshotChannel` (`display.snapshot.v2`, `connKey`-bound).
 //! Reads chunked binary packets (`offset:u64 | count:u32 | bytes[count]`, <= 1 MiB) up to `MAX_SNAPSHOT_BYTES`
 //! without inheriting streaming capture's 64 MiB frame cap, verifying strict continuity, terminal empty frame,
 //! and SHA-256 digest before returning pixels.
@@ -37,14 +37,14 @@ pub struct SnapshotChannel {
 }
 
 impl SnapshotChannel {
-    /// Attach using a runtime directory (`host.sock`) + session token holder proof.
+    /// Attach using a runtime directory (`host.sock`) + session `connKey` holder proof.
     pub fn attach(
         runtime_dir: &Path,
-        token: &str,
+        conn_key: &str,
         snapshot_id: &str,
         ticket: &str,
     ) -> Result<Self, ClientError> {
-        let holder_proof = proof(token, "snapshot", &[snapshot_id, ticket]);
+        let holder_proof = proof(conn_key, "snapshot", &[snapshot_id, ticket]);
         Self::attach_with_proof(
             &runtime_dir.join("host.sock"),
             snapshot_id,

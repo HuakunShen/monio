@@ -74,8 +74,21 @@ mod with_display {
         );
         let mut c = client(&h, "dsnap-compat-c");
         assert!(
-            c.hello.features.iter().any(|f| f == "display.snapshot.v1"),
-            "hello must advertise display.snapshot.v1: {:?}",
+            c.hello.features.iter().any(|f| f == "display.snapshot.v2"),
+            "hello must advertise display.snapshot.v2: {:?}",
+            c.hello.features
+        );
+        assert!(
+            c.hello
+                .features
+                .iter()
+                .any(|f| f == "data.attach.connKey.v1"),
+            "hello must advertise data.attach.connKey.v1: {:?}",
+            c.hello.features
+        );
+        assert!(
+            !c.hello.features.iter().any(|f| f == "display.snapshot.v1"),
+            "hello must not advertise old display.snapshot.v1: {:?}",
             c.hello.features
         );
         let desc = c.describe().unwrap();
@@ -422,7 +435,7 @@ mod with_display {
 
         // Legacy DataChannel (`data.read`) cannot read a snapshot ticket and closes cleanly.
         let mut wrong_chan =
-            SnapshotChannel::attach(&h.rt, c1.token(), &snapshot_id, &ticket).unwrap();
+            SnapshotChannel::attach(&h.rt, c1.conn_key(), &snapshot_id, &ticket).unwrap();
         let dup = c1.attach_snapshot(&snapshot_id, &ticket);
         assert!(matches!(dup, Err(ClientError::Rpc(ref e)) if e.code == ErrorCode::NotAuthorized));
         let bad_read = wrong_chan.raw_rpc("data.read", json!({}));
@@ -443,7 +456,7 @@ mod with_display {
             .unwrap();
         let sid_ok = meta_ok["snapshotId"].as_str().unwrap().to_string();
         let ticket_ok = meta_ok["ticket"].as_str().unwrap().to_string();
-        let payload = SnapshotChannel::attach(&h.rt, c1.token(), &sid_ok, &ticket_ok)
+        let payload = SnapshotChannel::attach(&h.rt, c1.conn_key(), &sid_ok, &ticket_ok)
             .unwrap()
             .read(5000)
             .unwrap();

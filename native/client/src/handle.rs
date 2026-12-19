@@ -1,6 +1,14 @@
 //! Host lifecycle for one `monio-host` child process: start, restart, stop, crash detection.
 //! std only. The child is a real process; which provider it serves depends on `args`
 //! (`--synthetic` is the SIMULATED provider).
+//!
+//! On Unix (P2-6 / F9 / N4 / N8), `HostHandle` passes a fresh random token to `monio-host` over an
+//! inherited socketpair fd (`--token-fd <fd>=10+ --require-challenge`), so NO `host.token` file is
+//! written and `parent_watch` is enabled automatically. Because no token file exists, external
+//! `Client::connect(dir)` and `monio mcp` (which refuses `--token-env`) cannot attach to a
+//! handle-spawned host on Unix. Caller-supplied `--token-fd` in `HostOptions::args` is rejected.
+//! On Windows, `HostHandle` passes `--require-challenge` and keeps the file token until inherited
+//! handle handoff is implemented in `monio-host`.
 use crate::Client;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -39,7 +47,7 @@ impl std::fmt::Display for HostError {
 impl std::error::Error for HostError {}
 
 /// How to start one host. `args` are extra host flags, e.g. `--synthetic --approve all --grant screen.read`.
-/// `--runtime-dir` is added by `HostHandle::start`.
+/// `--runtime-dir` is added by `HostHandle::start`. Caller-supplied `--token-fd` is rejected.
 #[derive(Debug, Clone)]
 pub struct HostOptions {
     pub host_bin: PathBuf,
@@ -69,6 +77,8 @@ struct State {
     pid: u32,
     generation: u64,
     stopped: bool,
+    /// In-memory token handed to the current child over `--token-fd` (Unix only).
+    token: Option<String>,
 }
 
 /// Lifecycle event of a handle. `Restarted` fires once per successful `restart()`, after the new child is ready.
@@ -104,18 +114,154 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn rejects_caller_token_fd(args: &[String]) -> Result<(), HostError> {
+    if args
+        .iter()
+        .any(|a| a == "--token-fd" || a.starts_with("--token-fd="))
+    {
+        return Err(HostError::Spawn(
+            "caller-supplied --token-fd is managed by HostHandle".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn dup_fd_cloexec_ge_10(raw: std::os::fd::RawFd) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let new_fd = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 10) };
+    if new_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(new_fd) })
+}
+
+#[cfg(unix)]
+fn write_all_nosigpipe(fd: &std::os::fd::OwnedFd, data: &[u8]) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let raw = fd.as_raw_fd();
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        let one: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                raw,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let flags: libc::c_int = libc::MSG_NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let flags: libc::c_int = 0;
+
+    let mut off = 0usize;
+    while off < data.len() {
+        let n = unsafe { libc::send(raw, data[off..].as_ptr().cast(), data.len() - off, flags) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "token socket closed before write completed",
+            ));
+        }
+        off += n as usize;
+    }
+    // Deliver EOF even if another descriptor copy leaked across threads.
+    let _ = unsafe { libc::shutdown(raw, libc::SHUT_WR) };
+    Ok(())
+}
+
 /// Spawn the child and return it with a channel that fires once its stderr says "ready".
 /// A thread keeps draining stderr for the child's whole life so the pipe never fills up.
-fn spawn_child(opts: &HostOptions) -> Result<(Child, mpsc::Receiver<()>), HostError> {
-    let mut child = Command::new(&opts.host_bin)
-        .arg("--runtime-dir")
+fn spawn_child(
+    opts: &HostOptions,
+) -> Result<(Child, Option<String>, mpsc::Receiver<()>), HostError> {
+    rejects_caller_token_fd(&opts.args)?;
+
+    let mut cmd = Command::new(&opts.host_bin);
+    cmd.arg("--runtime-dir")
         .arg(&opts.runtime_dir)
         .args(&opts.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| HostError::Spawn(e.to_string()))?;
+        .stderr(Stdio::piped());
+
+    if !opts.args.iter().any(|a| a == "--require-challenge") {
+        cmd.arg("--require-challenge");
+    }
+
+    #[cfg(unix)]
+    let (token_opt, token_write_fd, token_read_fd) = {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+
+        let (r_stream, w_stream) =
+            UnixStream::pair().map_err(|e| HostError::Spawn(format!("socketpair: {e}")))?;
+        let read_owned = dup_fd_cloexec_ge_10(r_stream.as_raw_fd())
+            .map_err(|e| HostError::Spawn(format!("dup read fd: {e}")))?;
+        let write_owned = dup_fd_cloexec_ge_10(w_stream.as_raw_fd())
+            .map_err(|e| HostError::Spawn(format!("dup write fd: {e}")))?;
+        // Close original low fds immediately (N8).
+        drop(r_stream);
+        drop(w_stream);
+
+        let read_raw = read_owned.as_raw_fd();
+        cmd.arg("--token-fd").arg(read_raw.to_string());
+        // SAFETY: closure runs between fork() and exec() and invokes only async-signal-safe fcntl().
+        // No dup2 is used because read_raw >= 10 with FD_CLOEXEC cleared explicitly.
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(read_raw, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(read_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let tok = monio_native_core::protocol::random_hex(32);
+        (Some(tok), Some(write_owned), Some(read_owned))
+    };
+
+    #[cfg(not(unix))]
+    let token_opt: Option<String> = None;
+
+    let mut child = cmd.spawn().map_err(|e| HostError::Spawn(e.to_string()))?;
+
+    #[cfg(unix)]
+    {
+        // Parent immediately closes its copy of the read end after spawn (N8).
+        drop(token_read_fd);
+        if let (Some(write_fd), Some(tok)) = (token_write_fd, token_opt.as_deref()) {
+            let res = write_all_nosigpipe(&write_fd, tok.as_bytes());
+            drop(write_fd);
+            if let Err(e) = res {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HostError::Spawn(format!("token handoff: {e}")));
+            }
+        }
+    }
+
     let Some(stderr) = child.stderr.take() else {
         let _ = child.kill();
         let _ = child.wait();
@@ -139,15 +285,15 @@ fn spawn_child(opts: &HostOptions) -> Result<(Child, mpsc::Receiver<()>), HostEr
             }
         }
     });
-    Ok((child, rx))
+    Ok((child, token_opt, rx))
 }
 
 /// Start a child and wait for its ready line. On failure the child is killed and reaped.
-fn launch(opts: &HostOptions) -> Result<(Child, u32), HostError> {
-    let (mut child, ready) = spawn_child(opts)?;
+fn launch(opts: &HostOptions) -> Result<(Child, u32, Option<String>), HostError> {
+    let (mut child, token, ready) = spawn_child(opts)?;
     let pid = child.id();
     match ready.recv_timeout(START_TIMEOUT) {
-        Ok(()) => Ok((child, pid)),
+        Ok(()) => Ok((child, pid, token)),
         Err(RecvTimeoutError::Timeout) => {
             let _ = child.kill();
             let _ = child.wait();
@@ -194,7 +340,7 @@ impl HostHandle {
         {
             return Ok(HostHandle { inner });
         }
-        let (child, pid) = launch(&opts)?;
+        let (child, pid, token) = launch(&opts)?;
         let inner = Arc::new(Inner {
             opts: opts.clone(),
             state: Mutex::new(State {
@@ -202,6 +348,7 @@ impl HostHandle {
                 pid,
                 generation: 1,
                 stopped: false,
+                token,
             }),
             restarts: Arc::new(AtomicU64::new(0)),
             listeners: Mutex::new(Vec::new()),
@@ -221,6 +368,11 @@ impl HostHandle {
         lock(&self.inner.state).pid
     }
 
+    /// In-memory token handed to the current child over `--token-fd` (`None` on Windows file-token mode).
+    pub fn token(&self) -> Option<String> {
+        lock(&self.inner.state).token.clone()
+    }
+
     /// True while the child process is alive and the handle was not stopped.
     pub fn is_running(&self) -> bool {
         self.inner.is_running()
@@ -228,11 +380,23 @@ impl HostHandle {
 
     /// Connect a new authenticated client to this host's runtime dir.
     pub fn connect(&self, label: &str) -> Result<Client, HostError> {
-        if !self.is_running() {
-            return Err(HostError::NotRunning);
+        let token = {
+            let mut st = lock(&self.inner.state);
+            let running = !st.stopped
+                && st
+                    .child
+                    .as_mut()
+                    .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+            if !running {
+                return Err(HostError::NotRunning);
+            }
+            st.token.clone()
+        };
+        let mut c = match token {
+            Some(tok) => Client::connect_with_token(&self.inner.opts.runtime_dir, label, &tok),
+            None => Client::connect(&self.inner.opts.runtime_dir, label),
         }
-        let mut c = Client::connect(&self.inner.opts.runtime_dir, label)
-            .map_err(|e| HostError::Io(e.to_string()))?;
+        .map_err(|e| HostError::Io(e.to_string()))?;
         c.bind_generation(self.inner.restarts.clone());
         Ok(c)
     }
@@ -263,11 +427,12 @@ impl HostHandle {
                 let _ = old.kill();
                 let _ = old.wait();
             }
-            let (child, pid) = launch(&self.inner.opts)?;
+            let (child, pid, token) = launch(&self.inner.opts)?;
             st.child = Some(child);
             st.pid = pid;
             st.generation += 1;
             st.stopped = false;
+            st.token = token;
             reg.insert(dir, Arc::downgrade(&self.inner));
             st.generation
         };
@@ -287,6 +452,7 @@ impl HostHandle {
             return Ok(());
         }
         st.stopped = true;
+        st.token = None;
         if let Some(mut c) = st.child.take() {
             let _ = c.kill();
             c.wait().map_err(|e| HostError::Io(e.to_string()))?;

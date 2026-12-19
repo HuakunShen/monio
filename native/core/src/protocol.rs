@@ -4,10 +4,18 @@ use serde::{Deserialize, Serialize};
 pub const PROTOCOL_MAJOR: u32 = 0;
 /// 0.2: `hostId` (random per host process) in hello/describe/session.open, host-scoped ids refused with
 /// `stopped` + reason `hostRestarted` by a later host process, and `protocolVersion`/`minClientVersion` negotiation.
-pub const PROTOCOL_MINOR: u32 = 2;
+/// 0.3: per-connection `connKey` derived at challenge handshake, unconditional `connKey`-keyed HMAC proofs on
+/// `capture`, `audio`, and `snapshot` `data.attach`, fail-closed peer identity (`pid` + macOS `pidversion`
+/// double-sample), and version/feature signalling (`data.attach.connKey.v1`, `display.snapshot.v2`).
+pub const PROTOCOL_MINOR: u32 = 3;
 /// Oldest client protocol (major, minor) this host serves at `session.open`; older is `unsupported` +
-/// reason `versionMismatch` before any capability is granted.
+/// reason `versionMismatch` before any capability is granted. Under Option A′ this stays `(0, 1)`: older
+/// clients keep the control plane, while data-channel ticket issuance refuses sessions `< (0, 3)`.
 pub const MIN_CLIENT_VERSION: (u32, u32) = (0, 1);
+/// Hello feature advertising per-connection `connKey`-bound `data.attach` proofs (protocol 0.3+).
+pub const DATA_CONN_KEY_FEATURE: &str = "data.attach.connKey.v1";
+/// Hello feature advertising two-stage `display.snapshot` over `connKey`-bound `data.attach` (protocol 0.3+).
+pub const DISPLAY_SNAPSHOT_FEATURE: &str = "display.snapshot.v2";
 
 /// `"M.m"` wire form of a protocol version.
 pub fn version_string(v: (u32, u32)) -> String {
@@ -201,6 +209,16 @@ pub fn unb64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Constant-time equality over byte slices (does not short-circuit on content mismatch).
+pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// Constant-time equality over UTF-8 strings.
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    ct_eq_bytes(a.as_bytes(), b.as_bytes())
+}
+
 /// HMAC-SHA256 over labelled, length-prefixed parts, hex encoded. The label stops a client proof
 /// from being replayed as a host proof (and vice versa).
 pub fn proof(token: &str, label: &str, parts: &[&str]) -> String {
@@ -257,6 +275,16 @@ mod tests {
             assert_eq!(parse_version(bad), None, "{bad}");
         }
         assert_eq!(version_string((0, 2)), "0.2");
+    }
+
+    #[test]
+    fn ct_eq_matches_only_identical_values() {
+        assert!(ct_eq("", ""));
+        assert!(ct_eq("deadbeef", "deadbeef"));
+        assert!(!ct_eq("deadbeef", "deadbeeg"));
+        assert!(!ct_eq("deadbeef", "deadbee"));
+        assert!(ct_eq_bytes(b"\x00\xff", b"\x00\xff"));
+        assert!(!ct_eq_bytes(b"\x00\xff", b"\x00\xfe"));
     }
 
     #[test]

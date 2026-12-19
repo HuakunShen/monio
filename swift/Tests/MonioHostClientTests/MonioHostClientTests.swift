@@ -199,7 +199,7 @@ final class MonioHostClientTests: XCTestCase {
 
     let c = try MonioHostClient.connect(runtimeDir: rt, name: "swift-snap")
     defer { c.close() }
-    guard c.features.contains("display.snapshot.v1") else {
+    guard c.features.contains("display.snapshot.v2") else {
       throw XCTSkip("monio-host built without display feature")
     }
     let open = try c.openSessionGranted(request: ["metadata.list", "screen.display.read"])
@@ -221,6 +221,51 @@ final class MonioHostClientTests: XCTestCase {
     XCTAssertEqual(pngSnap.width, 320)
     XCTAssertEqual(pngSnap.height, 240)
     XCTAssertNotNil(pngSnap.makeCGImage())
+  }
+
+  /// F19: FramedSocket must set FD_CLOEXEC so child processes do not inherit authenticated sockets.
+  func testFramedSocketSetsCloseOnExec() throws {
+    let rt = NSTemporaryDirectory() + "mhc-cloexec-\(getpid())"
+    try FileManager.default.createDirectory(atPath: rt, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: rt) }
+    let sockPath = rt + "/host.sock"
+    let serverFd = socket(AF_UNIX, SOCK_STREAM, 0)
+    XCTAssertGreaterThanOrEqual(serverFd, 0)
+    defer { Darwin.close(serverFd) }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(sockPath.utf8)
+    withUnsafeMutableBytes(of: &addr.sun_path) { p in
+      for (i, b) in bytes.enumerated() { p[i] = b }
+      p[bytes.count] = 0
+    }
+    let br = withUnsafePointer(to: &addr) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.bind(serverFd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+      }
+    }
+    XCTAssertEqual(br, 0)
+    XCTAssertEqual(listen(serverFd, 1), 0)
+
+    let fsock = try FramedSocket(path: sockPath)
+    defer { fsock.close() }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = ["-c", "ls /dev/fd | tr '\\n' ' '"]
+    let outPipe = Pipe()
+    p.standardOutput = outPipe
+    try p.run()
+    p.waitUntilExit()
+    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+    let inherited = String(decoding: data, as: UTF8.self)
+      .split(separator: " ")
+      .compactMap { Int32($0) }
+    XCTAssertEqual(p.terminationStatus, 0)
+    // Confirm the client socket fd itself has FD_CLOEXEC set (checked directly via fcntl on the open fd).
+    let flags = fcntl(fsock.rawFDForTesting, F_GETFD)
+    XCTAssertGreaterThanOrEqual(flags, 0)
+    XCTAssertNotEqual(flags & FD_CLOEXEC, 0, "FramedSocket fd must have FD_CLOEXEC set")
+    XCTAssertFalse(inherited.contains(fsock.rawFDForTesting), "child process must not inherit FramedSocket fd")
   }
 
   /// REAL: only with MONIO_REAL_HOST_DIR set to the runtime dir of a monio-host running the real helper with --helper-jpeg.

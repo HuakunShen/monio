@@ -10,9 +10,10 @@ import Darwin
 #endif
 
 public let monioProtocolMajor = 0
-/// Protocol 0.2: `hostId` pinning, `protocolVersion` at `session.open`, `hostRestarted`, `minClientVersion`.
-public let monioProtocolMinor = 2
+/// Protocol 0.3: per-connection `connKey` derived at handshake, `connKey`-bound `data.attach` proofs, fail-closed peer binding.
+public let monioProtocolMinor = 3
 public let monioProtocolVersion = "\(monioProtocolMajor).\(monioProtocolMinor)"
+let monioDataConnKeyFeature = "data.attach.connKey.v1"
 let maxControlFrame = 256 * 1024
 
 public struct MonioHostError: Error, CustomStringConvertible {
@@ -248,6 +249,13 @@ final class FramedSocket: @unchecked Sendable {
   init(path: String) throws {
     fd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { throw MonioHostClientError.io("socket() failed") }
+    // F19: prevent child processes from inheriting authenticated control/data sockets.
+    let fdFlags = fcntl(fd, F_GETFD)
+    guard fdFlags >= 0, fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) == 0 else {
+      Darwin.close(fd)
+      fd = -1
+      throw MonioHostClientError.io("fcntl(FD_CLOEXEC) failed")
+    }
     var one: Int32 = 1
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
     var addr = sockaddr_un()
@@ -265,6 +273,7 @@ final class FramedSocket: @unchecked Sendable {
     guard r == 0 else { let e = String(cString: strerror(errno)); Darwin.close(fd); fd = -1; throw MonioHostClientError.io("connect: \(e)") }
   }
   func close() { if fd >= 0 { shutdown(fd, SHUT_RDWR); Darwin.close(fd); fd = -1 } }
+  var rawFDForTesting: Int32 { fd }
   /// Wakes a blocked reader without closing the descriptor (used when the handle invalidates a client).
   func shutdownConnection() { let f = fd; if f >= 0 { shutdown(f, SHUT_RDWR) } }
   deinit { if fd >= 0 { Darwin.close(fd) } }
@@ -323,7 +332,8 @@ public final class MonioHostClient: @unchecked Sendable {
   private let stateLock = NSLock()
   private var next = 1
   private var invalidated = false
-  private var authToken = ""
+  private var connKey = ""
+  private var dataConnKeySupported = false
   public private(set) var hostEpoch = ""
   /// The host process this client is pinned to: the host's `hostId` (the epoch when the host is older than 0.2).
   public private(set) var hostId = ""
@@ -383,11 +393,34 @@ public final class MonioHostClient: @unchecked Sendable {
     }
     let id = (h["hostId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? epoch
     if let expected = expectedHostId, expected != id { throw monioHostRestarted(stage: "connect") }
-    authToken = token
+    let hvStr = (h["protocolVersion"] as? String) ?? "\(h["major"] ?? 0).\(h["minor"] ?? 0)"
+    let feats = h["features"] as? [String] ?? []
+    let hv = monioParseVersion(hvStr) ?? (major: 0, minor: 0)
+    // A6.2: check host version/feature support for connKey-bound data channels BEFORE dropping raw token.
+    let supportsConnKey = (hv.major > 0 || hv.minor >= 3) && feats.contains(monioDataConnKeyFeature)
+    let derivedConnKey = monioProof(token: token, label: "conn", parts: [serverNonce, clientNonce])
+    stateLock.lock()
+    connKey = derivedConnKey
+    dataConnKeySupported = supportsConnKey
+    stateLock.unlock()
     hostEpoch = epoch
     hostId = id
-    hostVersion = (h["protocolVersion"] as? String) ?? "\(h["major"] ?? 0).\(h["minor"] ?? 0)"
-    features = h["features"] as? [String] ?? []
+    hostVersion = hvStr
+    features = feats
+  }
+
+  private func requireConnKey(stage: String) throws -> String {
+    stateLock.lock(); defer { stateLock.unlock() }
+    guard dataConnKeySupported, !connKey.isEmpty else {
+      throw MonioHostError(
+        code: "unsupported",
+        stage: stage,
+        message: "host does not support protocol 0.3 connKey data-channel proofs",
+        retryable: false,
+        reason: "versionMismatch"
+      )
+    }
+    return connKey
   }
 
   /// Called by the handle BEFORE it kills the old child: from now on every call on this client fails `hostRestarted`.
@@ -442,10 +475,12 @@ public final class MonioHostClient: @unchecked Sendable {
   }
   public func audioUnsubscribe(_ subscription: String) { _ = try? call("audio.unsubscribe", ["subscription": subscription]) }
   public func openAudioChannel(subscription: String) throws -> HostAudioChannel {
+    let key = try requireConnKey(stage: "audio.dataChannel")
     guard let t = try call("audio.dataChannel", ["subscription": subscription]) as? [String: Any],
           let ticket = t["ticket"] as? String else { throw MonioHostClientError.protocolViolation("no ticket") }
     let max = (t["maxFrameBytes"] as? NSNumber)?.intValue ?? 64 << 20
-    return try HostAudioChannel.attach(path: sockPath, ticket: ticket, maxFrameBytes: max)
+    let proof = monioProof(token: key, label: "audio", parts: [subscription, ticket])
+    return try HostAudioChannel.attach(path: sockPath, subscription: subscription, ticket: ticket, proof: proof, maxFrameBytes: max)
   }
   public func targets() throws -> [HostTarget] {
     guard let r = try call("targets.list") as? [String: Any], let arr = r["targets"] as? [[String: Any]] else {
@@ -644,12 +679,20 @@ public final class MonioHostClient: @unchecked Sendable {
   }
 
   public func openDataChannel(subscription: String) throws -> HostDataChannel {
+    let key = try requireConnKey(stage: "capture.dataChannel")
     guard let t = try call("capture.dataChannel", ["subscription": subscription]) as? [String: Any],
           let ticket = t["ticket"] as? String else { throw MonioHostClientError.protocolViolation("no ticket") }
     let max = (t["maxFrameBytes"] as? NSNumber)?.intValue ?? 64 << 20
-    return try HostDataChannel.attach(path: sockPath, ticket: ticket, maxFrameBytes: max)
+    let proof = monioProof(token: key, label: "capture", parts: [subscription, ticket])
+    return try HostDataChannel.attach(path: sockPath, subscription: subscription, ticket: ticket, proof: proof, maxFrameBytes: max)
   }
-  public func close() { sock.close() }
+  public func close() {
+    stateLock.lock()
+    connKey = ""
+    dataConnKeySupported = false
+    stateLock.unlock()
+    sock.close()
+  }
 }
 
 /// Data connection bound to one session and subscription by a single-use ticket (pull model, latest wins).
@@ -660,9 +703,16 @@ public final class HostDataChannel: @unchecked Sendable {
   private var next = 1
   private init(sock: FramedSocket, max: Int) { self.sock = sock; self.max = max }
 
-  static func attach(path: String, ticket: String, maxFrameBytes: Int) throws -> HostDataChannel {
+  static func attach(path: String, subscription: String, ticket: String, proof: String, maxFrameBytes: Int) throws -> HostDataChannel {
     let d = HostDataChannel(sock: try FramedSocket(path: path), max: maxFrameBytes)
-    do { _ = try d.rpc("data.attach", ["ticket": ticket]) } catch { d.close(); throw error }
+    do {
+      _ = try d.rpc("data.attach", [
+        "kind": "capture",
+        "subscription": subscription,
+        "ticket": ticket,
+        "proof": proof,
+      ])
+    } catch { d.close(); throw error }
     return d
   }
   private func rpc(_ method: String, _ params: [String: Any]) throws -> Any {
@@ -697,11 +747,16 @@ public final class HostAudioChannel: @unchecked Sendable {
   private var next = 1
   private init(sock: FramedSocket, max: Int) { self.sock = sock; self.max = max }
 
-  static func attach(path: String, ticket: String, maxFrameBytes: Int) throws -> HostAudioChannel {
+  static func attach(path: String, subscription: String, ticket: String, proof: String, maxFrameBytes: Int) throws -> HostAudioChannel {
     let d = HostAudioChannel(sock: try FramedSocket(path: path), max: maxFrameBytes)
     do {
       let id = "1"
-      try d.sock.sendRequest(id: id, method: "data.attach", params: ["ticket": ticket])
+      try d.sock.sendRequest(id: id, method: "data.attach", params: [
+        "kind": "audio",
+        "subscription": subscription,
+        "ticket": ticket,
+        "proof": proof,
+      ])
       _ = try d.sock.readReply(id: id)
       d.next = 2
     } catch { d.close(); throw error }
@@ -874,6 +929,7 @@ extension MonioHostClient {
     if let r = region {
       params["region"] = ["x": r.x, "y": r.y, "w": r.w, "h": r.h]
     }
+    let key = try requireConnKey(stage: "display.snapshot")
     guard let meta = try call("display.snapshot", params) as? [String: Any],
           let snapshotId = meta["snapshotId"] as? String,
           let ticket = meta["ticket"] as? String else {
@@ -881,7 +937,7 @@ extension MonioHostClient {
     }
     let ch = try HostSnapshotChannel.attach(
       path: sockPath,
-      token: authToken,
+      connKey: key,
       snapshotId: snapshotId,
       ticket: ticket
     )
@@ -896,9 +952,9 @@ public final class HostSnapshotChannel: @unchecked Sendable {
   private var next = 1
   private init(sock: FramedSocket) { self.sock = sock }
 
-  static func attach(path: String, token: String, snapshotId: String, ticket: String) throws -> HostSnapshotChannel {
+  static func attach(path: String, connKey: String, snapshotId: String, ticket: String) throws -> HostSnapshotChannel {
     let d = HostSnapshotChannel(sock: try FramedSocket(path: path))
-    let proof = monioProof(token: token, label: "snapshot", parts: [snapshotId, ticket])
+    let proof = monioProof(token: connKey, label: "snapshot", parts: [snapshotId, ticket])
     do {
       _ = try d.rpc("data.attach", [
         "kind": "snapshot",

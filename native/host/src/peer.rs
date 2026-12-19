@@ -1,11 +1,153 @@
-//! Peer code-signing identity (DEF-auth-1b, macOS only): the connecting process is identified by its
-//! audit token (`LOCAL_PEERTOKEN`, immune to pid reuse) and must satisfy a code-signing requirement
-//! such as `identifier "one.monio.m02probe"` or `anchor apple generic and certificate leaf[subject.OU] = "TEAMID"`.
-//! This is an additional gate on top of the same-uid check and the token handshake; it never grants anything alone.
+//! Peer code-signing identity and kernel-observed peer info.
+//!
+//! On macOS, `LOCAL_PEERTOKEN` reads `peerso->last_pid` at `getsockopt` time — i.e., the **last process to
+//! operate on the peer socket**, not necessarily the process that called `connect`. XNU returns `EINVAL`
+//! when that process no longer exists (treated here as `pid: None`). XNU always assigns a new `p_idversion`
+//! across `exec(2)`, so a post-`exec` image of the same PID carries a different `pid_version`.
+//!
+//! When a `--peer-requirement` is configured on macOS, `inspect_and_authorize` samples `LOCAL_PEERTOKEN`
+//! **once**, builds **one** `SecCode` guest object, runs **two independent `SecCodeCheckValidity` calls**
+//! (operator requirement and closed-set [`PeerAnchor`]) with `kSecCSStrictValidate` (`1 << 4`), and
+//! derives `pid`, `pid_version`, and best-effort `path` from that same token/guest object.
+//!
+//! On Linux (`SO_PEERCRED`) and Windows (`GetNamedPipeClientProcessId`), kernel credentials carry no
+//! `pidversion`; cryptographic binding via per-connection `connKey` proofs closes PID-reuse hijacking.
+//! This gate is additional to the same-UID check and token handshake; it never grants anything alone.
 use crate::transport::Stream;
+
+/// Closed set of host-enforced macOS code-signing anchors (active only when `--peer-requirement` is set).
+/// Never accepts arbitrary free-form requirement text, eliminating parser differentials and tautologies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PeerAnchor {
+    /// `anchor apple generic` (default; satisfies Apple-issued certs including Developer ID / App Store).
+    #[default]
+    AppleGeneric,
+    /// `anchor apple` (Apple-signed platform/system binaries only).
+    Apple,
+    /// `certificate root = H"<40 lowercase hex>"` (pinned root certificate SHA-1 hash).
+    Root([u8; 20]),
+    /// `cdhash H"<40 lowercase hex>"` (pinned code-directory hash).
+    CdHash([u8; 20]),
+    /// `anchor trusted` (depends on user-domain trust settings; requires `--allow-weak-peer-requirement`).
+    Trusted,
+    /// Skip the second anchor check (development/ad-hoc test fixtures only; requires `--allow-weak-peer-requirement`).
+    None,
+}
+
+impl PeerAnchor {
+    /// Parses a closed `--peer-anchor` CLI value. Rejects unknown names and malformed hex digests.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "apple-generic" => Ok(Self::AppleGeneric),
+            "apple" => Ok(Self::Apple),
+            "trusted" => Ok(Self::Trusted),
+            "none" => Ok(Self::None),
+            _ if s.starts_with("root:") => {
+                let hex = &s["root:".len()..];
+                decode_hex20(hex)
+                    .map(Self::Root)
+                    .map_err(|e| format!("invalid root anchor digest: {e}"))
+            }
+            _ if s.starts_with("cdhash:") => {
+                let hex = &s["cdhash:".len()..];
+                decode_hex20(hex)
+                    .map(Self::CdHash)
+                    .map_err(|e| format!("invalid cdhash anchor digest: {e}"))
+            }
+            _ => Err(
+                "expected apple-generic|apple|root:<40 hex>|cdhash:<40 hex>|trusted|none".into(),
+            ),
+        }
+    }
+
+    /// True for anchors that are unsafe without explicit `--allow-weak-peer-requirement`.
+    pub fn is_weak(&self) -> bool {
+        matches!(self, Self::Trusted | Self::None)
+    }
+
+    /// Validates whether this anchor may be used with the given `allow_weak` setting.
+    pub fn validate(&self, allow_weak: bool) -> Result<(), String> {
+        if self.is_weak() && !allow_weak {
+            return Err(format!(
+                "peer anchor `{}` requires --allow-weak-peer-requirement",
+                self.label()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Stable CLI label for diagnostics.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::AppleGeneric => "apple-generic",
+            Self::Apple => "apple",
+            Self::Root(_) => "root:<40 hex>",
+            Self::CdHash(_) => "cdhash:<40 hex>",
+            Self::Trusted => "trusted",
+            Self::None => "none",
+        }
+    }
+
+    /// Host-formatted Security.framework requirement text for the second check, or `None` to skip.
+    pub fn requirement_text(&self) -> Option<String> {
+        match self {
+            Self::AppleGeneric => Some("anchor apple generic".into()),
+            Self::Apple => Some("anchor apple".into()),
+            Self::Root(bytes) => Some(format!("certificate root = H\"{}\"", encode_hex20(bytes))),
+            Self::CdHash(bytes) => Some(format!("cdhash H\"{}\"", encode_hex20(bytes))),
+            Self::Trusted => Some("anchor trusted".into()),
+            Self::None => None,
+        }
+    }
+}
+
+fn decode_hex20(s: &str) -> Result<[u8; 20], String> {
+    if s.len() != 40 {
+        return Err("must be exactly 40 hex characters".into());
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 20];
+    for i in 0..20 {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err("contains non-hex character".into()),
+    }
+}
+
+fn encode_hex20(bytes: &[u8; 20]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// True when an operator requirement looks like `anchor apple generic` + `identifier` with no team,
+/// leaf, root, or cdhash pin (any Apple-issued signing certificate can satisfy it).
+pub fn is_unpinned_apple_generic_requirement(requirement: &str, anchor: &PeerAnchor) -> bool {
+    let lower = requirement.to_ascii_lowercase();
+    let has_generic =
+        matches!(anchor, PeerAnchor::AppleGeneric) || lower.contains("anchor apple generic");
+    let has_pin = matches!(
+        anchor,
+        PeerAnchor::Apple | PeerAnchor::Root(_) | PeerAnchor::CdHash(_)
+    ) || lower.contains("subject.ou")
+        || lower.contains("certificate leaf")
+        || lower.contains("certificate root")
+        || lower.contains("cdhash")
+        || lower.contains("1.2.840.113635.100.6.2.6");
+    has_generic && lower.contains("identifier") && !has_pin
+}
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use super::{PeerAnchor, PeerInfo};
     use std::ffi::{CString, c_void};
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
@@ -15,6 +157,19 @@ mod mac {
     const LOCAL_PEERTOKEN: libc::c_int = 0x006;
     const SOL_LOCAL: libc::c_int = 0;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    /// macOS SDK `SecStaticCode.h:181`: `kSecCSStrictValidate = 1 << 4`.
+    const K_SEC_CS_STRICT_VALIDATE: u32 = 1 << 4;
+
+    /// `audit_token_t` (8 x u32), passed by value to `libbsm` accessors.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AuditToken([u32; 8]);
+
+    #[link(name = "bsm")]
+    unsafe extern "C" {
+        fn audit_token_to_pid(atoken: AuditToken) -> libc::pid_t;
+        fn audit_token_to_pidversion(atoken: AuditToken) -> libc::c_int;
+    }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -70,8 +225,8 @@ mod mac {
         }
     }
 
-    /// The peer's code object from its audit token (bound to pid AND pid version, so it fails after an exec).
-    unsafe fn guest_of(s: &UnixStream) -> Option<(Cf, [u32; 8])> {
+    /// Reads `LOCAL_PEERTOKEN` once. Returns `None` on any error (including `EINVAL` when the peer exited).
+    fn read_audit_token(s: &UnixStream) -> Option<([u8; 32], AuditToken, i32, i32)> {
         let mut tok = [0u8; 32]; // audit_token_t: 8 x u32
         let mut len = tok.len() as libc::socklen_t;
         if unsafe {
@@ -87,6 +242,21 @@ mod mac {
         {
             return None;
         }
+        let mut words = [0u32; 8];
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = u32::from_ne_bytes(tok[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        let atoken = AuditToken(words);
+        let pid = unsafe { audit_token_to_pid(atoken) };
+        if pid <= 0 {
+            return None;
+        }
+        let pid_version = unsafe { audit_token_to_pidversion(atoken) };
+        Some((tok, atoken, pid, pid_version))
+    }
+
+    /// Builds a `SecCode` guest object from a previously sampled 32-byte audit token.
+    fn guest_from_token(tok: &[u8; 32]) -> Option<Cf> {
         let data = Cf(unsafe { CFDataCreate(std::ptr::null(), tok.as_ptr(), tok.len() as isize) });
         if data.0.is_null() {
             return None;
@@ -111,11 +281,46 @@ mod mac {
         {
             return None;
         }
-        let mut words = [0u32; 8];
-        for (i, w) in words.iter_mut().enumerate() {
-            *w = u32::from_ne_bytes(tok[i * 4..i * 4 + 4].try_into().unwrap());
+        Some(Cf(guest))
+    }
+
+    fn path_of_guest(guest: &Cf) -> Option<String> {
+        unsafe {
+            let mut url: CFTypeRef = std::ptr::null();
+            if SecCodeCopyPath(guest.0, 0, &mut url) != 0 || url.is_null() {
+                return None;
+            }
+            let url = Cf(url);
+            let mut buf = vec![0u8; 4096];
+            if CFURLGetFileSystemRepresentation(url.0, 1, buf.as_mut_ptr(), buf.len() as isize) == 0
+            {
+                return None;
+            }
+            let n = buf.iter().position(|b| *b == 0)?;
+            Some(String::from_utf8_lossy(&buf[..n]).into_owned())
         }
-        Some((Cf(guest), words))
+    }
+
+    fn check_guest(guest: &Cf, requirement: &str) -> bool {
+        let Ok(text) = CString::new(requirement) else {
+            return false;
+        };
+        unsafe {
+            let req_str = Cf(CFStringCreateWithCString(
+                std::ptr::null(),
+                text.as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            ));
+            if req_str.0.is_null() {
+                return false;
+            }
+            let mut req: CFTypeRef = std::ptr::null();
+            if SecRequirementCreateWithString(req_str.0, 0, &mut req) != 0 || req.is_null() {
+                return false;
+            }
+            let req = Cf(req);
+            SecCodeCheckValidity(guest.0, K_SEC_CS_STRICT_VALIDATE, req.0) == 0
+        }
     }
 
     /// Is `requirement` valid requirement-language text? (Syntax only; says nothing about who can satisfy it.)
@@ -139,98 +344,95 @@ mod mac {
         }
     }
 
-    /// (pid, executable path) of the peer, resolved from its audit token. After an `exec` the token no
-    /// longer matches a live code object, so this returns None rather than the new program's path.
-    pub fn peer_identity(s: &UnixStream) -> Option<(i32, String)> {
-        unsafe {
-            let (guest, words) = guest_of(s)?;
-            let mut url: CFTypeRef = std::ptr::null();
-            if SecCodeCopyPath(guest.0, 0, &mut url) != 0 || url.is_null() {
-                return None;
-            }
-            let url = Cf(url);
-            let mut buf = vec![0u8; 4096];
-            if CFURLGetFileSystemRepresentation(url.0, 1, buf.as_mut_ptr(), buf.len() as isize) == 0
-            {
-                return None;
-            }
-            let n = buf.iter().position(|b| *b == 0)?;
-            Some((
-                words[5] as i32,
-                String::from_utf8_lossy(&buf[..n]).into_owned(),
-            ))
-        }
+    /// Single-sample peer info: `pid` and `pid_version` survive even if `SecCodeCopyGuestWithAttributes`
+    /// or `SecCodeCopyPath` fails.
+    pub fn peer_identity(s: &UnixStream) -> PeerInfo {
+        let Some((tok, _atoken, pid, pid_version)) = read_audit_token(s) else {
+            return PeerInfo::default();
+        };
+        let path = guest_from_token(&tok).and_then(|g| path_of_guest(&g));
+        PeerInfo::new(Some(pid), path, Some(pid_version))
     }
 
-    /// True only if the peer's code satisfies `requirement`. Any failure (no token, bad requirement
-    /// text, unsigned peer, invalid signature) is a denial.
-    pub fn peer_satisfies(s: &UnixStream, requirement: &str) -> bool {
-        unsafe {
-            let Ok(text) = CString::new(requirement) else {
-                return false;
-            };
-            let req_str = Cf(CFStringCreateWithCString(
-                std::ptr::null(),
-                text.as_ptr(),
-                K_CF_STRING_ENCODING_UTF8,
-            ));
-            if req_str.0.is_null() {
-                return false;
-            }
-            let mut req: CFTypeRef = std::ptr::null();
-            if SecRequirementCreateWithString(req_str.0, 0, &mut req) != 0 || req.is_null() {
-                return false;
-            }
-            let req = Cf(req);
-            let Some((guest, _)) = guest_of(s) else {
-                return false;
-            };
-            SecCodeCheckValidity(guest.0, 0, req.0) == 0
+    /// Single-sample authorization and identity lookup (A3): reads `LOCAL_PEERTOKEN` once, constructs
+    /// one `SecCode` guest object, checks both `requirement` and `anchor` against that same object with
+    /// `kSecCSStrictValidate`, and derives `pid`, `pid_version`, and best-effort `path` from it.
+    pub fn inspect_and_authorize(
+        s: &UnixStream,
+        requirement: &str,
+        anchor: &PeerAnchor,
+    ) -> Option<PeerInfo> {
+        let (tok, _atoken, pid, pid_version) = read_audit_token(s)?;
+        let guest = guest_from_token(&tok)?;
+        if !check_guest(&guest, requirement) {
+            return None;
         }
+        if let Some(anchor_req) = anchor.requirement_text()
+            && !check_guest(&guest, &anchor_req)
+        {
+            return None;
+        }
+        let path = path_of_guest(&guest);
+        Some(PeerInfo::new(Some(pid), path, Some(pid_version)))
     }
 }
 
 /// Is a peer-identity requirement supported on this platform?
 pub const SUPPORTED: bool = cfg!(target_os = "macos");
 
-/// Startup check for a `--peer-requirement`: it must parse, and (unless `allow_weak`) it must be anchored.
-/// An unanchored requirement such as `identifier "x"` is satisfied by any same-user process that ad-hoc signs
-/// itself with that identifier, so it protects nothing; `allow_weak` exists for development and tests only.
-pub fn validate_requirement(requirement: &str, allow_weak: bool) -> Result<(), String> {
+/// Startup check for a `--peer-requirement` paired with a closed [`PeerAnchor`].
+/// Never parses requirement text in Rust — syntax is verified via `SecRequirementCreateWithString`,
+/// and anchor strength is enforced by a second independent `SecCodeCheckValidity` call at accept time.
+pub fn validate_requirement_with_anchor(
+    requirement: &str,
+    anchor: &PeerAnchor,
+    allow_weak: bool,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         if !mac::requirement_parses(requirement) {
             return Err("the requirement does not parse".into());
         }
-        if !allow_weak && !requirement.contains("anchor") {
-            return Err(
-                "the requirement has no `anchor` clause, so any process can sign itself to satisfy it; \
-                 use e.g. `anchor apple generic and identifier \"...\" and certificate leaf[subject.OU] = \"TEAMID\"` \
-                 or pass --allow-weak-peer-requirement for development"
-                    .into(),
-            );
-        }
+        anchor.validate(allow_weak)?;
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (requirement, allow_weak);
+        let _ = (requirement, anchor, allow_weak);
         Err("peer requirements are macOS only".into())
     }
 }
 
-/// `None` requirement: no extra gate. Some(r): the peer must satisfy `r`; unsupported platforms deny.
-pub fn peer_allowed(s: &Stream, requirement: Option<&str>) -> bool {
+/// Backwards-compatible wrapper using the default [`PeerAnchor::AppleGeneric`] anchor.
+pub fn validate_requirement(requirement: &str, allow_weak: bool) -> Result<(), String> {
+    validate_requirement_with_anchor(requirement, &PeerAnchor::AppleGeneric, allow_weak)
+}
+
+/// Unified accept-time check (A3): when `requirement` is `None`, returns `Some(peer_info(s))` with
+/// no code-signing gate (preserving ad-hoc clients when `--peer-requirement` is unset — A4).
+/// When `requirement` is `Some(req)`, samples the peer token **once**, enforces both `req` and
+/// `anchor` on the same guest code object, and returns `None` on any failure or unsupported OS.
+pub fn inspect_and_authorize(
+    s: &Stream,
+    requirement: Option<&str>,
+    anchor: &PeerAnchor,
+) -> Option<PeerInfo> {
     match requirement {
-        None => true,
+        None => Some(peer_info(s)),
         #[cfg(target_os = "macos")]
-        Some(r) => mac::peer_satisfies(s, r),
+        Some(r) => mac::inspect_and_authorize(s, r, anchor),
         #[cfg(not(target_os = "macos"))]
         Some(_) => {
-            let _ = s;
-            false
+            let _ = (s, anchor);
+            None
         }
     }
+}
+
+/// `None` requirement: no extra gate. `Some(r)`: the peer must satisfy `r` and `PeerAnchor::AppleGeneric`;
+/// unsupported platforms deny.
+pub fn peer_allowed(s: &Stream, requirement: Option<&str>) -> bool {
+    inspect_and_authorize(s, requirement, &PeerAnchor::AppleGeneric).is_some()
 }
 
 #[cfg(windows)]
@@ -288,44 +490,46 @@ mod win {
 }
 
 /// Who is on the other end of a connection, as seen by the kernel (not self-declared).
-/// `pid` comes from `LOCAL_PEERTOKEN` (macOS) or `GetNamedPipeClientProcessId` (Windows) and `path`
-/// from `SecCodeCopyPath` / `QueryFullProcessImageNameW`, read when the connection was accepted.
-/// Informational (shown to the user, used to key rate limits and bind data-channel tickets); the
-/// signing-identity gate is `peer_allowed`.
-#[derive(Clone, Debug, Default)]
+/// `pid` comes from `LOCAL_PEERTOKEN` (macOS — last process to operate on the peer socket),
+/// `SO_PEERCRED` (Linux), or `GetNamedPipeClientProcessId` (Windows). `path` is best-effort
+/// and its failure never discards `pid` or `pid_version`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PeerInfo {
     pub pid: Option<i32>,
     pub path: Option<String>,
+    /// macOS `audit_token_t` pidversion (changes on `exec(2)` and PID reuse).
+    /// `None` on platforms without a kernel pidversion in socket credentials.
+    pub pid_version: Option<i32>,
 }
 
+impl PeerInfo {
+    /// Public constructor (required because integration tests live in separate crates — N5).
+    pub fn new(pid: Option<i32>, path: Option<String>, pid_version: Option<i32>) -> Self {
+        Self {
+            pid,
+            path,
+            pid_version,
+        }
+    }
+}
+
+/// Kernel-observed peer identity sampled at the current moment.
 pub fn peer_info(s: &Stream) -> PeerInfo {
     #[cfg(target_os = "macos")]
     {
-        // Resolved from the audit token, not from a pid looked up later: an exec after connect yields None.
-        match mac::peer_identity(s) {
-            Some((pid, path)) => PeerInfo {
-                pid: Some(pid),
-                path: Some(path),
-            },
-            None => PeerInfo::default(),
-        }
+        mac::peer_identity(s)
     }
     #[cfg(target_os = "linux")]
     {
         linux::peer_identity(s)
-            .map(|(pid, path)| PeerInfo {
-                pid: Some(pid),
-                path: Some(path),
-            })
+            .map(|(pid, path)| PeerInfo::new(Some(pid), path, None))
             .unwrap_or_default()
     }
     #[cfg(windows)]
     {
         match win::peer_identity(s) {
-            Some((pid, path)) => PeerInfo {
-                pid: Some(pid),
-                path,
-            },
+            Some((pid, path)) => PeerInfo::new(Some(pid), path, None),
             None => PeerInfo::default(),
         }
     }
@@ -341,11 +545,10 @@ mod linux {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
 
-    /// Kernel-observed peer: pid from `SO_PEERCRED` (fixed when the peer connected), executable from
-    /// `/proc/<pid>/exe`. If the pid does not resolve (exited, or an exec race that makes `exe` unreadable)
-    /// the answer is `None` and the policy falls back to the self-declared label. Informational only: the
-    /// same-uid check and token handshake remain the gates (a pid can be reused after the peer exits).
-    pub fn peer_identity(s: &UnixStream) -> Option<(i32, String)> {
+    /// Kernel-observed peer: pid from `SO_PEERCRED` (fixed when the peer connected); executable path
+    /// from `/proc/<pid>/exe` is strictly best-effort and never discards `pid`.
+    /// Note: Linux `SO_PEERCRED` carries no `pidversion`; cryptographic `connKey` proofs close PID-reuse hijacking.
+    pub fn peer_identity(s: &UnixStream) -> Option<(i32, Option<String>)> {
         let mut c: libc::ucred = unsafe { std::mem::zeroed() };
         let mut l = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         let ok = unsafe {
@@ -360,7 +563,114 @@ mod linux {
         if !ok || c.pid <= 0 {
             return None;
         }
-        let exe = std::fs::read_link(format!("/proc/{}/exe", c.pid)).ok()?;
-        Some((c.pid, exe.to_string_lossy().into_owned()))
+        let exe = std::fs::read_link(format!("/proc/{}/exe", c.pid))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        Some((c.pid, exe))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_anchor_closed_set_parses_and_validates() {
+        assert_eq!(
+            PeerAnchor::parse("apple-generic").unwrap(),
+            PeerAnchor::AppleGeneric
+        );
+        assert_eq!(
+            PeerAnchor::AppleGeneric.requirement_text().as_deref(),
+            Some("anchor apple generic")
+        );
+        assert!(PeerAnchor::AppleGeneric.validate(false).is_ok());
+
+        assert_eq!(PeerAnchor::parse("apple").unwrap(), PeerAnchor::Apple);
+        assert_eq!(
+            PeerAnchor::Apple.requirement_text().as_deref(),
+            Some("anchor apple")
+        );
+        assert!(PeerAnchor::Apple.validate(false).is_ok());
+
+        let hex = "0123456789ABCDEF0123456789abcdef01234567";
+        let root = PeerAnchor::parse(&format!("root:{hex}")).unwrap();
+        assert_eq!(
+            root.requirement_text().as_deref(),
+            Some("certificate root = H\"0123456789abcdef0123456789abcdef01234567\"")
+        );
+        assert!(root.validate(false).is_ok());
+
+        let cd = PeerAnchor::parse(&format!("cdhash:{hex}")).unwrap();
+        assert_eq!(
+            cd.requirement_text().as_deref(),
+            Some("cdhash H\"0123456789abcdef0123456789abcdef01234567\"")
+        );
+        assert!(cd.validate(false).is_ok());
+
+        let trusted = PeerAnchor::parse("trusted").unwrap();
+        assert!(trusted.is_weak());
+        assert!(trusted.validate(false).is_err());
+        assert!(trusted.validate(true).is_ok());
+        assert_eq!(
+            trusted.requirement_text().as_deref(),
+            Some("anchor trusted")
+        );
+
+        let none = PeerAnchor::parse("none").unwrap();
+        assert!(none.is_weak());
+        assert!(none.validate(false).is_err());
+        assert!(none.validate(true).is_ok());
+        assert_eq!(none.requirement_text(), None);
+
+        for bad in [
+            "",
+            "always",
+            "(anchor trusted)",
+            "anchor apple generic",
+            "identifier \"x\"",
+            "root:0123",
+            "root:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "cdhash:0123456789abcdef0123456789abcdef012345678",
+        ] {
+            assert!(PeerAnchor::parse(bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn unpinned_apple_generic_warning_detection() {
+        assert!(is_unpinned_apple_generic_requirement(
+            "identifier \"one.monio.demo\"",
+            &PeerAnchor::AppleGeneric
+        ));
+        assert!(is_unpinned_apple_generic_requirement(
+            "anchor apple generic and identifier \"one.monio.demo\"",
+            &PeerAnchor::AppleGeneric
+        ));
+        assert!(!is_unpinned_apple_generic_requirement(
+            "identifier \"one.monio.demo\" and certificate leaf[subject.OU] = \"ABCDE12345\"",
+            &PeerAnchor::AppleGeneric
+        ));
+        assert!(!is_unpinned_apple_generic_requirement(
+            "identifier \"one.monio.demo\"",
+            &PeerAnchor::Apple
+        ));
+        let root = PeerAnchor::parse("root:0123456789abcdef0123456789abcdef01234567").unwrap();
+        assert!(!is_unpinned_apple_generic_requirement(
+            "identifier \"one.monio.demo\"",
+            &root
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_peer_info_populates_pid_and_pid_version_from_socketpair() {
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let _ = std::io::Write::write_all(&mut (&a), b"x");
+        let mut buf = [0u8; 1];
+        let _ = std::io::Read::read_exact(&mut (&b), &mut buf);
+        let info = super::peer_info(&b);
+        assert_eq!(info.pid, Some(std::process::id() as i32));
+        assert!(info.pid_version.is_some());
     }
 }
