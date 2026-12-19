@@ -56,7 +56,7 @@ final class Approver: NSObject, NSWindowDelegate {
     case .session(_, let caps):
       h = 230 + 30 * CGFloat(caps.count)
     case .target:
-      h = 290
+      h = 330
     }
     window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: w, height: h),
@@ -105,15 +105,21 @@ final class Approver: NSObject, NSWindowDelegate {
         y -= 30
       }
     case .target(let req):
-      let (headline, details) = describeTargetSubject(req)
+      let (action, headline, details) = describeTargetSubject(req)
+      let actionLabel = NSTextField(labelWithString: action)
+      actionLabel.font = .systemFont(ofSize: 16, weight: .bold)
+      actionLabel.frame = NSRect(x: 24, y: h - 42, width: w - 48, height: 24)
+      root.addSubview(actionLabel)
+
       let head = NSTextField(wrappingLabelWithString: headline)
-      head.font = .systemFont(ofSize: 16, weight: .semibold)
-      head.frame = NSRect(x: 24, y: h - 62, width: w - 48, height: 40)
+      head.font = .systemFont(ofSize: 13, weight: .medium)
+      head.textColor = .secondaryLabelColor
+      head.frame = NSRect(x: 24, y: h - 68, width: w - 48, height: 22)
       root.addSubview(head)
 
       let detailLabel = NSTextField(wrappingLabelWithString: details)
       detailLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-      detailLabel.frame = NSRect(x: 24, y: h - 154, width: w - 48, height: 84)
+      detailLabel.frame = NSRect(x: 24, y: h - 184, width: w - 48, height: 108)
       root.addSubview(detailLabel)
 
       let peerPidStr = req.peerPid.map(String.init) ?? "?"
@@ -121,16 +127,16 @@ final class Approver: NSObject, NSWindowDelegate {
         req.peerPath.isEmpty
         ? GuideText.t("The program asking could not be identified.", "无法确认发起请求的程序。")
         : GuideText.t(
-          "Program: \(req.peerPath) (pid \(peerPidStr)).",
-          "程序：\(req.peerPath)（pid \(peerPidStr)）。")
+          "Program: \(elideMiddle(req.peerPath, maxChars: 70)) (pid \(peerPidStr)).",
+          "程序：\(elideMiddle(req.peerPath, maxChars: 70))（pid \(peerPidStr)）。")
       let hint = NSTextField(
         wrappingLabelWithString: who + "\n"
           + GuideText.t(
-            "Details above were resolved by the host. The client name is self-declared and unverified.",
-            "上面的目标信息由宿主解析。客户端名称由该程序自行填写，未经验证。"))
+            "Details above were resolved by the host. The requester name is self-declared and unverified.",
+            "上面的目标信息由宿主解析。请求方名称由该程序自行填写，未经验证。"))
       hint.font = .systemFont(ofSize: 12)
       hint.textColor = .secondaryLabelColor
-      hint.frame = NSRect(x: 24, y: h - 220, width: w - 48, height: 58)
+      hint.frame = NSRect(x: 24, y: h - 254, width: w - 48, height: 62)
       root.addSubview(hint)
     }
 
