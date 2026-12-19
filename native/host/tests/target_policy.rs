@@ -277,6 +277,13 @@ python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(json.dumps({{
     );
     assert!(validate_approver_path(&ok_script).is_ok());
 
+    let prov = MutableWindowProvider::new(vec![
+        make_source("w0", 1, "App0", "T0", 1),
+        make_source("w1", 1, "App1", "T1", 1),
+        make_source("w2", 1, "App2", "T2", 1),
+        make_source("w3", 1, "App3", "T3", 1),
+        make_source("w4", 1, "App4", "T4", 1),
+    ]);
     let h = start_host(
         &dir.join("h-ok"),
         Approve::None,
@@ -288,19 +295,27 @@ python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(json.dumps({{
             Duration::from_secs(30),
             4,
         )),
-        SyntheticProvider::lab(Duration::from_millis(5)),
+        Arc::new(prov),
         DesktopBackends::default(),
     );
     let mut c = Client::connect(&dir.join("h-ok/rt"), "cmd-client").unwrap();
     c.open_session_with(&["metadata.list", "target.select"])
         .unwrap();
     let list = c.call("targets.list", json!({})).unwrap();
-    let t0 = list["targets"][0]["target"].as_str().unwrap();
-    // 4 allowed calls succeed within 1 min; 5th hits per-session rate cap without spawning script.
-    for _ in 0..4 {
-        assert!(c.call("targets.pick", json!({ "target": t0 })).is_ok());
+    let ts: Vec<String> = list["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["target"].as_str().unwrap().to_string())
+        .collect();
+    // 4 distinct targets allowed within 1 min; re-picking an already approved target skips
+    // re-prompting (P3-9); 5th distinct target hits per-session rate cap without spawning script.
+    for t in &ts[..4] {
+        assert!(c.call("targets.pick", json!({ "target": t })).is_ok());
     }
-    let e5 = refused(c.call("targets.pick", json!({ "target": t0 })));
+    assert!(c.call("targets.pick", json!({ "target": ts[0] })).is_ok());
+    assert_eq!(std::fs::read_to_string(&count).unwrap().trim(), "4");
+    let e5 = refused(c.call("targets.pick", json!({ "target": ts[4] })));
     assert_eq!(e5.code, ErrorCode::ConsentNeeded);
     assert_eq!(std::fs::read_to_string(&count).unwrap().trim(), "4");
     let req_json: Value = serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
@@ -544,10 +559,20 @@ fn toctou_window_incarnation_and_geometry_revision_semantics() {
     // Geometry revision changed during prompt -> still succeeds!
     assert!(c.call("targets.pick", json!({ "target": t0 })).is_ok());
 
-    // Incarnation changed during prompt -> refused with StaleTarget!
-    bump_inc.store(true, Ordering::SeqCst);
-    let e = refused(c.call("targets.pick", json!({ "target": t0 })));
-    assert_eq!(e.code, ErrorCode::StaleTarget);
+    // Simulate a new incarnation (different TargetRef since Hub keys refs by incarnation) and
+    // verify changing incarnation during prompt refuses with StaleTarget!
+    let t0_b = {
+        let mut c2 = Client::connect(&dir.join("rt"), "toctou-c2").unwrap();
+        c2.open_session_with(&["metadata.list", "target.select"])
+            .unwrap();
+        let list2 = c2.call("targets.list", json!({})).unwrap();
+        let t_ref = list2["targets"][0]["target"].as_str().unwrap().to_string();
+        bump_inc.store(true, Ordering::SeqCst);
+        let e = refused(c2.call("targets.pick", json!({ "target": t_ref })));
+        assert_eq!(e.code, ErrorCode::StaleTarget);
+        t_ref
+    };
+    let _ = t0_b;
 
     drop(c);
     h.shutdown();
@@ -668,6 +693,10 @@ fn dialog_hides_overlays_suspends_rpcs_and_serializes_session_and_target() {
             monio_native_core::window::SyntheticWindowManage::with_windows(sw),
         ));
     }
+    #[cfg(feature = "input-inject")]
+    {
+        desktop.input_hook = Some(monio_native_host::input_hook::InputHookConfig::default());
+    }
     #[cfg(feature = "menu")]
     {
         desktop.menu = Some(Arc::new(monio_native_core::menu::SyntheticMenu::lab()));
@@ -681,6 +710,8 @@ fn dialog_hides_overlays_suspends_rpcs_and_serializes_session_and_target() {
     caps.push("screen.annotate");
     #[cfg(feature = "input-control")]
     caps.push("input.control");
+    #[cfg(feature = "input-inject")]
+    caps.push("input.inject");
     #[cfg(feature = "window")]
     caps.push("window.manage");
     #[cfg(feature = "menu")]
@@ -725,8 +756,8 @@ fn dialog_hides_overlays_suspends_rpcs_and_serializes_session_and_target() {
         assert_eq!(shown["visible"], true);
     }
     #[cfg(feature = "annotation")]
-    {
-        c_overlay
+    let drawn_ann_id = {
+        let drawn = c_overlay
             .call(
                 "annotation.draw",
                 json!({
@@ -735,7 +766,8 @@ fn dialog_hides_overlays_suspends_rpcs_and_serializes_session_and_target() {
                 }),
             )
             .unwrap();
-    }
+        drawn["annotationId"].as_str().unwrap().to_string()
+    };
 
     // Trigger target prompt on background thread.
     let asker = std::thread::spawn(move || c_ask.call("targets.pick", json!({ "target": t0 })));
@@ -769,6 +801,13 @@ fn dialog_hides_overlays_suspends_rpcs_and_serializes_session_and_target() {
             "input.act",
             json!({ "op": "click", "target": "fake", "x": 10, "y": 10 }),
         ));
+        assert_eq!(e.code, ErrorCode::Busy);
+        assert_eq!(e.reason.as_deref(), Some("consentDialogActive"));
+        assert!(e.retryable);
+    }
+    #[cfg(feature = "input-inject")]
+    {
+        let e = refused(c_overlay.call("inputinject.send", json!({})));
         assert_eq!(e.code, ErrorCode::Busy);
         assert_eq!(e.reason.as_deref(), Some("consentDialogActive"));
         assert!(e.retryable);
@@ -820,6 +859,17 @@ fn dialog_hides_overlays_suspends_rpcs_and_serializes_session_and_target() {
         assert_eq!(
             st["visible"], false,
             "cursor must have been hidden when dialog opened"
+        );
+    }
+    // P3-11(b): assert annotations were explicitly cleared by force_hide_all() when dialog opened.
+    #[cfg(feature = "annotation")]
+    {
+        let rem = c_overlay
+            .call("annotation.remove", json!({ "annotationId": drawn_ann_id }))
+            .unwrap();
+        assert_eq!(
+            rem["removed"], false,
+            "annotation must have been cleared when dialog opened"
         );
     }
 
@@ -1054,6 +1104,296 @@ fn toctou_focus_and_kill_pid_fail_closed_when_process_exits() {
     );
     drop(c);
     h.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "window")]
+#[test]
+fn toctou_kill_app_pid_fails_closed_when_process_exits() {
+    let dir = scratch("toctou-kill");
+    let child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    let child_cell = Arc::new(Mutex::new(Some(child)));
+    let child_cb = child_cell.clone();
+    let pol: TargetPolicy = Arc::new(move |req| {
+        if let TargetApprovalSubject::AppKill {
+            pid: got_pid,
+            exe_path,
+            ..
+        } = &req.subject
+        {
+            assert_eq!(*got_pid, Some(pid));
+            assert!(exe_path.is_some_and(|e| e.ends_with("/sleep")));
+            if let Some(mut c) = child_cb.lock().unwrap().take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return true;
+        }
+        false
+    });
+    let synth_win = Arc::new(monio_native_core::window::SyntheticWindows::lab());
+    let desktop = DesktopBackends {
+        windows: Some(synth_win.clone()),
+        window_manage: Some(Arc::new(
+            monio_native_core::window::SyntheticWindowManage::with_windows(synth_win),
+        )),
+        ..Default::default()
+    };
+    let h = start_host(
+        &dir,
+        Approve::None,
+        &["window.manage"],
+        None,
+        Some(pol),
+        SyntheticProvider::lab(Duration::from_millis(5)),
+        desktop,
+    );
+    let mut c = Client::connect(&dir.join("rt"), "kill-c").unwrap();
+    c.open_session_with(&["window.manage"]).unwrap();
+    let e = refused(c.call("window.manage", json!({ "op": "killApp", "pid": pid })));
+    assert_eq!(e.code, ErrorCode::NotFound);
+    drop(c);
+    h.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "window")]
+#[test]
+fn launch_app_prompt_keeps_full_path_and_omits_unverified_bundle_id() {
+    let dir = scratch("launch-p22");
+    // Build a > 120-char path ending in RealCustom.app.
+    let deep = dir
+        .join("segment-one-twenty-chars")
+        .join("segment-two-twenty-chars")
+        .join("segment-three-twenty-chars")
+        .join("segment-four-twenty-chars")
+        .join("RealCustom.app");
+    std::fs::create_dir_all(&deep).unwrap();
+    let canon = std::fs::canonicalize(&deep).unwrap();
+    let canon_str = canon.to_string_lossy().into_owned();
+    assert!(canon_str.len() > 100);
+
+    let seen = Arc::new(Mutex::new(None::<(String, Option<String>, String)>));
+    let seen_cb = seen.clone();
+    let pol: TargetPolicy = Arc::new(move |req| {
+        if let TargetApprovalSubject::AppLaunch {
+            app_name,
+            bundle_id,
+            resolved_app_path,
+        } = &req.subject
+        {
+            *seen_cb.lock().unwrap() = Some((
+                app_name.to_string(),
+                bundle_id.map(String::from),
+                resolved_app_path.to_string(),
+            ));
+        }
+        false
+    });
+    let synth_win = Arc::new(monio_native_core::window::SyntheticWindows::lab());
+    let desktop = DesktopBackends {
+        windows: Some(synth_win.clone()),
+        window_manage: Some(Arc::new(
+            monio_native_core::window::SyntheticWindowManage::with_windows(synth_win),
+        )),
+        ..Default::default()
+    };
+    let h = start_host(
+        &dir,
+        Approve::None,
+        &["window.manage"],
+        None,
+        Some(pol),
+        SyntheticProvider::lab(Duration::from_millis(5)),
+        desktop,
+    );
+    let mut c = Client::connect(&dir.join("rt"), "launch-p22").unwrap();
+    c.open_session_with(&["window.manage"]).unwrap();
+    let e = refused(c.call(
+        "window.manage",
+        json!({
+            "op": "launchApp",
+            "appPath": deep.to_string_lossy(),
+            "bundleId": "com.apple.Safari"
+        }),
+    ));
+    assert_eq!(e.code, ErrorCode::ConsentNeeded);
+    let (app_name, bid, path) = seen.lock().unwrap().clone().expect("policy called");
+    assert_eq!(app_name, "RealCustom.app");
+    assert_eq!(
+        path, canon_str,
+        "full canonical path must not be truncated at 80 chars"
+    );
+    assert_eq!(bid, None, "unverified caller bundleId must NOT be shown");
+    drop(c);
+    h.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cooldown_and_rate_cap_refusals_do_not_arm_gate_or_clear_overlays() {
+    let dir = scratch("p21");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = calls.clone();
+    let pol: TargetPolicy = Arc::new(move |_| {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        false
+    });
+    #[allow(unused_mut)]
+    let mut desktop = DesktopBackends::default();
+    #[cfg(feature = "cursor")]
+    {
+        desktop.cursor = Some(Arc::new(monio_native_core::cursor::SyntheticCursor::new()));
+    }
+    #[cfg(feature = "annotation")]
+    {
+        desktop.annotation = Some(Arc::new(
+            monio_native_core::annotation::SyntheticAnnotation::new(),
+        ));
+    }
+    #[allow(unused_mut)]
+    let mut caps = vec!["metadata.list", "target.select"];
+    #[cfg(feature = "cursor")]
+    caps.push("cursor.control");
+    #[cfg(feature = "annotation")]
+    caps.push("screen.annotate");
+
+    let h = start_host(
+        &dir,
+        Approve::None,
+        &caps,
+        None,
+        Some(pol),
+        SyntheticProvider::lab(Duration::from_millis(5)),
+        desktop,
+    );
+    let rt = dir.join("rt");
+    let mut c_spam = Client::connect(&rt, "spam").unwrap();
+    c_spam
+        .open_session_with(&["metadata.list", "target.select"])
+        .unwrap();
+    let list = c_spam.call("targets.list", json!({})).unwrap();
+    let t0 = list["targets"][0]["target"].as_str().unwrap().to_string();
+
+    // First denial starts 30 s target cooldown.
+    assert_eq!(
+        refused(c_spam.call("targets.pick", json!({ "target": t0 }))).code,
+        ErrorCode::ConsentNeeded
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    std::thread::sleep(Duration::from_millis(1650));
+
+    // Place live overlays from a second session.
+    let mut c_ok = Client::connect(&rt, "ok").unwrap();
+    c_ok.open_session_with(&caps).unwrap();
+    #[cfg(feature = "cursor")]
+    assert_eq!(
+        c_ok.call("cursor.show", json!({ "x": 10, "y": 10 }))
+            .unwrap()["visible"],
+        true
+    );
+    #[cfg(feature = "annotation")]
+    let ann_id = c_ok
+        .call(
+            "annotation.draw",
+            json!({
+                "shape": "rectangle",
+                "geometry": { "x": 0.0, "y": 0.0, "w": 0.5, "h": 0.5 }
+            }),
+        )
+        .unwrap()["annotationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Repeated cooldown-refused requests MUST NOT arm DialogGate, suspend cursor.state, or wipe annotations!
+    for _ in 0..5 {
+        let e = refused(c_spam.call("targets.pick", json!({ "target": t0 })));
+        assert_eq!(e.code, ErrorCode::ConsentNeeded);
+        assert_ne!(e.reason.as_deref(), Some("consentDialogActive"));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    #[cfg(feature = "cursor")]
+    {
+        let st = c_ok.call("cursor.state", json!({})).unwrap();
+        assert_eq!(st["visible"], true, "cooldown refusal must not hide cursor");
+    }
+    #[cfg(feature = "annotation")]
+    {
+        let rem = c_ok
+            .call("annotation.remove", json!({ "annotationId": ann_id }))
+            .unwrap();
+        assert_eq!(
+            rem["removed"], true,
+            "cooldown refusal must leave existing annotation intact"
+        );
+    }
+
+    drop(c_spam);
+    drop(c_ok);
+    h.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn timeout_starts_target_cooldown_and_drain_timeout_fails_closed() {
+    let dir = scratch("timeout");
+    let count = dir.join("cnt");
+    std::fs::write(&count, "0").unwrap();
+    let slow = write_script(
+        &dir,
+        "slow.sh",
+        &format!(
+            "n=$(cat \"{}\")\necho $((n + 1)) > \"{}\"\nsleep 10\n",
+            count.display(),
+            count.display()
+        ),
+    );
+    let h = start_host(
+        &dir,
+        Approve::None,
+        &[],
+        None,
+        Some(target_command_policy_with(
+            slow,
+            Duration::from_millis(250),
+            Duration::from_secs(30),
+            4,
+        )),
+        SyntheticProvider::lab(Duration::from_millis(5)),
+        DesktopBackends::default(),
+    );
+    let mut c = Client::connect(&dir.join("rt"), "to-c").unwrap();
+    c.open_session_with(&["metadata.list", "target.select"])
+        .unwrap();
+    let list = c.call("targets.list", json!({})).unwrap();
+    let t0 = list["targets"][0]["target"].as_str().unwrap();
+    assert_eq!(
+        refused(c.call("targets.pick", json!({ "target": t0 }))).code,
+        ErrorCode::ConsentNeeded
+    );
+    // Next call inside cooldown must not spawn slow.sh a second time.
+    assert_eq!(
+        refused(c.call("targets.pick", json!({ "target": t0 }))).code,
+        ErrorCode::ConsentNeeded
+    );
+    assert_eq!(std::fs::read_to_string(&count).unwrap().trim(), "1");
+    drop(c);
+    h.shutdown();
+
+    // P3-1: DialogGate drain timeout fails closed without leaving active=true.
+    let gate = monio_native_host::DialogGate::new();
+    let _in_flight = gate.enter_suspendable("input.act").unwrap();
+    assert!(matches!(
+        gate.try_acquire_dialog(),
+        monio_native_host::approval::DialogAcquire::DrainTimeout
+    ));
+    assert!(!gate.is_suspended(), "DrainTimeout must reset active=false");
+    drop(_in_flight);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

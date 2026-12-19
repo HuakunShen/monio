@@ -550,6 +550,7 @@ struct Shared {
     policy: Option<SessionPolicy>,
     target_policy: Option<crate::approval::TargetPolicy>,
     dialog_gate: Arc<crate::approval::DialogGate>,
+    limiter: crate::approval::ApprovalLimiter,
     require_challenge: bool,
     peer_requirement: Option<String>,
     peer_anchor: crate::peer::PeerAnchor,
@@ -678,6 +679,7 @@ pub fn start_with_backends_and_options(
         policy: cfg.session_policy,
         target_policy: cfg.target_policy,
         dialog_gate: Arc::new(crate::approval::DialogGate::new()),
+        limiter: crate::approval::ApprovalLimiter::new(),
         deadlines: Mutex::new(Vec::new()),
         tickets: Mutex::new(HashMap::new()),
         require_challenge: cfg.require_challenge,
@@ -1845,15 +1847,17 @@ fn param<'a>(p: &'a Value, k: &str) -> Result<&'a str, RpcError> {
     })
 }
 #[allow(clippy::too_many_arguments)]
-/// Dynamic per-target approval helper invoked ONLY when `sh.approve` is `Approve::None` (R2.1 §2.2.1).
-/// Refuses inside `batch.run` / `batch.script` (`in_batch == true`), acquires the shared `DialogGate`
-/// (which hides overlays and suspends input/focus/overlay RPCs host-wide), and catches panics (fail closed).
+/// Pre-gate eligibility check for dynamic per-target approval (P2-1, P3-8).
+/// Runs strictly BEFORE probing host paths/PIDs and BEFORE arming `DialogGate`, so refused
+/// requests never hide overlays, never trigger `consentDialogActive`, and never queue.
 #[cfg_attr(not(any(feature = "window", feature = "display")), allow(dead_code))]
-fn approve_subject(
+fn reserve_target_prompt(
     sh: &Shared,
     stage: &'static str,
     deny_msg: &'static str,
-    req: crate::approval::TargetApprovalRequest<'_>,
+    peer: &crate::peer::PeerInfo,
+    session_id: &str,
+    client_label: &str,
     in_batch: bool,
 ) -> Result<(), RpcError> {
     if in_batch {
@@ -1865,21 +1869,54 @@ fn approve_subject(
         .reason("notBatchable")
         .next("showHostConsent"));
     }
+    if sh.target_policy.is_none() {
+        return Err(
+            RpcError::new(ErrorCode::ConsentNeeded, stage, deny_msg).next("showHostConsent")
+        );
+    }
+    if !sh
+        .limiter
+        .allow_target_prompt(peer, session_id, client_label)
+    {
+        return Err(
+            RpcError::new(ErrorCode::ConsentNeeded, stage, deny_msg).next("showHostConsent")
+        );
+    }
+    Ok(())
+}
+
+/// Acquire the shared `DialogGate` and run the already-reserved `target_policy` closure (P2-1, P3-1).
+/// `DrainTimeout` fails closed with retryable `Busy` + `consentDialogActive` and starts NO cooldown;
+/// `QueueFull` returns `ConsentNeeded` and starts NO cooldown.
+#[cfg_attr(not(any(feature = "window", feature = "display")), allow(dead_code))]
+fn prompt_reserved_subject(
+    sh: &Shared,
+    stage: &'static str,
+    deny_msg: &'static str,
+    req: crate::approval::TargetApprovalRequest<'_>,
+) -> Result<(), RpcError> {
     let Some(pol) = &sh.target_policy else {
         return Err(
             RpcError::new(ErrorCode::ConsentNeeded, stage, deny_msg).next("showHostConsent")
         );
     };
-    let Some(_dialog) = sh.dialog_gate.try_acquire_dialog() else {
-        return Err(
-            RpcError::new(ErrorCode::ConsentNeeded, stage, deny_msg).next("showHostConsent")
-        );
+    let _dialog = match sh.dialog_gate.try_acquire_dialog() {
+        crate::approval::DialogAcquire::Acquired(g) => g,
+        crate::approval::DialogAcquire::QueueFull => {
+            return Err(
+                RpcError::new(ErrorCode::ConsentNeeded, stage, deny_msg).next("showHostConsent")
+            );
+        }
+        crate::approval::DialogAcquire::DrainTimeout => {
+            return Err(crate::approval::consent_dialog_active_error(stage));
+        }
     };
     let allow =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pol(&req))).unwrap_or(false);
     if allow {
         Ok(())
     } else {
+        sh.limiter.record_target_denial(req.peer, req.client_label);
         Err(RpcError::new(ErrorCode::ConsentNeeded, stage, deny_msg).next("showHostConsent"))
     }
 }
@@ -2065,14 +2102,30 @@ fn dispatch(
                 .take(64)
                 .collect();
             if let Some(pol) = sh.policy.as_ref().filter(|_| !granted.is_empty()) {
-                let asked = granted.clone();
-                let ok = if let Some(_dialog) = sh.dialog_gate.try_acquire_dialog() {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        pol(peer_info, &client_label, &asked)
-                    }))
-                    .unwrap_or_default()
-                } else {
+                // P2-1: check cooldown strictly BEFORE arming DialogGate so denied clients cannot
+                // keep the host suspended or wipe other sessions' overlays without showing a dialog.
+                let ok = if sh.limiter.is_session_cooling_down(peer_info, &client_label) {
                     vec![]
+                } else {
+                    match sh.dialog_gate.try_acquire_dialog() {
+                        crate::approval::DialogAcquire::Acquired(_dialog) => {
+                            let asked = granted.clone();
+                            let allowed =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    pol(peer_info, &client_label, &asked)
+                                }))
+                                .unwrap_or_default();
+                            if allowed.is_empty() {
+                                sh.limiter.record_session_denial(peer_info, &client_label);
+                            }
+                            allowed
+                        }
+                        crate::approval::DialogAcquire::QueueFull
+                        | crate::approval::DialogAcquire::DrainTimeout => {
+                            // Never start denial cooldown on queue overflow or drain timeout (N6, P3-1).
+                            vec![]
+                        }
+                    }
                 };
                 // The policy can only narrow, never widen.
                 let (keep, drop): (Vec<String>, Vec<String>) =
@@ -2168,6 +2221,10 @@ fn dispatch(
             require(&s, "target.select", "targets.pick")?;
             let r = TargetRef(param(&p, "target")?.into());
             let d = sh.hub.resolve(&s.id, &r)?;
+            // P3-9: picking an already approved target (same session + incarnation) does not re-prompt.
+            if s.approved.lock().unwrap().contains(&r) {
+                return Ok(serde_json::to_value(sh.hub.info(&s.id, &r, true)?).unwrap());
+            }
             let static_ok = match &sh.approve {
                 Approve::All => Some(true),
                 Approve::Apps(a) => Some(a.contains(&d.app)),
@@ -2182,6 +2239,15 @@ fn dispatch(
                 .next("showHostConsent"));
             }
             if static_ok.is_none() {
+                reserve_target_prompt(
+                    sh,
+                    "targets.pick",
+                    "user has not approved this target",
+                    peer_info,
+                    &s.id,
+                    &s.client_label,
+                    in_batch,
+                )?;
                 let req = crate::approval::TargetApprovalRequest {
                     peer: peer_info,
                     session_id: &s.id,
@@ -2193,12 +2259,11 @@ fn dispatch(
                         title: Some(&d.title),
                     },
                 };
-                approve_subject(
+                prompt_reserved_subject(
                     sh,
                     "targets.pick",
                     "user has not approved this target",
                     req,
-                    in_batch,
                 )?;
                 // Post-Allow TOCTOU re-validation (F22): require writable + same incarnation AND app
                 // (do NOT rely on geometry_revision).
@@ -2938,29 +3003,36 @@ fn resolve_launch_path(
     stage: &'static str,
 ) -> Result<String, RpcError> {
     if let Some(ap) = app_path {
-        match std::fs::canonicalize(ap) {
-            Ok(canon) => return Ok(canon.to_string_lossy().into_owned()),
-            Err(e) => {
-                if simulated {
-                    return Err(RpcError::new(
-                        ErrorCode::NotFound,
-                        stage,
-                        format!("cannot resolve appPath `{ap}`: {e}"),
-                    )
-                    .reason("targetNotFound"));
-                }
-                return Err(RpcError::new(
-                    ErrorCode::NotFound,
-                    stage,
-                    format!("cannot resolve appPath `{ap}`: {e}"),
-                )
-                .reason("targetNotFound"));
-            }
+        let canon = std::fs::canonicalize(ap).map_err(|e| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                stage,
+                format!("cannot resolve appPath `{ap}`: {e}"),
+            )
+            .reason("targetNotFound")
+        })?;
+        let s = canon.to_string_lossy().into_owned();
+        if s.len() > crate::approval::MAX_PATH_BYTES {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                stage,
+                "resolved appPath exceeds maximum length",
+            )
+            .reason("badParams"));
         }
+        return Ok(s);
     }
     if let Some(bid) = bundle_id {
         #[cfg(target_os = "macos")]
         if let Some(path) = resolve_bundle_path_macos(bid) {
+            if path.len() > crate::approval::MAX_PATH_BYTES {
+                return Err(RpcError::new(
+                    ErrorCode::BadRequest,
+                    stage,
+                    "resolved app path exceeds maximum length",
+                )
+                .reason("badParams"));
+            }
             return Ok(path);
         }
         if simulated {
@@ -2979,6 +3051,111 @@ fn resolve_launch_path(
         "launchApp requires bundleId or appPath",
     )
     .reason("badParams"))
+}
+
+/// Read the real `CFBundleIdentifier` from an app bundle path on macOS (P2-2).
+#[cfg(all(feature = "window", target_os = "macos"))]
+fn read_bundle_identifier_macos(app_path: &str) -> Option<String> {
+    use std::ffi::c_void;
+    type CFTypeRef = *const c_void;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: CFTypeRef);
+        fn CFURLCreateFromFileSystemRepresentation(
+            alloc: CFTypeRef,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: u8,
+        ) -> CFTypeRef;
+        fn CFBundleCreate(alloc: CFTypeRef, bundle_url: CFTypeRef) -> CFTypeRef;
+        fn CFBundleGetIdentifier(bundle: CFTypeRef) -> CFTypeRef;
+        fn CFStringGetCString(
+            s: CFTypeRef,
+            buf: *mut libc::c_char,
+            buf_size: isize,
+            encoding: u32,
+        ) -> u8;
+    }
+    let bytes = app_path.as_bytes();
+    unsafe {
+        let url = CFURLCreateFromFileSystemRepresentation(
+            std::ptr::null(),
+            bytes.as_ptr(),
+            bytes.len() as isize,
+            1,
+        );
+        if url.is_null() {
+            return None;
+        }
+        let bundle = CFBundleCreate(std::ptr::null(), url);
+        CFRelease(url);
+        if bundle.is_null() {
+            return None;
+        }
+        let id = CFBundleGetIdentifier(bundle);
+        let out = if !id.is_null() {
+            let mut buf = vec![0u8; 512];
+            if CFStringGetCString(
+                id,
+                buf.as_mut_ptr().cast(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            ) != 0
+            {
+                buf.iter()
+                    .position(|b| *b == 0)
+                    .map(|n| String::from_utf8_lossy(&buf[..n]).into_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        CFRelease(bundle);
+        out
+    }
+}
+
+/// Resolve running processes whose enclosing `.app` bundle has `bundle_id` (P3-7).
+#[cfg(all(feature = "window", target_os = "macos"))]
+fn resolve_bundle_processes_macos(bundle_id: &str) -> Vec<(i32, String, String)> {
+    unsafe extern "C" {
+        fn proc_listallpids(buffer: *mut std::ffi::c_void, buffersize: libc::c_int) -> libc::c_int;
+    }
+    let count = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return vec![];
+    }
+    let cap = (count as usize).saturating_add(64);
+    let mut pids = vec![0i32; cap];
+    let bytes = (pids.len() * std::mem::size_of::<i32>()) as libc::c_int;
+    let n = unsafe { proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    if n <= 0 {
+        return vec![];
+    }
+    let self_pid = std::process::id() as i32;
+    let mut matches = Vec::new();
+    for pid in pids.into_iter().take(n as usize) {
+        if pid <= 0 || pid == self_pid {
+            continue;
+        }
+        let Some(info) = crate::peer::inspect_process(pid) else {
+            continue;
+        };
+        let Some(exe) = info.exe_path else {
+            continue;
+        };
+        let Some(idx) = exe.find(".app/") else {
+            continue;
+        };
+        let bundle_root = &exe[..idx + 4];
+        if read_bundle_identifier_macos(bundle_root).as_deref() == Some(bundle_id) {
+            matches.push((pid, exe, info.identity_token));
+        }
+    }
+    matches.sort_by_key(|(pid, _, _)| *pid);
+    matches
 }
 
 #[cfg(all(feature = "window", target_os = "macos"))]
@@ -3245,6 +3422,16 @@ fn window_manage_call(
                         )
                         .next("showHostConsent"));
                     }
+                    // P2-1, P3-8: check eligibility/rate-limit BEFORE probing PID or arming DialogGate.
+                    reserve_target_prompt(
+                        sh,
+                        M,
+                        "process not approved by host policy",
+                        peer_info,
+                        &s.id,
+                        &s.client_label,
+                        in_batch,
+                    )?;
                     let (exe_path, app_name, identity_token) =
                         resolve_target_process(sh, pid, wmp.is_simulated(), M)?;
                     // Release our in-flight suspendable guard so DialogGate can drain cleanly.
@@ -3260,7 +3447,7 @@ fn window_manage_call(
                             identity_token: &identity_token,
                         },
                     };
-                    approve_subject(sh, M, "process not approved by host policy", req, in_batch)?;
+                    prompt_reserved_subject(sh, M, "process not approved by host policy", req)?;
                     if !s.writable.load(Ordering::SeqCst) {
                         return Err(stopped());
                     }
@@ -3338,28 +3525,65 @@ fn window_manage_call(
                 .next("showHostConsent"));
             }
             if static_ok.is_none() {
+                // P2-1, P3-8: check eligibility/rate-limit BEFORE probing paths or arming DialogGate.
+                reserve_target_prompt(
+                    sh,
+                    M,
+                    "host policy does not approve launching this app",
+                    peer_info,
+                    &s.id,
+                    &s.client_label,
+                    in_batch,
+                )?;
                 let resolved_path = resolve_launch_path(
                     bundle_id.as_deref(),
                     app_path.as_deref(),
                     wmp.is_simulated(),
                     M,
                 )?;
+                let app_name = std::path::Path::new(&resolved_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&resolved_path)
+                    .to_string();
+                // P2-2: never show an unverified caller bundleId as a host-resolved detail.
+                // When appPath is given, read the real identifier from the bundle; refuse mismatch,
+                // and omit caller bundleId if the host cannot read one from disk.
+                let host_bundle_id: Option<String> = if app_path.is_some() {
+                    #[cfg(target_os = "macos")]
+                    let read_bid = read_bundle_identifier_macos(&resolved_path);
+                    #[cfg(not(target_os = "macos"))]
+                    let read_bid: Option<String> = None;
+                    if let (Some(caller), Some(actual)) = (&bundle_id, &read_bid)
+                        && caller != actual
+                    {
+                        return Err(RpcError::new(
+                            ErrorCode::BadRequest,
+                            M,
+                            "bundleId does not match the resolved appPath bundle",
+                        )
+                        .reason("badParams"));
+                    }
+                    read_bid
+                } else {
+                    bundle_id.clone()
+                };
                 dialog_guard.take();
                 let req = crate::approval::TargetApprovalRequest {
                     peer: peer_info,
                     session_id: &s.id,
                     client_label: &s.client_label,
                     subject: crate::approval::TargetApprovalSubject::AppLaunch {
-                        bundle_id: bundle_id.as_deref(),
+                        app_name: &app_name,
+                        bundle_id: host_bundle_id.as_deref(),
                         resolved_app_path: &resolved_path,
                     },
                 };
-                approve_subject(
+                prompt_reserved_subject(
                     sh,
                     M,
                     "host policy does not approve launching this app",
                     req,
-                    in_batch,
                 )?;
                 if !s.writable.load(Ordering::SeqCst) {
                     return Err(stopped());
@@ -3379,7 +3603,7 @@ fn window_manage_call(
                     ));
                 }
                 WindowManageOp::LaunchApp {
-                    bundle_id,
+                    bundle_id: host_bundle_id,
                     app_path: Some(resolved_after),
                 }
             } else {
@@ -3421,11 +3645,59 @@ fn window_manage_call(
                 .next("showHostConsent"));
             }
             if static_ok.is_none() {
+                // P2-1, P3-8: check eligibility/rate-limit BEFORE probing PIDs/bundles or arming DialogGate.
+                reserve_target_prompt(
+                    sh,
+                    M,
+                    "host policy does not approve terminating this app",
+                    peer_info,
+                    &s.id,
+                    &s.client_label,
+                    in_batch,
+                )?;
                 let resolved = if let Some(pid) = pid_arg {
                     Some(resolve_target_process(sh, pid, wmp.is_simulated(), M)?)
                 } else {
                     None
                 };
+                // P3-7: when killing by bundleId without a PID, resolve matching running processes
+                // on the host so the prompt displays exactly which PIDs/paths will be terminated.
+                let resolved_bundle: Vec<(i32, String, String)> = if pid_arg.is_none()
+                    && let Some(ref bid) = bundle_id
+                {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let found = resolve_bundle_processes_macos(bid);
+                        if found.is_empty() && !wmp.is_simulated() {
+                            return Err(RpcError::new(
+                                ErrorCode::NotFound,
+                                M,
+                                format!("no running process found for bundleId `{bid}`"),
+                            )
+                            .reason("targetNotFound"));
+                        }
+                        found
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = bid;
+                        if !wmp.is_simulated() {
+                            return Err(RpcError::new(
+                                ErrorCode::ConsentNeeded,
+                                M,
+                                "cannot resolve processes for bundleId on this platform",
+                            )
+                            .next("showHostConsent"));
+                        }
+                        vec![]
+                    }
+                } else {
+                    vec![]
+                };
+                let target_labels: Vec<String> = resolved_bundle
+                    .iter()
+                    .map(|(pid, exe, _)| format!("pid {pid}: {exe}"))
+                    .collect();
                 dialog_guard.take();
                 let req = crate::approval::TargetApprovalRequest {
                     peer: peer_info,
@@ -3435,15 +3707,15 @@ fn window_manage_call(
                         pid: pid_arg,
                         bundle_id: bundle_id.as_deref(),
                         exe_path: resolved.as_ref().map(|(e, _, _)| e.as_str()),
+                        resolved_targets: &target_labels,
                         force,
                     },
                 };
-                approve_subject(
+                prompt_reserved_subject(
                     sh,
                     M,
                     "host policy does not approve terminating this app",
                     req,
-                    in_batch,
                 )?;
                 if !s.writable.load(Ordering::SeqCst) {
                     return Err(stopped());
@@ -3456,6 +3728,20 @@ fn window_manage_call(
                             ErrorCode::StaleTarget,
                             M,
                             "process changed while approval dialog was open",
+                        ));
+                    }
+                }
+                // Post-Allow TOCTOU re-validation (P3-7): for kill by bundleId, require same target set.
+                #[cfg(target_os = "macos")]
+                if pid_arg.is_none()
+                    && let Some(ref bid) = bundle_id
+                {
+                    let after = resolve_bundle_processes_macos(bid);
+                    if after != resolved_bundle {
+                        return Err(RpcError::new(
+                            ErrorCode::StaleTarget,
+                            M,
+                            "running processes for bundleId changed while approval dialog was open",
                         ));
                     }
                 }
@@ -3522,6 +3808,15 @@ fn display_call(
             .next("showHostConsent"));
         }
         if static_ok.is_none() {
+            reserve_target_prompt(
+                sh,
+                "display.pick",
+                "user has not approved this display",
+                peer_info,
+                &s.id,
+                &s.client_label,
+                in_batch,
+            )?;
             let req = crate::approval::TargetApprovalRequest {
                 peer: peer_info,
                 session_id: &s.id,
@@ -3533,19 +3828,24 @@ fn display_call(
                     layout_generation: layout_gen,
                 },
             };
-            approve_subject(
+            prompt_reserved_subject(
                 sh,
                 "display.pick",
                 "user has not approved this display",
                 req,
-                in_batch,
             )?;
             if !s.writable.load(Ordering::SeqCst) {
                 return Err(stopped());
             }
-            // Post-Allow TOCTOU re-validation (F22): require same layout_generation AND pixel_size.
+            // Post-Allow TOCTOU re-validation (F22, P3-2): require same layout_generation,
+            // pixel_size, frame, scale, AND primary flag.
             let (d2, layout_gen2) = sh.display.find_with_gen(method, id)?;
-            if layout_gen2 != layout_gen || d2.pixel_size != d.pixel_size {
+            if layout_gen2 != layout_gen
+                || d2.pixel_size != d.pixel_size
+                || d2.frame != d.frame
+                || d2.scale != d.scale
+                || d2.primary != d.primary
+            {
                 return Err(RpcError::new(
                     ErrorCode::StaleTarget,
                     method,
@@ -4876,6 +5176,7 @@ mod tests {
             policy: None,
             target_policy: None,
             dialog_gate: Arc::new(crate::approval::DialogGate::new()),
+            limiter: crate::approval::ApprovalLimiter::new(),
             deadlines: Mutex::new(Vec::new()),
             tickets: Mutex::new(HashMap::new()),
             require_challenge: true,

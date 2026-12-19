@@ -19,8 +19,8 @@ public func approverWindowLevel() -> NSWindow.Level {
 }
 
 /// Strip control, format, line/paragraph separator, and bidi-override characters so
-/// untrusted strings cannot forge or reorder dialog text.
-public func cleanText(_ x: String) -> String {
+/// untrusted strings cannot forge or reorder dialog text. Preserves paths up to 1200 scalars (P2-2).
+public func cleanText(_ x: String, maxScalars: Int = 1200) -> String {
   String(
     x.unicodeScalars.filter { u in
       !(u.properties.generalCategory == .control
@@ -28,8 +28,18 @@ public func cleanText(_ x: String) -> String {
         || (0x2028...0x2029).contains(u.value)
         || (0x202A...0x202E).contains(u.value)
         || (0x2066...0x2069).contains(u.value))
-    }.prefix(300)
+    }.prefix(maxScalars)
   )
+}
+
+/// Shorten a very long path by eliding the middle while keeping the directory prefix and the
+/// trailing filename/bundle intact (P2-2).
+public func elideMiddle(_ s: String, maxChars: Int = 110) -> String {
+  guard s.count > maxChars, maxChars >= 16 else { return s }
+  let tailLen = max(maxChars / 2, 24)
+  let headLen = max(maxChars - tailLen - 1, 8)
+  guard headLen + tailLen + 1 < s.count else { return s }
+  return "\(s.prefix(headLen))…\(s.suffix(tailLen))"
 }
 
 /// Parsed request received on stdin in `--mode target`.
@@ -83,12 +93,17 @@ public func parseTargetRequest(_ data: Data) -> TargetPromptRequest? {
   var subject: [String: String] = [:]
   if let rawSub = obj["subject"] as? [String: Any] {
     for (k, v) in rawSub {
-      if let s = v as? String {
-        subject[k] = cleanText(s)
-      } else if let b = v as? Bool {
+      if v is NSNull {
+        continue
+      } else if let s = v as? String {
+        subject[k] = cleanText(s, maxScalars: 1200)
+      } else if CFGetTypeID(v as AnyObject) == CFBooleanGetTypeID(), let b = v as? Bool {
+        // P3-5: check CFBoolean type BEFORE NSNumber/Bool bridging so 0 and 1 stay "0" and "1".
         subject[k] = b ? "true" : "false"
       } else if let n = v as? NSNumber {
         subject[k] = n.stringValue
+      } else if let arr = v as? [String] {
+        subject[k] = arr.map { cleanText($0, maxScalars: 1200) }.joined(separator: "\n")
       } else if let d = v as? [String: Any], let w = d["w"], let h = d["h"] {
         subject[k] = "\(w)x\(h)"
       }
@@ -117,8 +132,14 @@ public func encodeTargetReply(nonce: String, targetKey: String) -> Data? {
 }
 
 /// Format a host-resolved target subject for display inside the approval dialog.
-public func describeTargetSubject(_ req: TargetPromptRequest) -> (headline: String, details: String) {
+/// Returns `(action, headline, details)` where `action` sits on its own line ahead of
+/// the bounded `clientLabel` so a long label can never push the action out of view (P3-4).
+public func describeTargetSubject(_ req: TargetPromptRequest) -> (
+  action: String, headline: String, details: String
+) {
   let s = req.subject
+  let shortClient =
+    req.clientLabel.count > 40 ? "\(req.clientLabel.prefix(39))…" : req.clientLabel
   switch req.kind {
   case "window":
     let app = s["app"] ?? "Unknown"
@@ -126,7 +147,8 @@ public func describeTargetSubject(_ req: TargetPromptRequest) -> (headline: Stri
     let ref = s["targetRef"] ?? ""
     let inc = s["incarnation"] ?? ""
     return (
-      GuideText.t("“\(req.clientLabel)” wants to access a window:", "“\(req.clientLabel)” 请求访问窗口："),
+      GuideText.t("ACCESS WINDOW", "访问窗口"),
+      GuideText.t("Requester: “\(shortClient)”", "请求方：“\(shortClient)”"),
       GuideText.t(
         "App: \(app)\nTitle: \(title)\nTarget: \(ref) (incarnation \(inc))",
         "应用：\(app)\n标题：\(title)\n目标：\(ref)（世代 \(inc)）"
@@ -138,7 +160,8 @@ public func describeTargetSubject(_ req: TargetPromptRequest) -> (headline: Stri
     let gen = s["layoutGeneration"] ?? "?"
     let primary = s["primary"] == "true" ? GuideText.t(" (primary)", "（主屏）") : ""
     return (
-      GuideText.t("“\(req.clientLabel)” wants to capture a whole display:", "“\(req.clientLabel)” 请求截取整个屏幕："),
+      GuideText.t("CAPTURE DISPLAY", "截取屏幕"),
+      GuideText.t("Requester: “\(shortClient)”", "请求方：“\(shortClient)”"),
       GuideText.t(
         "Display: \(id)\(primary)\nSize: \(size) px\nLayout generation: \(gen)",
         "显示器：\(id)\(primary)\n分辨率：\(size) 像素\n布局世代：\(gen)"
@@ -147,39 +170,56 @@ public func describeTargetSubject(_ req: TargetPromptRequest) -> (headline: Stri
   case "processFocus":
     let pid = s["pid"] ?? "?"
     let app = s["appName"] ?? "Unknown"
-    let exe = s["exePath"] ?? ""
+    let exe = elideMiddle(s["exePath"] ?? "")
     return (
-      GuideText.t("“\(req.clientLabel)” wants to focus a process:", "“\(req.clientLabel)” 请求聚焦进程："),
+      GuideText.t("FOCUS PROCESS", "聚焦进程"),
+      GuideText.t("Requester: “\(shortClient)”", "请求方：“\(shortClient)”"),
       GuideText.t(
         "App: \(app) (pid \(pid))\nExecutable: \(exe)",
         "应用：\(app)（pid \(pid)）\n可执行文件：\(exe)"
       )
     )
   case "appLaunch":
-    let path = s["resolvedAppPath"] ?? ""
-    let bid = s["bundleId"] ?? "(none)"
+    let path = elideMiddle(s["resolvedAppPath"] ?? "")
+    let appName = s["appName"] ?? URL(fileURLWithPath: s["resolvedAppPath"] ?? "").lastPathComponent
+    var lines = [
+      GuideText.t("App: \(appName)", "应用：\(appName)"),
+      GuideText.t("Path: \(path)", "路径：\(path)"),
+    ]
+    if let bid = s["bundleId"], !bid.isEmpty {
+      lines.append(GuideText.t("Bundle ID: \(bid)", "Bundle ID：\(bid)"))
+    }
     return (
-      GuideText.t("“\(req.clientLabel)” wants to launch an application:", "“\(req.clientLabel)” 请求启动应用："),
-      GuideText.t(
-        "Resolved path: \(path)\nBundle ID: \(bid)",
-        "解析路径：\(path)\nBundle ID：\(bid)"
-      )
+      GuideText.t("LAUNCH APPLICATION", "启动应用"),
+      GuideText.t("Requester: “\(shortClient)”", "请求方：“\(shortClient)”"),
+      lines.joined(separator: "\n")
     )
   case "appKill":
-    let pid = s["pid"] ?? "(none)"
-    let bid = s["bundleId"] ?? "(none)"
-    let exe = s["exePath"] ?? "(none)"
-    let force = s["force"] == "true" ? GuideText.t("FORCE KILL", "强制终止") : GuideText.t("Terminate", "终止")
+    let isForce = s["force"] == "true"
+    var lines: [String] = []
+    if let pid = s["pid"], !pid.isEmpty {
+      lines.append("PID: \(pid)")
+    }
+    if let bid = s["bundleId"], !bid.isEmpty {
+      lines.append("Bundle ID: \(bid)")
+    }
+    if let exe = s["exePath"], !exe.isEmpty {
+      lines.append(GuideText.t("Executable: \(elideMiddle(exe))", "可执行文件：\(elideMiddle(exe))"))
+    }
+    if let targets = s["resolvedTargets"], !targets.isEmpty {
+      lines.append(GuideText.t("Processes:\n\(targets)", "进程：\n\(targets)"))
+    }
     return (
-      GuideText.t("“\(req.clientLabel)” wants to \(force) an application:", "“\(req.clientLabel)” 请求\(force)应用："),
-      GuideText.t(
-        "PID: \(pid)\nBundle ID: \(bid)\nExecutable: \(exe)",
-        "PID：\(pid)\nBundle ID：\(bid)\n可执行文件：\(exe)"
-      )
+      isForce
+        ? GuideText.t("FORCE KILL APPLICATION", "强制终止应用")
+        : GuideText.t("TERMINATE APPLICATION", "终止应用"),
+      GuideText.t("Requester: “\(shortClient)”", "请求方：“\(shortClient)”"),
+      lines.joined(separator: "\n")
     )
   default:
     return (
-      GuideText.t("“\(req.clientLabel)” requests approval:", "“\(req.clientLabel)” 请求批准："),
+      GuideText.t("APPROVAL REQUEST", "批准请求"),
+      GuideText.t("Requester: “\(shortClient)”", "请求方：“\(shortClient)”"),
       req.targetKey
     )
   }

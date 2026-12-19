@@ -13,7 +13,9 @@
 use crate::peer::PeerInfo;
 use crate::server::SessionPolicy;
 use monio_native_core::error::{ErrorCode, RpcError};
-use monio_native_core::protocol::{ct_eq, random_hex};
+use monio_native_core::protocol::ct_eq;
+#[cfg(unix)]
+use monio_native_core::protocol::random_hex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 #[cfg(unix)]
@@ -28,6 +30,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_LABEL: usize = 80;
+/// Maximum canonical filesystem path length carried in target-approval prompts (P2-2).
+pub const MAX_PATH_BYTES: usize = 1024;
 #[cfg(unix)]
 const MAX_OUT: u64 = 4096;
 /// Max pending consent dialogs (session + target combined) waiting on the shared gate.
@@ -38,7 +42,9 @@ pub const DEFAULT_DIALOG_GRACE: Duration = Duration::from_millis(1500);
 pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
 /// Default per-session target prompt rate cap (prompts per minute, F7).
 pub const DEFAULT_TARGET_RATE_PER_MIN: usize = 4;
-/// Bounded wait for in-flight suspendable calls to drain once a dialog is armed.
+/// Looser per-executable target prompt rate cap (prompts per minute) limiting respawning clients.
+pub const DEFAULT_TARGET_EXEC_RATE_PER_MIN: usize = 12;
+/// Bounded wait for in-flight suspendable calls to drain once a dialog is armed (P3-1).
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn sanitize_label(l: &str) -> String {
@@ -52,6 +58,15 @@ pub fn sanitize_label(l: &str) -> String {
     } else {
         s
     }
+}
+
+/// Strip control characters from a host-resolved path while preserving the full path up to
+/// [`MAX_PATH_BYTES`] characters so long launch/exec paths are never silently truncated (P2-2).
+pub fn sanitize_path(p: &str) -> String {
+    p.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_PATH_BYTES)
+        .collect()
 }
 
 /// Cooldown key combining kernel-observed executable path and pid/pidversion when available,
@@ -138,6 +153,7 @@ pub enum TargetApprovalSubject<'a> {
         identity_token: &'a str,
     },
     AppLaunch {
+        app_name: &'a str,
         bundle_id: Option<&'a str>,
         resolved_app_path: &'a str,
     },
@@ -145,6 +161,7 @@ pub enum TargetApprovalSubject<'a> {
         pid: Option<i32>,
         bundle_id: Option<&'a str>,
         exe_path: Option<&'a str>,
+        resolved_targets: &'a [String],
         force: bool,
     },
 }
@@ -188,12 +205,14 @@ impl TargetApprovalSubject<'_> {
                 pid,
                 bundle_id,
                 exe_path,
+                resolved_targets,
                 force,
             } => format!(
-                "kill:{}:{}:{}:{}",
+                "kill:{}:{}:{}:{}:{}",
                 pid.map(|p| p.to_string()).unwrap_or_else(|| "none".into()),
                 bundle_id.unwrap_or("none"),
                 exe_path.unwrap_or("none"),
+                resolved_targets.join(","),
                 if *force { "force" } else { "term" }
             ),
         }
@@ -230,26 +249,30 @@ impl TargetApprovalSubject<'_> {
                 identity_token,
             } => json!({
                 "pid": pid,
-                "exePath": sanitize_label(exe_path),
+                "exePath": sanitize_path(exe_path),
                 "appName": sanitize_label(app_name),
                 "identityToken": identity_token,
             }),
             Self::AppLaunch {
+                app_name,
                 bundle_id,
                 resolved_app_path,
             } => json!({
+                "appName": sanitize_label(app_name),
                 "bundleId": bundle_id.map(sanitize_label),
-                "resolvedAppPath": sanitize_label(resolved_app_path),
+                "resolvedAppPath": sanitize_path(resolved_app_path),
             }),
             Self::AppKill {
                 pid,
                 bundle_id,
                 exe_path,
+                resolved_targets,
                 force,
             } => json!({
                 "pid": pid,
                 "bundleId": bundle_id.map(sanitize_label),
-                "exePath": exe_path.map(sanitize_label),
+                "exePath": exe_path.map(sanitize_path),
+                "resolvedTargets": resolved_targets.iter().map(|t| sanitize_path(t)).collect::<Vec<_>>(),
                 "force": force,
             }),
         }
@@ -338,12 +361,13 @@ impl DialogGate {
         Ok(SuspendableGuard { gate: self })
     }
 
-    /// Acquire the single host-wide dialog slot. Returns `None` if `MAX_WAITING` is reached
-    /// (caller MUST NOT treat queue overflow as a denial cooldown, per N6).
-    pub fn try_acquire_dialog(&self) -> Option<DialogGuard<'_>> {
+    /// Acquire the single host-wide dialog slot. Returns [`DialogAcquire::QueueFull`] if
+    /// `MAX_WAITING` is reached or [`DialogAcquire::DrainTimeout`] if in-flight suspendable
+    /// calls do not drain within `DRAIN_TIMEOUT` (caller MUST NOT start denial cooldown).
+    pub fn try_acquire_dialog(&self) -> DialogAcquire<'_> {
         if self.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
-            return None;
+            return DialogAcquire::QueueFull;
         }
         let slot = WaitingSlot { gate: self };
         let _lock = self.serialize.lock().unwrap_or_else(|e| e.into_inner());
@@ -353,18 +377,21 @@ impl DialogGate {
             let deadline = Instant::now() + DRAIN_TIMEOUT;
             while st.in_flight > 0 {
                 let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
+                    st.active = false;
+                    return DialogAcquire::DrainTimeout;
                 };
                 if rem.is_zero() {
-                    break;
+                    st.active = false;
+                    return DialogAcquire::DrainTimeout;
                 }
                 let (next, timeout_res) = self
                     .cv
                     .wait_timeout(st, rem)
                     .unwrap_or_else(|e| e.into_inner());
                 st = next;
-                if timeout_res.timed_out() {
-                    break;
+                if timeout_res.timed_out() && st.in_flight > 0 {
+                    st.active = false;
+                    return DialogAcquire::DrainTimeout;
                 }
             }
         }
@@ -377,11 +404,175 @@ impl DialogGate {
         {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
         }
-        Some(DialogGuard {
+        DialogAcquire::Acquired(DialogGuard {
             gate: self,
             _lock,
             _slot: slot,
         })
+    }
+}
+
+/// Outcome of attempting to acquire the shared host-wide [`DialogGate`].
+pub enum DialogAcquire<'a> {
+    /// Dialog gate armed, in-flight suspendable calls drained, and overlays hidden.
+    Acquired(DialogGuard<'a>),
+    /// `MAX_WAITING` waiters already queued; caller must refuse without starting cooldown (N6).
+    QueueFull,
+    /// In-flight suspendable calls did not drain within `DRAIN_TIMEOUT`; fail closed without
+    /// opening the dialog over active input/overlays and without starting cooldown (P3-1).
+    DrainTimeout,
+}
+
+/// Host-side pre-gate flood and cooldown limiter (P2-1).
+/// Evaluated STRICTLY BEFORE arming [`DialogGate`], so requests refused by cooldown or rate
+/// cap return immediately without queuing, hiding overlays, or arming `consentDialogActive`.
+pub struct ApprovalLimiter {
+    cooldown: Duration,
+    target_session_rate_per_min: usize,
+    target_exec_rate_per_min: usize,
+    inner: Mutex<ApprovalLimiterState>,
+}
+
+#[derive(Default)]
+struct ApprovalLimiterState {
+    session_denied: HashMap<String, Instant>,
+    target_denied: HashMap<String, Instant>,
+    target_session_rate: HashMap<String, VecDeque<Instant>>,
+    target_exec_rate: HashMap<String, VecDeque<Instant>>,
+}
+
+impl Default for ApprovalLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ApprovalLimiter {
+    pub fn new() -> Self {
+        Self::with_limits(
+            DEFAULT_COOLDOWN,
+            DEFAULT_TARGET_RATE_PER_MIN,
+            DEFAULT_TARGET_EXEC_RATE_PER_MIN,
+        )
+    }
+
+    pub fn with_limits(
+        cooldown: Duration,
+        target_session_rate_per_min: usize,
+        target_exec_rate_per_min: usize,
+    ) -> Self {
+        Self {
+            cooldown,
+            target_session_rate_per_min,
+            target_exec_rate_per_min,
+            inner: Mutex::new(ApprovalLimiterState::default()),
+        }
+    }
+
+    pub fn is_session_cooling_down(&self, peer: &PeerInfo, label: &str) -> bool {
+        let key = peer_cooldown_key(peer, label);
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.session_denied
+            .get(&key)
+            .is_some_and(|t| t.elapsed() < self.cooldown)
+    }
+
+    pub fn record_session_denial(&self, peer: &PeerInfo, label: &str) {
+        let key = peer_cooldown_key(peer, label);
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.session_denied.len() > 256 {
+            let cd = self.cooldown;
+            st.session_denied.retain(|_, t| t.elapsed() < cd);
+        }
+        st.session_denied.insert(key, Instant::now());
+    }
+
+    /// Returns `true` if a target prompt is eligible right now (not in cooldown and within
+    /// both the per-session rate cap and the looser per-executable cap for respawning clients).
+    /// Records the prompt timestamp in the rate windows; does NOT start denial cooldown.
+    pub fn allow_target_prompt(&self, peer: &PeerInfo, session_id: &str, label: &str) -> bool {
+        if self.target_session_rate_per_min == 0 || self.target_exec_rate_per_min == 0 {
+            return false;
+        }
+        let key = peer_cooldown_key(peer, label);
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st
+            .target_denied
+            .get(&key)
+            .is_some_and(|t| now.saturating_duration_since(*t) < self.cooldown)
+        {
+            return false;
+        }
+        // Check per-session window without mutating if capped.
+        if st.target_session_rate.len() > 256 {
+            st.target_session_rate.retain(|_, q| {
+                while q
+                    .front()
+                    .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+                {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+        }
+        {
+            let q = st
+                .target_session_rate
+                .entry(session_id.to_string())
+                .or_default();
+            while q
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+            {
+                q.pop_front();
+            }
+            if q.len() >= self.target_session_rate_per_min {
+                return false;
+            }
+        }
+        // Looser per-executable cap limits clients that respawn processes to get fresh PID keys.
+        let exec_key = peer.path.as_deref();
+        if let Some(ek) = exec_key {
+            if st.target_exec_rate.len() > 256 {
+                st.target_exec_rate.retain(|_, q| {
+                    while q
+                        .front()
+                        .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+                    {
+                        q.pop_front();
+                    }
+                    !q.is_empty()
+                });
+            }
+            let eq = st.target_exec_rate.entry(ek.to_string()).or_default();
+            while eq
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+            {
+                eq.pop_front();
+            }
+            if eq.len() >= self.target_exec_rate_per_min {
+                return false;
+            }
+            eq.push_back(now);
+        }
+        st.target_session_rate
+            .entry(session_id.to_string())
+            .or_default()
+            .push_back(now);
+        true
+    }
+
+    pub fn record_target_denial(&self, peer: &PeerInfo, label: &str) {
+        let key = peer_cooldown_key(peer, label);
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.target_denied.len() > 256 {
+            let cd = self.cooldown;
+            st.target_denied.retain(|_, t| t.elapsed() < cd);
+        }
+        st.target_denied.insert(key, Instant::now());
     }
 }
 
@@ -645,6 +836,47 @@ fn run_once(
     }
 }
 
+#[cfg(unix)]
+fn write_stdin_nosigpipe(stdin: &mut std::process::ChildStdin, data: &[u8]) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        const F_SETNOSIGPIPE: libc::c_int = 73;
+        unsafe {
+            let _ = libc::fcntl(stdin.as_raw_fd(), F_SETNOSIGPIPE, 1);
+        }
+        let _ = stdin.write_all(data);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Block SIGPIPE on the calling thread only so embedding apps with default SIGPIPE
+        // disposition are never killed if the approver exits before reading stdin (P3-10).
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            let mut old: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGPIPE);
+            let masked = libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old) == 0;
+            let res = stdin.write_all(data);
+            if res.is_err() && masked {
+                let mut pending: libc::sigset_t = std::mem::zeroed();
+                if libc::sigpending(&mut pending) == 0
+                    && libc::sigismember(&pending, libc::SIGPIPE) == 1
+                {
+                    let ts = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    };
+                    let _ = libc::sigtimedwait(&set, std::ptr::null_mut(), &ts);
+                }
+            }
+            if masked {
+                let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
 fn run_target_once(approver: &Path, req: &TargetApprovalRequest<'_>, timeout: Duration) -> bool {
     #[cfg(unix)]
     {
@@ -681,7 +913,7 @@ fn run_target_once(approver: &Path, req: &TargetApprovalRequest<'_>, timeout: Du
             return false;
         };
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&payload_bytes);
+            write_stdin_nosigpipe(&mut stdin, &payload_bytes);
             drop(stdin); // EOF immediately
         }
         let out = child.stdout.take();

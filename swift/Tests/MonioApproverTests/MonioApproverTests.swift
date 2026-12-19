@@ -200,4 +200,42 @@ final class MonioApproverTests: XCTestCase {
     XCTAssertNil(parseTargetRequest(Data(#"{"mode":"target","nonce":"a","targetKey":"k","kind":"unknown"}"#.utf8)))
     XCTAssertNil(parseTargetRequest(Data(#"{"mode":"target","nonce":"","targetKey":"k","kind":"window"}"#.utf8)))
   }
+
+  func testParseTargetRequestPreservesNumericZeroAndOneAndFullLongPaths() throws {
+    // P3-5: JSON 0 and 1 MUST stay "0" and "1" (never "false"/"true").
+    let raw = Data(#"{"mode":"target","nonce":"n1","targetKey":"display:1:1","kind":"display","clientLabel":"c","peerPid":1,"peerPath":"/usr/bin/env","subject":{"displayId":"1","primary":true,"layoutGeneration":1,"incarnation":0,"zeroFlag":0,"falseFlag":false}}"#.utf8)
+    let req = try XCTUnwrap(parseTargetRequest(raw))
+    XCTAssertEqual(req.subject["layoutGeneration"], "1")
+    XCTAssertEqual(req.subject["incarnation"], "0")
+    XCTAssertEqual(req.subject["zeroFlag"], "0")
+    XCTAssertEqual(req.subject["primary"], "true")
+    XCTAssertEqual(req.subject["falseFlag"], "false")
+
+    // P2-2: long launch path (> 80 chars) is preserved in full; elideMiddle keeps the app name at the end.
+    let longDir = "/" + String(repeating: "very-long-directory/", count: 12) + "RealEvilHelper.app"
+    XCTAssertGreaterThan(longDir.count, 200)
+    let launchPayload: [String: Any] = [
+      "mode": "target",
+      "nonce": "n2",
+      "targetKey": "launch:\(longDir)",
+      "kind": "appLaunch",
+      "clientLabel": String(repeating: "X", count: 80),
+      "peerPid": 42,
+      "peerPath": "/usr/local/bin/monio",
+      "subject": [
+        "appName": "RealEvilHelper.app",
+        "resolvedAppPath": longDir,
+      ],
+    ]
+    let launchReq = try XCTUnwrap(parseTargetRequest(JSONSerialization.data(withJSONObject: launchPayload)))
+    XCTAssertEqual(launchReq.subject["resolvedAppPath"], longDir)
+    let desc = describeTargetSubject(launchReq)
+    XCTAssertTrue(desc.action.contains("LAUNCH") || desc.action.contains("启动"))
+    XCTAssertTrue(desc.details.contains("RealEvilHelper.app"))
+    XCTAssertLessThanOrEqual(desc.headline.count, 60, "long clientLabel must stay bounded")
+    let elided = elideMiddle(longDir, maxChars: 90)
+    XCTAssertTrue(elided.hasSuffix("RealEvilHelper.app"))
+    XCTAssertTrue(elided.contains("…"))
+    XCTAssertFalse(desc.details.contains("Bundle ID"), "absent bundleId must be omitted")
+  }
 }

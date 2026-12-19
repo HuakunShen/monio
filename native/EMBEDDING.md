@@ -82,6 +82,8 @@ Host identity:
 
 Clients:
 - Rust: `Client::host_id()`, `Client::connect_pinned(dir, name, host_id)` (for token-file hosts), `Client::connect_pinned_with_token(dir, name, token, host_id)` (for Unix `HostHandle` / `--token-fd` hosts, which omit `host.token`), `ClientError::is_host_restarted()`.
+- Swift `MonioHostHandle`: `HostOptions.targetApproverBinary: URL? = nil` appends `--target-approval-cmd <path>` when set. On Unix both `--approval-cmd` and `--target-approval-cmd` must be absolute paths to non-symlink regular files owned by the host user or root with `mode & 0o022 == 0` (exit 2 otherwise).
+- Clients calling `inputinject.send`, `input.act`, `cursor.*`, `annotation.*`, `menu.invoke`, or `window.manage` MUST handle retryable `Busy` + reason `consentDialogActive` (returned host-wide while any consent dialog is open and for 1.5 s after close; overlays are cleared when a dialog opens). Consent-requiring steps (`targets.pick`, `display.pick`, unapproved `window.manage`) inside `batch.run` / `batch.script` fail with `ConsentNeeded` + `notBatchable`.
   `open_session*` sends `hostId` and `protocolVersion`. `HostHandle::restart()` invalidates every client it connected
   BEFORE killing the old child, so their next call fails `hostRestarted` (also when the call races the restart), and
   emits `HostEvent::Restarted { generation }` once, after the new child is ready (`HostHandle::on_event`).

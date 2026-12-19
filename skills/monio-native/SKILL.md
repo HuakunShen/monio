@@ -17,9 +17,7 @@ Never present a SIMULATED result as a real-machine result.
 2. **Clients are small and replaceable.** A client connects over a private local socket, opens a session, lists
    targets, asks to pick one, subscribes, and reads frames. Rust client, TS client and the `monio` CLI all do this.
    Write your own in any language from the wire description below.
-3. **Approval is policy, not a client right.** The host starts with `--approve none|all|App1,App2` or an
-   external approval program (`--approval-cmd`, e.g. the Swift `monio-approver` dialog). A client can only read what
-   policy allows; titles stay hidden until a target is approved.
+3. **Approval is policy, not a client right.** The host starts with `--approve none|all|App1,App2`, `--approval-cmd` (per-session), or `--target-approval-cmd` (dynamic per-target; mutually exclusive with `--approve all|Apps`). On Unix both approver paths must be absolute, non-symlink regular files owned by the host user or root and not writable by group/others (`mode & 0o022 == 0`). Swift `HostOptions.targetApproverBinary` passes `--target-approval-cmd`. While any consent dialog is open and for 1.5 s after close, overlays are hidden and `inputinject.send`, `input.act`, `cursor.*`, `annotation.*`, `menu.invoke`, and `window.manage` return retryable `busy` + `consentDialogActive`. Consent-requiring steps are refused inside `batch.run`/`batch.script` with `consentNeeded` + `notBatchable`. In `monio-approver`, `Allow` requires a real hardware mouse click (keyboard, VoiceOver, Switch Control, Screen Sharing, and synthetic events cannot approve). Titles stay hidden until a target is approved.
 4. **One session per control connection.** Dropping the connection releases everything (subscriptions, leases).
 5. **You may embed and change all of it.** The crates and the Swift targets are small and have no hidden
    dependencies. Copy a crate or a Swift target into your app and modify it. Keep these invariants when you do:
