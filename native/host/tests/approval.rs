@@ -33,6 +33,7 @@ fn host(w: &Path, approver: &Path, timeout: Duration) -> RunningHost {
             preauth_ms: 0,
             lease_ms: 0,
             session_policy: Some(command_policy(approver.to_path_buf(), timeout)),
+            target_policy: None,
             require_challenge: false,
             peer_requirement: None,
         },

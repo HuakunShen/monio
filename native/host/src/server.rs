@@ -407,6 +407,9 @@ pub struct HostConfig {
     pub lease_ms: u64,
     /// Optional per-session approval (user prompt, app policy) applied on top of `granted_capabilities`.
     pub session_policy: Option<SessionPolicy>,
+    /// Optional dynamic per-target approval policy consulted ONLY when `approve` is `Approve::None`.
+    /// Panic inside the closure is caught and treated as `false` (fail closed).
+    pub target_policy: Option<crate::approval::TargetPolicy>,
     /// Refuse the legacy bearer-token hello; only the HMAC challenge handshake authenticates.
     pub require_challenge: bool,
     /// macOS: code-signing requirement the connecting process must satisfy (audit-token based), e.g.
@@ -505,6 +508,8 @@ struct Session {
     conn_key: Option<String>,
     /// Declared client protocol version `(major, minor)` from `session.open`.
     client_version: (u32, u32),
+    /// Sanitized self-declared client label from `session.open` (shown on target approval prompts).
+    client_label: String,
     /// Attached data connections; closed when the session stops.
     data_streams: Mutex<Vec<(u64, Stream)>>,
 }
@@ -543,6 +548,8 @@ struct Shared {
     deadlines: Mutex<Vec<(std::time::Instant, Stream, Arc<AtomicBool>)>>,
     lease: Duration,
     policy: Option<SessionPolicy>,
+    target_policy: Option<crate::approval::TargetPolicy>,
+    dialog_gate: Arc<crate::approval::DialogGate>,
     require_challenge: bool,
     peer_requirement: Option<String>,
     peer_anchor: crate::peer::PeerAnchor,
@@ -669,6 +676,8 @@ pub fn start_with_backends_and_options(
         approve: cfg.approve,
         host_caps: cfg.granted_capabilities.clone(),
         policy: cfg.session_policy,
+        target_policy: cfg.target_policy,
+        dialog_gate: Arc::new(crate::approval::DialogGate::new()),
         deadlines: Mutex::new(Vec::new()),
         tickets: Mutex::new(HashMap::new()),
         require_challenge: cfg.require_challenge,
@@ -714,6 +723,19 @@ pub fn start_with_backends_and_options(
         #[cfg(feature = "obs")]
         obs,
     });
+    // A1: hide every agent overlay (cursor & annotation) host-wide whenever a consent dialog opens.
+    {
+        let weak = Arc::downgrade(&shared);
+        shared.dialog_gate.set_on_open(Arc::new(move || {
+            if let Some(sh) = weak.upgrade() {
+                #[cfg(feature = "cursor")]
+                sh.cursor.force_hide_all();
+                #[cfg(feature = "annotation")]
+                sh.annotation.force_hide_all();
+                let _ = &sh;
+            }
+        }));
+    }
     let shared_for_host = shared.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
@@ -930,6 +952,7 @@ fn route_request(
     challenge: &mut Option<String>,
     client_ver: &mut Option<(u32, u32)>,
     conn_key: &mut Option<String>,
+    in_batch: bool,
 ) -> Result<Value, RpcError> {
     if !*authed && method != "host.hello" && method != "host.challenge" {
         return Err(RpcError::new(
@@ -952,17 +975,17 @@ fn route_request(
         return monio_native_core::script::run_script(&params, BATCH_MAX_RESULT_BYTES, |m, sp| {
             lease_tick(sh, session, m);
             route_request(
-                sh, peer_info, m, sp, authed, session, challenge, client_ver, conn_key,
+                sh, peer_info, m, sp, authed, session, challenge, client_ver, conn_key, true,
             )
         });
     }
     #[cfg(feature = "trajectory")]
     let r = traj_dispatch(
-        sh, peer_info, method, params, authed, session, challenge, client_ver, conn_key,
+        sh, peer_info, method, params, authed, session, challenge, client_ver, conn_key, in_batch,
     );
     #[cfg(not(feature = "trajectory"))]
     let r = dispatch(
-        sh, peer_info, method, params, authed, session, challenge, client_ver, conn_key,
+        sh, peer_info, method, params, authed, session, challenge, client_ver, conn_key, in_batch,
     );
     r
 }
@@ -1052,7 +1075,7 @@ fn run_batch(
         } else {
             lease_tick(sh, session, m);
             route_request(
-                sh, peer_info, m, sp, authed, session, challenge, client_ver, conn_key,
+                sh, peer_info, m, sp, authed, session, challenge, client_ver, conn_key, true,
             )
         };
         let mut entry = match r {
@@ -1174,6 +1197,7 @@ fn handle(sh: &Arc<Shared>, mut c: Stream) {
             &mut challenge,
             &mut client_ver,
             &mut conn_key,
+            false,
         );
         authed_flag.store(authed, Ordering::SeqCst);
         *slot.lock().unwrap() = session.clone();
@@ -1821,6 +1845,46 @@ fn param<'a>(p: &'a Value, k: &str) -> Result<&'a str, RpcError> {
     })
 }
 #[allow(clippy::too_many_arguments)]
+/// Dynamic per-target approval helper invoked ONLY when `sh.approve` is `Approve::None` (R2.1 §2.2.1).
+/// Refuses inside `batch.run` / `batch.script` (`in_batch == true`), acquires the shared `DialogGate`
+/// (which hides overlays and suspends input/focus/overlay RPCs host-wide), and catches panics (fail closed).
+#[cfg_attr(not(any(feature = "window", feature = "display")), allow(dead_code))]
+fn approve_subject(
+    sh: &Shared,
+    stage: &'static str,
+    deny_msg: &'static str,
+    req: crate::approval::TargetApprovalRequest<'_>,
+    in_batch: bool,
+) -> Result<(), RpcError> {
+    if in_batch {
+        return Err(RpcError::new(
+            ErrorCode::ConsentNeeded,
+            stage,
+            "interactive target approval cannot run inside a batch",
+        )
+        .reason("notBatchable")
+        .next("showHostConsent"));
+    }
+    let Some(pol) = &sh.target_policy else {
+        return Err(
+            RpcError::new(ErrorCode::ConsentNeeded, stage, deny_msg).next("showHostConsent")
+        );
+    };
+    let Some(_dialog) = sh.dialog_gate.try_acquire_dialog() else {
+        return Err(
+            RpcError::new(ErrorCode::ConsentNeeded, stage, deny_msg).next("showHostConsent")
+        );
+    };
+    let allow =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pol(&req))).unwrap_or(false);
+    if allow {
+        Ok(())
+    } else {
+        Err(RpcError::new(ErrorCode::ConsentNeeded, stage, deny_msg).next("showHostConsent"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     sh: &Arc<Shared>,
     peer_info: &crate::peer::PeerInfo,
@@ -1831,7 +1895,9 @@ fn dispatch(
     challenge: &mut Option<String>,
     client_ver: &mut Option<(u32, u32)>,
     conn_key: &mut Option<String>,
+    in_batch: bool,
 ) -> Result<Value, RpcError> {
+    let _ = in_batch;
     match method {
         "host.challenge" => {
             if *authed {
@@ -1992,14 +2058,22 @@ fn dispatch(
                     }
                     why.is_none()
                 });
+            let raw_label = p.get("client").and_then(Value::as_str).unwrap_or("unknown");
+            let client_label: String = raw_label
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
             if let Some(pol) = sh.policy.as_ref().filter(|_| !granted.is_empty()) {
-                let label = p.get("client").and_then(Value::as_str).unwrap_or("unknown");
-                let label: String = label.chars().filter(|c| !c.is_control()).take(64).collect();
                 let asked = granted.clone();
-                let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    pol(peer_info, &label, &asked)
-                }))
-                .unwrap_or_default();
+                let ok = if let Some(_dialog) = sh.dialog_gate.try_acquire_dialog() {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        pol(peer_info, &client_label, &asked)
+                    }))
+                    .unwrap_or_default()
+                } else {
+                    vec![]
+                };
                 // The policy can only narrow, never widen.
                 let (keep, drop): (Vec<String>, Vec<String>) =
                     granted.drain(..).partition(|c| ok.contains(c));
@@ -2024,6 +2098,7 @@ fn dispatch(
                 hard_until: std::time::Instant::now() + sh.lease * 32,
                 conn_key: conn_key.clone(),
                 client_version: ver,
+                client_label,
             });
             let out = json!({"session": s.id, "generation": 1, "granted": granted, "denied": denied,
                 "deniedReasons": reasons, "hostId": sh.hub.host_epoch,
@@ -2093,18 +2168,56 @@ fn dispatch(
             require(&s, "target.select", "targets.pick")?;
             let r = TargetRef(param(&p, "target")?.into());
             let d = sh.hub.resolve(&s.id, &r)?;
-            let ok = match &sh.approve {
-                Approve::All => true,
-                Approve::None => false,
-                Approve::Apps(a) => a.contains(&d.app),
+            let static_ok = match &sh.approve {
+                Approve::All => Some(true),
+                Approve::Apps(a) => Some(a.contains(&d.app)),
+                Approve::None => None,
             };
-            if !ok {
+            if static_ok == Some(false) {
                 return Err(RpcError::new(
                     ErrorCode::ConsentNeeded,
                     "targets.pick",
                     "user has not approved this target",
                 )
                 .next("showHostConsent"));
+            }
+            if static_ok.is_none() {
+                let req = crate::approval::TargetApprovalRequest {
+                    peer: peer_info,
+                    session_id: &s.id,
+                    client_label: &s.client_label,
+                    subject: crate::approval::TargetApprovalSubject::Window {
+                        target_ref: &r.0,
+                        incarnation: d.incarnation,
+                        app: &d.app,
+                        title: Some(&d.title),
+                    },
+                };
+                approve_subject(
+                    sh,
+                    "targets.pick",
+                    "user has not approved this target",
+                    req,
+                    in_batch,
+                )?;
+                // Post-Allow TOCTOU re-validation (F22): require writable + same incarnation AND app
+                // (do NOT rely on geometry_revision).
+                if !s.writable.load(Ordering::SeqCst) {
+                    return Err(RpcError::new(
+                        ErrorCode::Stopped,
+                        "targets.pick",
+                        "session stopped",
+                    ));
+                }
+                let d2 = sh.hub.resolve(&s.id, &r)?;
+                if d2.incarnation != d.incarnation || d2.app != d.app {
+                    return Err(RpcError::new(
+                        ErrorCode::StaleTarget,
+                        "targets.pick",
+                        "target changed while approval dialog was open",
+                    )
+                    .next("targets.list"));
+                }
             }
             s.approved.lock().unwrap().insert(r.clone());
             Ok(serde_json::to_value(sh.hub.info(&s.id, &r, true)?).unwrap())
@@ -2433,13 +2546,13 @@ fn dispatch(
             Ok(json!({"windows": v, "provider": wp.name(), "simulated": wp.is_simulated()}))
         }
         #[cfg(feature = "window")]
-        "window.manage" => window_manage_call(sh, session, &p),
+        "window.manage" => window_manage_call(sh, session, peer_info, &p, in_batch),
         #[cfg(feature = "display")]
         "display.list"
         | "display.pick"
         | "display.capture"
         | "display.snapshot"
-        | "display.snapshotRelease" => display_call(sh, session, peer_info, method, &p),
+        | "display.snapshotRelease" => display_call(sh, session, peer_info, method, &p, in_batch),
         #[cfg(feature = "ui-tree")]
         "ui.snapshot" => {
             use monio_native_core::uitree::{UiLimits, enforce, parents};
@@ -2631,6 +2744,7 @@ fn dispatch(
         #[cfg(feature = "input-inject")]
         "inputinject.send" => {
             let s = need_session(session)?;
+            let _dialog_guard = sh.dialog_gate.enter_suspendable("inputinject.send")?;
             let resolve = |t: &str| inject_target(sh, &s, t);
             sh.hook.send_inject(&hook_caller(&s), &p, &resolve)
         }
@@ -2644,6 +2758,7 @@ fn dispatch(
         #[cfg(feature = "cursor")]
         "cursor.show" | "cursor.move" | "cursor.click" | "cursor.hide" | "cursor.state" => {
             let s = need_session(session)?;
+            let _dialog_guard = sh.dialog_gate.enter_suspendable(method)?;
             require(&s, "cursor.control", method)?;
             if !s.writable.load(Ordering::SeqCst) {
                 return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
@@ -2659,6 +2774,7 @@ fn dispatch(
         "annotation.draw" | "annotation.update" | "annotation.remove" | "annotation.clear"
         | "annotation.pointer" => {
             let s = need_session(session)?;
+            let _dialog_guard = sh.dialog_gate.enter_suspendable(method)?;
             require(&s, "screen.annotate", method)?;
             if !s.writable.load(Ordering::SeqCst) {
                 return Err(RpcError::new(ErrorCode::Stopped, method, "session stopped"));
@@ -2815,14 +2931,179 @@ fn negotiate_version(p: &Value, hello: Option<(u32, u32)>) -> Result<(u32, u32),
 
 /// Group `display` (G7): capability, write gate, then the group's own refusals (see `crate::display`).
 #[cfg(feature = "window")]
+fn resolve_launch_path(
+    bundle_id: Option<&str>,
+    app_path: Option<&str>,
+    simulated: bool,
+    stage: &'static str,
+) -> Result<String, RpcError> {
+    if let Some(ap) = app_path {
+        match std::fs::canonicalize(ap) {
+            Ok(canon) => return Ok(canon.to_string_lossy().into_owned()),
+            Err(e) => {
+                if simulated {
+                    return Err(RpcError::new(
+                        ErrorCode::NotFound,
+                        stage,
+                        format!("cannot resolve appPath `{ap}`: {e}"),
+                    )
+                    .reason("targetNotFound"));
+                }
+                return Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    stage,
+                    format!("cannot resolve appPath `{ap}`: {e}"),
+                )
+                .reason("targetNotFound"));
+            }
+        }
+    }
+    if let Some(bid) = bundle_id {
+        #[cfg(target_os = "macos")]
+        if let Some(path) = resolve_bundle_path_macos(bid) {
+            return Ok(path);
+        }
+        if simulated {
+            return Ok(format!("bundle://{bid}"));
+        }
+        return Err(RpcError::new(
+            ErrorCode::NotFound,
+            stage,
+            format!("cannot resolve bundleId `{bid}` to an app path"),
+        )
+        .reason("targetNotFound"));
+    }
+    Err(RpcError::new(
+        ErrorCode::BadRequest,
+        stage,
+        "launchApp requires bundleId or appPath",
+    )
+    .reason("badParams"))
+}
+
+#[cfg(all(feature = "window", target_os = "macos"))]
+fn resolve_bundle_path_macos(bundle_id: &str) -> Option<String> {
+    use std::ffi::{CString, c_void};
+    type CFTypeRef = *const c_void;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: CFTypeRef);
+        fn CFStringCreateWithCString(
+            alloc: CFTypeRef,
+            s: *const libc::c_char,
+            enc: u32,
+        ) -> CFTypeRef;
+        fn CFArrayGetCount(arr: CFTypeRef) -> isize;
+        fn CFArrayGetValueAtIndex(arr: CFTypeRef, idx: isize) -> CFTypeRef;
+        fn CFURLGetFileSystemRepresentation(
+            url: CFTypeRef,
+            resolve: u8,
+            buf: *mut u8,
+            max: isize,
+        ) -> u8;
+    }
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn LSCopyApplicationURLsForBundleIdentifier(
+            in_bundle_id: CFTypeRef,
+            out_error: *mut CFTypeRef,
+        ) -> CFTypeRef;
+    }
+    let cstr = CString::new(bundle_id).ok()?;
+    unsafe {
+        let cf_bid =
+            CFStringCreateWithCString(std::ptr::null(), cstr.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+        if cf_bid.is_null() {
+            return None;
+        }
+        let mut err: CFTypeRef = std::ptr::null();
+        let urls = LSCopyApplicationURLsForBundleIdentifier(cf_bid, &mut err);
+        CFRelease(cf_bid);
+        if !err.is_null() {
+            CFRelease(err);
+        }
+        if urls.is_null() {
+            return None;
+        }
+        let out = if CFArrayGetCount(urls) > 0 {
+            let url = CFArrayGetValueAtIndex(urls, 0);
+            if !url.is_null() {
+                let mut buf = vec![0u8; 4096];
+                if CFURLGetFileSystemRepresentation(url, 1, buf.as_mut_ptr(), buf.len() as isize)
+                    != 0
+                {
+                    buf.iter()
+                        .position(|b| *b == 0)
+                        .map(|n| String::from_utf8_lossy(&buf[..n]).into_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        CFRelease(urls);
+        out
+    }
+}
+
+#[cfg(feature = "window")]
+fn resolve_target_process(
+    sh: &Shared,
+    pid: i32,
+    simulated: bool,
+    stage: &'static str,
+) -> Result<(String, String, String), RpcError> {
+    if let Some(info) = crate::peer::inspect_process(pid) {
+        let exe_path = info.exe_path.ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::ConsentNeeded,
+                stage,
+                "cannot resolve process executable path",
+            )
+            .next("showHostConsent")
+        })?;
+        let app_name = std::path::Path::new(&exe_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        return Ok((exe_path, app_name, info.identity_token));
+    }
+    if simulated
+        && let Some(wp) = &sh.desktop.windows
+        && let Ok(ws) = wp.windows()
+        && let Some(w) = ws.into_iter().find(|w| w.pid == pid)
+    {
+        return Ok((
+            format!("synthetic://{}", w.app),
+            w.app.clone(),
+            format!("synthetic:pid:{pid}:{}", w.app),
+        ));
+    }
+    Err(RpcError::new(
+        ErrorCode::NotFound,
+        stage,
+        format!("cannot resolve process pid {pid}"),
+    )
+    .reason("targetNotFound"))
+}
+
+#[cfg(feature = "window")]
 fn window_manage_call(
     sh: &Arc<Shared>,
     session: &Option<Arc<Session>>,
+    peer_info: &crate::peer::PeerInfo,
     p: &Value,
+    in_batch: bool,
 ) -> Result<Value, RpcError> {
     use monio_native_core::window::{WindowFrame, WindowManageOp};
     const M: &str = "window.manage";
     let s = need_session(session)?;
+    let mut dialog_guard = Some(sh.dialog_gate.enter_suspendable(M)?);
     require(&s, "window.manage", M)?;
     let stopped = || RpcError::new(ErrorCode::Stopped, M, "session stopped");
     if !s.writable.load(Ordering::SeqCst) {
@@ -2956,12 +3237,42 @@ fn window_manage_call(
                 }
             } else if let Some(pid) = pid_arg {
                 if !is_pid_permitted(pid) {
-                    return Err(RpcError::new(
-                        ErrorCode::ConsentNeeded,
-                        M,
-                        "process not approved by host policy",
-                    )
-                    .next("showHostConsent"));
+                    if !matches!(sh.approve, Approve::None) {
+                        return Err(RpcError::new(
+                            ErrorCode::ConsentNeeded,
+                            M,
+                            "process not approved by host policy",
+                        )
+                        .next("showHostConsent"));
+                    }
+                    let (exe_path, app_name, identity_token) =
+                        resolve_target_process(sh, pid, wmp.is_simulated(), M)?;
+                    // Release our in-flight suspendable guard so DialogGate can drain cleanly.
+                    dialog_guard.take();
+                    let req = crate::approval::TargetApprovalRequest {
+                        peer: peer_info,
+                        session_id: &s.id,
+                        client_label: &s.client_label,
+                        subject: crate::approval::TargetApprovalSubject::ProcessFocus {
+                            pid,
+                            exe_path: &exe_path,
+                            app_name: &app_name,
+                            identity_token: &identity_token,
+                        },
+                    };
+                    approve_subject(sh, M, "process not approved by host policy", req, in_batch)?;
+                    if !s.writable.load(Ordering::SeqCst) {
+                        return Err(stopped());
+                    }
+                    // Post-Allow TOCTOU re-validation (F8): require same exe_path AND identity_token.
+                    let (exe2, _, id2) = resolve_target_process(sh, pid, wmp.is_simulated(), M)?;
+                    if exe2 != exe_path || id2 != identity_token {
+                        return Err(RpcError::new(
+                            ErrorCode::StaleTarget,
+                            M,
+                            "process changed while approval dialog was open",
+                        ));
+                    }
                 }
                 WindowManageOp::Focus {
                     window_id: None,
@@ -3003,9 +3314,9 @@ fn window_manage_call(
             if bundle_id.is_none() && app_path.is_none() {
                 return Err(bad("launchApp requires bundleId or appPath"));
             }
-            let permitted = match &sh.approve {
-                Approve::All => true,
-                Approve::None => false,
+            let static_ok = match &sh.approve {
+                Approve::All => Some(true),
+                Approve::None => None,
                 Approve::Apps(apps) => {
                     let b_ok = bundle_id.as_ref().is_some_and(|b| apps.contains(b));
                     let p_ok = app_path.as_ref().is_some_and(|ap| {
@@ -3015,10 +3326,10 @@ fn window_manage_call(
                                 .and_then(|s| s.to_str())
                                 .is_some_and(|stem| apps.iter().any(|a| a == stem))
                     });
-                    b_ok || p_ok
+                    Some(b_ok || p_ok)
                 }
             };
-            if !permitted {
+            if static_ok == Some(false) {
                 return Err(RpcError::new(
                     ErrorCode::ConsentNeeded,
                     M,
@@ -3026,9 +3337,56 @@ fn window_manage_call(
                 )
                 .next("showHostConsent"));
             }
-            WindowManageOp::LaunchApp {
-                bundle_id,
-                app_path,
+            if static_ok.is_none() {
+                let resolved_path = resolve_launch_path(
+                    bundle_id.as_deref(),
+                    app_path.as_deref(),
+                    wmp.is_simulated(),
+                    M,
+                )?;
+                dialog_guard.take();
+                let req = crate::approval::TargetApprovalRequest {
+                    peer: peer_info,
+                    session_id: &s.id,
+                    client_label: &s.client_label,
+                    subject: crate::approval::TargetApprovalSubject::AppLaunch {
+                        bundle_id: bundle_id.as_deref(),
+                        resolved_app_path: &resolved_path,
+                    },
+                };
+                approve_subject(
+                    sh,
+                    M,
+                    "host policy does not approve launching this app",
+                    req,
+                    in_batch,
+                )?;
+                if !s.writable.load(Ordering::SeqCst) {
+                    return Err(stopped());
+                }
+                // Post-Allow TOCTOU re-validation (F8): exact canonical path match.
+                let resolved_after = resolve_launch_path(
+                    bundle_id.as_deref(),
+                    app_path.as_deref(),
+                    wmp.is_simulated(),
+                    M,
+                )?;
+                if resolved_after != resolved_path {
+                    return Err(RpcError::new(
+                        ErrorCode::StaleTarget,
+                        M,
+                        "app path changed while approval dialog was open",
+                    ));
+                }
+                WindowManageOp::LaunchApp {
+                    bundle_id,
+                    app_path: Some(resolved_after),
+                }
+            } else {
+                WindowManageOp::LaunchApp {
+                    bundle_id,
+                    app_path,
+                }
             }
         }
         "killApp" => {
@@ -3045,22 +3403,62 @@ fn window_manage_call(
             if pid_arg == Some(std::process::id() as i32) {
                 return Err(bad("cannot kill host process"));
             }
-            let permitted = match &sh.approve {
-                Approve::All => true,
-                Approve::None => false,
+            let static_ok = match &sh.approve {
+                Approve::All => Some(true),
+                Approve::None => None,
                 Approve::Apps(apps) => {
                     let p_ok = pid_arg.is_some_and(is_pid_permitted);
                     let b_ok = bundle_id.as_ref().is_some_and(|b| apps.contains(b));
-                    p_ok || b_ok
+                    Some(p_ok || b_ok)
                 }
             };
-            if !permitted {
+            if static_ok == Some(false) {
                 return Err(RpcError::new(
                     ErrorCode::ConsentNeeded,
                     M,
                     "host policy does not approve terminating this app",
                 )
                 .next("showHostConsent"));
+            }
+            if static_ok.is_none() {
+                let resolved = if let Some(pid) = pid_arg {
+                    Some(resolve_target_process(sh, pid, wmp.is_simulated(), M)?)
+                } else {
+                    None
+                };
+                dialog_guard.take();
+                let req = crate::approval::TargetApprovalRequest {
+                    peer: peer_info,
+                    session_id: &s.id,
+                    client_label: &s.client_label,
+                    subject: crate::approval::TargetApprovalSubject::AppKill {
+                        pid: pid_arg,
+                        bundle_id: bundle_id.as_deref(),
+                        exe_path: resolved.as_ref().map(|(e, _, _)| e.as_str()),
+                        force,
+                    },
+                };
+                approve_subject(
+                    sh,
+                    M,
+                    "host policy does not approve terminating this app",
+                    req,
+                    in_batch,
+                )?;
+                if !s.writable.load(Ordering::SeqCst) {
+                    return Err(stopped());
+                }
+                // Post-Allow TOCTOU re-validation (F8): for kill by pid, require same exe_path AND identity_token.
+                if let (Some(pid), Some((exe_path, _, identity_token))) = (pid_arg, &resolved) {
+                    let (exe2, _, id2) = resolve_target_process(sh, pid, wmp.is_simulated(), M)?;
+                    if &exe2 != exe_path || &id2 != identity_token {
+                        return Err(RpcError::new(
+                            ErrorCode::StaleTarget,
+                            M,
+                            "process changed while approval dialog was open",
+                        ));
+                    }
+                }
             }
             WindowManageOp::KillApp {
                 pid: pid_arg,
@@ -3072,6 +3470,7 @@ fn window_manage_call(
     };
 
     let res = wmp.manage(&wm_op)?;
+    drop(dialog_guard);
     if !s.writable.load(Ordering::SeqCst) {
         return Err(stopped());
     }
@@ -3089,12 +3488,73 @@ fn display_call(
     peer_info: &crate::peer::PeerInfo,
     method: &str,
     p: &Value,
+    in_batch: bool,
 ) -> Result<Value, RpcError> {
     let s = need_session(session)?;
     require(&s, crate::display::NEEDS, method)?;
     let stopped = || RpcError::new(ErrorCode::Stopped, method, "session stopped");
     if !s.writable.load(Ordering::SeqCst) {
         return Err(stopped());
+    }
+    if method == "display.pick" {
+        let id = p
+            .get("displayId")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                RpcError::new(ErrorCode::BadRequest, method, "missing string `displayId`")
+                    .reason("badParams")
+            })?;
+        let (d, layout_gen) = sh.display.find_with_gen(method, id)?;
+        // A whole display shows everything on it: Approve::Apps stays strictly denied;
+        // Approve::None consults target_policy when configured.
+        let static_ok = match &sh.approve {
+            Approve::All => Some(true),
+            Approve::Apps(_) => Some(false),
+            Approve::None => None,
+        };
+        if static_ok == Some(false) {
+            return Err(RpcError::new(
+                ErrorCode::ConsentNeeded,
+                method,
+                "user has not approved this display",
+            )
+            .next("showHostConsent"));
+        }
+        if static_ok.is_none() {
+            let req = crate::approval::TargetApprovalRequest {
+                peer: peer_info,
+                session_id: &s.id,
+                client_label: &s.client_label,
+                subject: crate::approval::TargetApprovalSubject::Display {
+                    display_id: &d.id,
+                    primary: d.primary,
+                    pixel_size: d.pixel_size,
+                    layout_generation: layout_gen,
+                },
+            };
+            approve_subject(
+                sh,
+                "display.pick",
+                "user has not approved this display",
+                req,
+                in_batch,
+            )?;
+            if !s.writable.load(Ordering::SeqCst) {
+                return Err(stopped());
+            }
+            // Post-Allow TOCTOU re-validation (F22): require same layout_generation AND pixel_size.
+            let (d2, layout_gen2) = sh.display.find_with_gen(method, id)?;
+            if layout_gen2 != layout_gen || d2.pixel_size != d.pixel_size {
+                return Err(RpcError::new(
+                    ErrorCode::StaleTarget,
+                    method,
+                    "display layout changed while approval dialog was open",
+                )
+                .next("display.list"));
+            }
+        }
+        return sh.display.record_approved(&s.id, method, &d.id);
     }
     if method == "display.snapshot" {
         require_data_channel_ready(&s, peer_info, method)?;
@@ -3176,6 +3636,11 @@ fn menu_call(
     p: &Value,
 ) -> Result<Value, RpcError> {
     let s = need_session(session)?;
+    let _dialog_guard = if method == "menu.invoke" {
+        Some(sh.dialog_gate.enter_suspendable("menu.invoke")?)
+    } else {
+        None
+    };
     let cap = if method == "menu.list" {
         "menu.read"
     } else {
@@ -3479,19 +3944,20 @@ fn traj_dispatch(
     challenge: &mut Option<String>,
     client_ver: &mut Option<(u32, u32)>,
     conn_key: &mut Option<String>,
+    in_batch: bool,
 ) -> Result<Value, RpcError> {
     let watched = session
         .clone()
         .filter(|_| sh.traj.watching() && crate::trajectory::observed(method));
     let Some(s) = watched else {
         return dispatch(
-            sh, peer_info, method, p, authed, session, challenge, client_ver, conn_key,
+            sh, peer_info, method, p, authed, session, challenge, client_ver, conn_key, in_batch,
         );
     };
     sh.traj.gate(&s.id, method)?;
     let params = p.clone();
     let res = dispatch(
-        sh, peer_info, method, p, authed, session, challenge, client_ver, conn_key,
+        sh, peer_info, method, p, authed, session, challenge, client_ver, conn_key, in_batch,
     );
     sh.traj.after(
         &s.id,
@@ -3574,6 +4040,7 @@ fn input_act(
         Action, ElementRef, MAX_INPUT_TEXT, MODIFIERS, OPS, secure_field,
     };
     let s = need_session(session)?;
+    let _dialog_guard = sh.dialog_gate.enter_suspendable("input.act")?;
     require(&s, "input.control", "input.act")?;
     let stopped = || {
         RpcError::new(
@@ -3949,6 +4416,7 @@ mod tests {
                 preauth_ms: 0,
                 lease_ms: 0,
                 session_policy: None,
+                target_policy: None,
                 require_challenge: true,
                 peer_requirement: None,
             },
@@ -4002,6 +4470,7 @@ mod tests {
                 preauth_ms: 0,
                 lease_ms: 0,
                 session_policy: None,
+                target_policy: None,
                 require_challenge: true,
                 peer_requirement: None,
             },
@@ -4038,6 +4507,7 @@ mod tests {
                 preauth_ms: 0,
                 lease_ms: 0,
                 session_policy: None,
+                target_policy: None,
                 require_challenge: false,
                 peer_requirement: None,
             },
@@ -4172,6 +4642,7 @@ mod tests {
                     preauth_ms: 0,
                     lease_ms: 0,
                     session_policy: None,
+                    target_policy: None,
                     require_challenge: true,
                     peer_requirement: None,
                 },
@@ -4213,6 +4684,7 @@ mod tests {
                 preauth_ms: 0,
                 lease_ms: 0,
                 session_policy: None,
+                target_policy: None,
                 require_challenge: true,
                 peer_requirement: None,
             },
@@ -4238,6 +4710,7 @@ mod tests {
                 preauth_ms: 0,
                 lease_ms: 0,
                 session_policy: None,
+                target_policy: None,
                 require_challenge: true,
                 peer_requirement: None,
             },
@@ -4401,6 +4874,8 @@ mod tests {
             approve: Approve::All,
             host_caps: vec!["screen.read".into()],
             policy: None,
+            target_policy: None,
+            dialog_gate: Arc::new(crate::approval::DialogGate::new()),
             deadlines: Mutex::new(Vec::new()),
             tickets: Mutex::new(HashMap::new()),
             require_challenge: true,
@@ -4537,6 +5012,7 @@ mod tests {
             hard_until: std::time::Instant::now() + Duration::from_secs(60),
             conn_key: conn_key.map(String::from),
             client_version: ver,
+            client_label: String::new(),
             data_streams: Mutex::new(Vec::new()),
         };
 

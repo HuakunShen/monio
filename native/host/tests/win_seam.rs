@@ -29,6 +29,7 @@ fn windows_host_starts_over_named_pipe_and_serves_process_bound_data_channel() {
             preauth_ms: 0,
             lease_ms: 0,
             session_policy: None,
+            target_policy: None,
             require_challenge: false,
             peer_requirement: None,
         },

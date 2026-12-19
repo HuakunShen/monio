@@ -110,6 +110,7 @@ let package = Package(
     .target(name: "MonioPermissionGuide", dependencies: ["MonioConsent"]),
     .executableTarget(name: "MonioDemoApp", dependencies: ["MonioPermissionGuide"]),
     .executableTarget(name: "MonioApprover", dependencies: ["MonioPermissionGuide"]),
+    .testTarget(name: "MonioApproverTests", dependencies: ["MonioApprover"]),
     .executableTarget(name: "MonioCaptureHelper", dependencies: ["MonioConsent", "MonioCapture"]),
     .executableTarget(name: "MonioWindowHelper"),
     .executableTarget(name: "MonioWindowManageHelper", swiftSettings: [.swiftLanguageMode(.v5)]),

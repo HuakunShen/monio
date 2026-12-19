@@ -157,6 +157,7 @@ pub fn host(tag: &str, o: Opts) -> H {
             preauth_ms: 0,
             lease_ms: o.lease_ms,
             session_policy: None,
+            target_policy: None,
             require_challenge: false,
             peer_requirement: None,
         },

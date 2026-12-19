@@ -15,17 +15,21 @@ public struct HostOptions: Sendable {
   public var extraArguments: [String]
   /// Child environment. Defaults to this process's environment.
   public var environment: [String: String]
+  /// Optional external approver binary for dynamic per-target prompts (`--target-approval-cmd`).
+  public var targetApproverBinary: URL?
 
   public init(
     hostBinary: URL,
     runtimeDir: URL,
     extraArguments: [String] = [],
-    environment: [String: String] = ProcessInfo.processInfo.environment
+    environment: [String: String] = ProcessInfo.processInfo.environment,
+    targetApproverBinary: URL? = nil
   ) {
     self.hostBinary = hostBinary
     self.runtimeDir = runtimeDir
     self.extraArguments = extraArguments
     self.environment = environment
+    self.targetApproverBinary = targetApproverBinary
   }
 }
 
@@ -232,8 +236,11 @@ enum HostLauncher {
     posix_spawn_file_actions_adddup2(&fa, stderrWrite, 2)
     posix_spawn_file_actions_adddup2(&fa, tokenRead, 3)
 
-    let argvStrings = [options.hostBinary.path, "--runtime-dir", options.runtimeDir.path,
+    var argvStrings = [options.hostBinary.path, "--runtime-dir", options.runtimeDir.path,
                        "--token-fd", "3", "--require-challenge"] + options.extraArguments
+    if let approver = options.targetApproverBinary {
+      argvStrings += ["--target-approval-cmd", approver.path]
+    }
     let argv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
     defer { for p in argv { free(p) } }
     let envStrings = options.environment.map { "\($0.key)=\($0.value)" }

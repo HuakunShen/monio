@@ -108,7 +108,7 @@ final class HostHandleV02Tests: XCTestCase {
     let c = try h.connect(label: "v02-scope")
     let s = try c.openSession()
     XCTAssertTrue(s.hasPrefix(c.hostId + "."), "session \(s) must carry the host id \(c.hostId)")
-    XCTAssertEqual(c.hostVersion, "0.2")
+    XCTAssertEqual(c.hostVersion, "0.3")
     c.close()
     try h.stop()
   }

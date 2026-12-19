@@ -30,6 +30,7 @@ fn cfg(d: &Path, token: Option<&str>) -> HostConfig {
         preauth_ms: 0,
         lease_ms: 0,
         session_policy: None,
+        target_policy: None,
         require_challenge: false,
         peer_requirement: None,
     }
@@ -205,6 +206,7 @@ fn windows_start_with_serves_ws5b_data_channel_and_refuses_forged_attach() {
         preauth_ms: 0,
         lease_ms: 0,
         session_policy: None,
+        target_policy: None,
         require_challenge: true,
         peer_requirement: None,
     };
