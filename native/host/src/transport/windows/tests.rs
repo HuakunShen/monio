@@ -2,9 +2,9 @@ use super::admit::{AdmitRefusal, admit_with_facts, evaluate_client_token};
 use super::pipe::{PIPE_BUFFER_BYTES, PIPE_POOL, PipeStream};
 use super::pool::{PipePoolListener, SlotDropAudit};
 use super::security::{
-    HostTokenFacts, build_pipe_init_sddl, build_pipe_sddl, create_non_inheritable_event,
-    create_pipe_instance, create_pipe_instance_with_flags, host_facts_from_current_process,
-    parse_sddl, sid_to_string,
+    HostTokenFacts, apply_hardened_pipe_dacl, build_pipe_init_sddl, build_pipe_sddl,
+    create_non_inheritable_event, create_pipe_instance, create_pipe_instance_with_flags,
+    host_facts_from_current_process, parse_sddl, read_pipe_dacl_sddl, sid_to_string,
 };
 use super::{OwnedHandle, wide};
 use monio_native_core::wire;
@@ -162,13 +162,7 @@ fn bind_pool_two_phase(
 ) -> std::io::Result<(PipePoolListener, super::pool::PoolLock)> {
     let facts = host_facts_from_current_process().unwrap();
     let init_sddl = build_pipe_init_sddl(&facts);
-    PipePoolListener::bind(
-        pipe_name,
-        &init_sddl,
-        Some(hardened_sddl),
-        pool_size,
-        lock_file,
-    )
+    PipePoolListener::bind(pipe_name, &init_sddl, hardened_sddl, pool_size, lock_file)
 }
 
 #[test]
@@ -1041,6 +1035,45 @@ fn ws1a_child_helper() {
             let _ = std::fs::remove_file(&ep_path);
             let _ = stall_tx.send(());
             std::fs::write(&out_path, b"OK").unwrap();
+        }
+        "b3_1_write_dac_race" => {
+            let pipe_name = std::env::var("MONIO_WS1A_PIPE").unwrap();
+            let ready_path = std::env::var("MONIO_WS1A_READY").unwrap();
+            let go_path = std::path::PathBuf::from(std::env::var("MONIO_WS1A_GO").unwrap());
+            let out_path = std::env::var("MONIO_WS1A_OUT").unwrap();
+            let restore_sddl = std::env::var("MONIO_WS1A_SDDL").unwrap();
+            let w_pipe = wide(&pipe_name);
+            let h = unsafe {
+                CreateFileW(
+                    PCWSTR(w_pipe.as_ptr()),
+                    0x0004_0000, // WRITE_DAC
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            };
+            match h {
+                Ok(raw) => {
+                    let owned = OwnedHandle::new(raw);
+                    std::fs::write(&ready_path, b"OK").unwrap();
+                    let dl = Instant::now() + Duration::from_secs(10);
+                    while !go_path.exists() {
+                        assert!(Instant::now() < dl, "b3_1_write_dac_race go timeout");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let rc = apply_hardened_pipe_dacl(owned.raw(), &restore_sddl)
+                        .err()
+                        .and_then(|e| e.raw_os_error())
+                        .unwrap_or(0);
+                    std::fs::write(&out_path, format!("ATTACK_RC={rc}")).unwrap();
+                }
+                Err(e) => {
+                    let code = e.code().0 as u32 & 0xFFFF;
+                    std::fs::write(&ready_path, format!("OPEN_ERR={code}")).unwrap();
+                }
+            }
         }
         other => panic!("unknown MONIO_WS1A_CHILD_ROLE: {other}"),
     }
@@ -2006,7 +2039,7 @@ fn ws1a_nc_2_write_dac_refused_and_missing_ow_negative_control() {
         );
         let pname = unique_test_pipe("nc2-nc");
         let (listener, mut lock) =
-            PipePoolListener::bind(&pname, &no_ow_sddl, None, PIPE_POOL, None).unwrap();
+            PipePoolListener::bind_unhardened(&pname, &no_ow_sddl, PIPE_POOL, None).unwrap();
 
         let st = std::process::Command::new(&exe)
             .args([
@@ -2144,7 +2177,7 @@ fn ws1a_mf3_overlapped_cancelled_before_drop_on_spawn_fail_and_panic_and_nc() {
         let res = PipePoolListener::bind_with_test_hooks(
             &pname,
             &init_sddl,
-            Some(&sddl),
+            &sddl,
             PIPE_POOL,
             None,
             Some(audit.clone()),
@@ -2181,7 +2214,7 @@ fn ws1a_mf3_overlapped_cancelled_before_drop_on_spawn_fail_and_panic_and_nc() {
         let (listener, mut lock) = PipePoolListener::bind_with_test_hooks(
             &pname,
             &init_sddl,
-            Some(&sddl),
+            &sddl,
             PIPE_POOL,
             None,
             Some(audit.clone()),
@@ -2320,7 +2353,7 @@ fn ws1a_t_shut_2_3_and_4p_basics() {
         let init_sddl = build_pipe_init_sddl(&facts);
         let p_47 = unique_test_pipe("tshut4p-hardened");
         let (l47, mut lock47) =
-            PipePoolListener::bind_with_max(&p_47, &init_sddl, Some(&sddl), 47, 48, None).unwrap();
+            PipePoolListener::bind_with_max(&p_47, &init_sddl, &sddl, 47, 48, None).unwrap();
         assert_eq!(
             try_create_raw_pipe(&p_47, true, 48),
             Err(ERROR_ACCESS_DENIED.0)
@@ -2335,7 +2368,7 @@ fn ws1a_t_shut_2_3_and_4p_basics() {
 
         let p_47_nc = unique_test_pipe("tshut4p-nc");
         let (l47_nc, mut lock47_nc) =
-            PipePoolListener::bind_with_max(&p_47_nc, &init_sddl, None, 47, 48, None).unwrap();
+            PipePoolListener::bind_with_max_unhardened(&p_47_nc, &init_sddl, 47, 48, None).unwrap();
         assert_eq!(try_create_raw_pipe(&p_47_nc, false, 48), Ok(()));
         l47_nc.stop(&mut lock47_nc);
         drop(l47_nc);
@@ -2466,14 +2499,11 @@ fn ws1a_t_shut_4_and_4c_second_process_and_endpoint_ordering() {
             "tshut4c-nc"
         });
         let init_sddl = build_pipe_init_sddl(&facts);
-        let (listener, mut lock) = PipePoolListener::bind(
-            &p_bug,
-            &init_sddl,
-            if hardened { Some(&sddl) } else { None },
-            PIPE_POOL,
-            None,
-        )
-        .unwrap();
+        let (listener, mut lock) = if hardened {
+            PipePoolListener::bind(&p_bug, &init_sddl, &sddl, PIPE_POOL, None).unwrap()
+        } else {
+            PipePoolListener::bind_unhardened(&p_bug, &init_sddl, PIPE_POOL, None).unwrap()
+        };
         std::fs::write(&ep, p_bug.as_bytes()).unwrap();
         lock.set_endpoint_path(ep.clone());
         lock.set_test_v03_close_before_unlink(true);
@@ -2990,7 +3020,7 @@ fn ws1a_p2_8_two_phase_client_connect_recycle_and_free_slot_block() {
     {
         let pname = unique_test_pipe("p28-pos");
         let (listener, mut lock) =
-            PipePoolListener::bind(&pname, &init_sddl, Some(&hardened_sddl), 4, None).unwrap();
+            PipePoolListener::bind(&pname, &init_sddl, &hardened_sddl, 4, None).unwrap();
         for i in 0..12u32 {
             let cli = open_client_handle(&pname, 0);
             let mut srv = listener.accept().unwrap();
@@ -3017,7 +3047,7 @@ fn ws1a_p2_8_two_phase_client_connect_recycle_and_free_slot_block() {
     {
         let pname = unique_test_pipe("p28-neg-free");
         let (listener, mut lock) =
-            PipePoolListener::bind_with_max(&pname, &init_sddl, Some(&hardened_sddl), 4, 5, None)
+            PipePoolListener::bind_with_max(&pname, &init_sddl, &hardened_sddl, 4, 5, None)
                 .unwrap();
         assert_eq!(
             try_create_raw_pipe(&pname, true, 5),
@@ -3052,21 +3082,201 @@ fn ws1a_p2_8_two_phase_client_connect_recycle_and_free_slot_block() {
         drop(lock);
     }
 
-    // 3) Phase-2 fail-closed check (Win11 Part 2 regression): if Phase-1 includes (A;;RC;;;OW),
-    //    SetSecurityInfo fails with ERROR_ACCESS_DENIED (5) and bind closes all pool handles.
+    // 3) B3-2: Phase-2 fail-closed check (Win11 Part 2 regression): use Phase-1 SDDL with
+    //    0x0012019F + (A;;RC;;;OW) so Phase 1 creates BOTH instances cleanly and actually reaches
+    //    Phase 2 SetSecurityInfo, which fails with ERROR_ACCESS_DENIED (5) and closes all handles.
     {
+        let init_with_ow = format!(
+            "O:{}D:P(A;;0x0012019F;;;{})(A;;RC;;;OW)S:(ML;;NWNR;;;ME)",
+            facts.user_sid, facts.logon_sid
+        );
+        let audit = SlotDropAudit::new();
         let pname = unique_test_pipe("p28-phase2-fail");
-        let res = PipePoolListener::bind(&pname, &hardened_sddl, Some(&hardened_sddl), 2, None);
+        let res = PipePoolListener::bind_with_phase_hooks(
+            &pname,
+            &init_with_ow,
+            &hardened_sddl,
+            2,
+            2,
+            Some(audit.clone()),
+            None,
+            None,
+        );
         let err = match res {
             Ok(_) => panic!("Phase 2 must fail when Phase-1 SDDL includes (A;;RC;;;OW)"),
             Err(e) => e,
         };
         assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32));
         assert_eq!(
+            audit.armed_on_drop.load(Ordering::SeqCst),
+            0,
+            "instances must never be armed if Phase 2 fails"
+        );
+        assert_eq!(
             try_open_raw_client(&pname).err(),
             Some(ERROR_FILE_NOT_FOUND.0)
         );
     }
+}
+
+#[test]
+fn ws1a_b3_1_foreign_write_dac_race_and_b3_4_narrowed_handle() {
+    let facts = host_facts_from_current_process().unwrap();
+    let init_sddl = build_pipe_init_sddl(&facts);
+    let hardened_sddl = build_pipe_sddl(&facts);
+    let exe = std::env::current_exe().unwrap();
+    let tmp = std::env::temp_dir().join(format!("monio-b31-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1) B3-1 + B3-4 race test: spawn a second same-user process that opens WRITE_DAC during
+    //    Phase 1 (between CreateNamedPipeW and SetSecurityInfo). After bind completes Phase 2
+    //    (SetSecurityInfo -> DisconnectNamedPipe -> readback -> DuplicateHandle -> arm):
+    //    - foreign post-Phase-2 SetSecurityInfo MUST fail (233 ERROR_PIPE_NOT_CONNECTED or 5)
+    //    - live pool DACL still matches hardened (0x0012019B + (A;;RC;;;OW))
+    //    - SetSecurityInfo on narrowed handle 0 MUST fail with ERROR_ACCESS_DENIED (5)
+    //    - free-slot CreateNamedPipeW MUST fail with ERROR_ACCESS_DENIED (5)
+    {
+        let pname = unique_test_pipe("b31-race");
+        let ready = tmp.join("ready.txt");
+        let go = tmp.join("go.txt");
+        let out = tmp.join("out.txt");
+
+        let child_slot: Arc<std::sync::Mutex<Option<std::process::Child>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let child_slot_c = child_slot.clone();
+        let pname_c = pname.clone();
+        let exe_c = exe.clone();
+        let ready_c = ready.clone();
+        let go_c = go.clone();
+        let out_c = out.clone();
+        let init_c = init_sddl.clone();
+
+        let (listener, mut lock) = PipePoolListener::bind_with_phase_hooks(
+            &pname,
+            &init_sddl,
+            &hardened_sddl,
+            4,
+            5,
+            None,
+            Some(Box::new(move || {
+                let mut child = std::process::Command::new(&exe_c)
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "transport::windows::tests::ws1a_child_helper",
+                        "--nocapture",
+                    ])
+                    .env("MONIO_WS1A_CHILD_ROLE", "b3_1_write_dac_race")
+                    .env("MONIO_WS1A_PIPE", &pname_c)
+                    .env("MONIO_WS1A_READY", &ready_c)
+                    .env("MONIO_WS1A_GO", &go_c)
+                    .env("MONIO_WS1A_OUT", &out_c)
+                    .env("MONIO_WS1A_SDDL", &init_c)
+                    .spawn()
+                    .unwrap();
+                let dl = Instant::now() + Duration::from_secs(5);
+                while !ready_c.exists() {
+                    if let Some(st) = child.try_wait().unwrap() {
+                        panic!("b3_1_write_dac_race exited early: {st}");
+                    }
+                    assert!(Instant::now() < dl, "b3_1_write_dac_race ready timeout");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(
+                    std::fs::read_to_string(&ready_c).unwrap(),
+                    "OK",
+                    "test precondition: foreign process must open WRITE_DAC during Phase 1"
+                );
+                *child_slot_c.lock().unwrap() = Some(child);
+            })),
+            None,
+        )
+        .unwrap();
+
+        std::fs::write(&go, b"1").unwrap();
+        let mut child = child_slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("child spawned in after_create hook");
+        assert!(child.wait().unwrap().success());
+        let attack = std::fs::read_to_string(&out).unwrap();
+        let rc: i32 = attack
+            .strip_prefix("ATTACK_RC=")
+            .expect("ATTACK_RC prefix")
+            .parse()
+            .unwrap();
+        assert!(
+            rc == 233 || rc == ERROR_ACCESS_DENIED.0 as i32,
+            "foreign WRITE_DAC SetSecurityInfo must fail after DisconnectNamedPipe, got {rc}"
+        );
+
+        let raw_h0 = HANDLE(lock.core().test_raw_handle(0) as *mut std::ffi::c_void);
+        let dacl = read_pipe_dacl_sddl(raw_h0).unwrap();
+        assert!(
+            dacl.contains("0x12019b") && dacl.contains("(A;;RC;;;OW)"),
+            "unexpected hardened DACL after foreign attack: {dacl}"
+        );
+        let self_ssi = apply_hardened_pipe_dacl(raw_h0, &init_sddl)
+            .err()
+            .expect("narrowed handle 0 must not allow SetSecurityInfo");
+        assert_eq!(
+            self_ssi.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED.0 as i32),
+            "B3-4 narrowed handle 0 must fail SetSecurityInfo with ERROR_ACCESS_DENIED"
+        );
+        assert_eq!(
+            try_create_raw_pipe(&pname, false, 5),
+            Err(ERROR_ACCESS_DENIED.0),
+            "free-slot CreateNamedPipeW must fail with ERROR_ACCESS_DENIED"
+        );
+
+        // Positive client check across the narrowed handle pool.
+        let cli = open_client_handle(&pname, 0);
+        let mut srv = listener.accept().unwrap();
+        write_all_sync_handle(cli.raw(), b"B34");
+        let mut got = [0u8; 3];
+        srv.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"B34");
+        drop((srv, cli));
+
+        listener.stop(&mut lock);
+        drop((listener, lock));
+    }
+
+    // 2) B3-1 readback-mismatch negative test: hook reverts DACL right before readback;
+    //    bind MUST fail closed with InvalidData and 0 leaked/armed handles.
+    {
+        let pname = unique_test_pipe("b31-readback-fail");
+        let audit = SlotDropAudit::new();
+        let init_c = init_sddl.clone();
+        let res = PipePoolListener::bind_with_phase_hooks(
+            &pname,
+            &init_sddl,
+            &hardened_sddl,
+            2,
+            2,
+            Some(audit.clone()),
+            None,
+            Some(Box::new(move |h0| {
+                apply_hardened_pipe_dacl(h0, &init_c).unwrap();
+            })),
+        );
+        let err = match res {
+            Ok(_) => panic!("bind must fail closed on DACL readback mismatch"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("mismatch"));
+        assert_eq!(audit.armed_on_drop.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            try_open_raw_client(&pname).err(),
+            Some(ERROR_FILE_NOT_FOUND.0)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// P-02 SSH Session 0 server role (marked #[ignore] because plain cargo test has only one logon).
@@ -3101,7 +3311,7 @@ fn two_logon_server() {
         facts.user_sid, facts.logon_sid, facts.session_id, mode, expect, timeout_ms
     );
     let (listener, mut lock) = if mode.starts_with("widened:") {
-        PipePoolListener::bind(&pipe_name, &sddl, None, PIPE_POOL, None).unwrap()
+        PipePoolListener::bind_unhardened(&pipe_name, &sddl, PIPE_POOL, None).unwrap()
     } else {
         bind_pool_two_phase(&pipe_name, &sddl, PIPE_POOL, None).unwrap()
     };

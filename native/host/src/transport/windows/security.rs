@@ -1,11 +1,12 @@
 use super::{OwnedHandle, wide};
 use std::io;
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL,
-    INVALID_HANDLE_VALUE, LocalFree,
+    DUPLICATE_HANDLE_OPTIONS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_SUCCESS,
+    GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_KERNEL_OBJECT, SetSecurityInfo,
 };
 use windows::Win32::Security::{
@@ -28,6 +29,9 @@ const SE_GROUP_ENABLED: u32 = 0x0000_0004;
 const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
 /// `WRITE_DAC` handle access flag for Phase-1 pipe handle 0 only (never placed in any SDDL ACE).
 const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
+/// Exact narrowed access mask for pool handle 0 after Phase-2 DACL tightening (`B3-4`):
+/// read/write/EA/attributes + `READ_CONTROL` + `SYNCHRONIZE`, without `WRITE_DAC` or `0x0004`.
+const PIPE_NARROWED_ACCESS: u32 = 0x0012_019B;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostTokenFacts {
@@ -160,18 +164,104 @@ pub(crate) fn build_pipe_sddl(facts: &HostTokenFacts) -> String {
 /// instances `1..pool_size-1`, and intentionally omits `(A;;RC;;;OW)` during Phase 1: on
 /// Windows 11, including `(A;;RC;;;OW)` at creation time strips owner `WRITE_DAC` from handle 0
 /// even when `dwOpenMode |= WRITE_DAC` is passed, causing Phase-2 `SetSecurityInfo` to fail with
-/// `ERROR_ACCESS_DENIED` (5). Immediately after all instances exist and are armed (and strictly
-/// before publishing any endpoint file), Phase 2 calls [`apply_hardened_pipe_dacl`] on handle 0 to
-/// switch to [`build_pipe_sddl`] (`0x0012019B` + `(A;;RC;;;OW)`).
+/// `ERROR_ACCESS_DENIED` (5).
 ///
-/// Security note (Win11 probe Part 3D): handle 0 retains its handle-level `WRITE_DAC` access right
-/// even after `(A;;RC;;;OW)` is applied; it must remain strictly private to the host pool and
-/// never be duplicated or exposed.
+/// Before arming (`ConnectNamedPipe`) or publishing any endpoint file (`B3-1` / `B3-4`), Phase 2:
+/// 1. calls [`apply_hardened_pipe_dacl`] on handle 0 to switch to [`build_pipe_sddl`]
+///    (`0x0012019B` + `(A;;RC;;;OW)`),
+/// 2. calls `DisconnectNamedPipe` on every instance (severs any foreign `WRITE_DAC` handle opened
+///    during Phase 1 so later `SetSecurityInfo` fails with `ERROR_PIPE_NOT_CONNECTED` = 233),
+/// 3. verifies the read-back DACL matches the expected hardened DACL via
+///    [`verify_hardened_pipe_dacl`], and
+/// 4. replaces handle 0 via [`narrow_pipe_handle`] (`DuplicateHandle(..., 0x0012_019B, FALSE, 0)`)
+///    and closes the original handle so zero `WRITE_DAC` right remains for the host's lifetime.
 pub(crate) fn build_pipe_init_sddl(facts: &HostTokenFacts) -> String {
     format!(
         "O:{}D:P(A;;0x0012019F;;;{})S:(ML;;NWNR;;;ME)",
         facts.user_sid, facts.logon_sid
     )
+}
+
+fn dacl_sddl_from_sd(sd: PSECURITY_DESCRIPTOR) -> io::Result<String> {
+    let mut p = PWSTR::null();
+    let mut len = 0u32;
+    unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &mut p,
+            Some(&mut len),
+        )
+        .map_err(|_| io::Error::last_os_error())?;
+        if p.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ConvertSecurityDescriptorToStringSecurityDescriptorW returned null",
+            ));
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len as usize));
+        let _ = LocalFree(Some(HLOCAL(p.0.cast())));
+        Ok(s.trim_end_matches('\0').to_string())
+    }
+}
+
+/// Reads back the canonical DACL SDDL string from a live kernel handle via `GetSecurityInfo`.
+pub(crate) fn read_pipe_dacl_sddl(handle: HANDLE) -> io::Result<String> {
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut sd),
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(rc.0 as i32));
+    }
+    let _guard = SecurityDescriptor(sd);
+    dacl_sddl_from_sd(sd)
+}
+
+/// Verifies that `handle`'s live DACL matches `hardened_sddl` after canonicalization by Windows.
+pub(crate) fn verify_hardened_pipe_dacl(handle: HANDLE, hardened_sddl: &str) -> io::Result<()> {
+    let expected_sd = parse_sddl(hardened_sddl)?;
+    let expected = dacl_sddl_from_sd(expected_sd.0)?;
+    let actual = read_pipe_dacl_sddl(handle)?;
+    if actual != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("pipe DACL readback mismatch: got {actual}, expected {expected}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Duplicates a pipe handle narrowed to `PIPE_NARROWED_ACCESS` (`0x0012_019B`), stripping
+/// `WRITE_DAC` and `FILE_CREATE_PIPE_INSTANCE` (`0x0004`) while preserving pipe I/O (`B3-4`).
+pub(crate) fn narrow_pipe_handle(handle: HANDLE) -> io::Result<OwnedHandle> {
+    let cur = unsafe { GetCurrentProcess() };
+    let mut dup = HANDLE::default();
+    unsafe {
+        DuplicateHandle(
+            cur,
+            handle,
+            cur,
+            &mut dup,
+            PIPE_NARROWED_ACCESS,
+            false,
+            DUPLICATE_HANDLE_OPTIONS(0),
+        )
+        .map_err(|_| io::Error::last_os_error())?;
+    }
+    let owned = OwnedHandle::new(dup);
+    debug_assert!(owned.is_non_inheritable());
+    Ok(owned)
 }
 
 /// Applies the protected DACL from `hardened_sddl` onto an existing pipe handle via
