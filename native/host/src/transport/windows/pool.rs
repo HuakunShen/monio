@@ -2,6 +2,7 @@ use super::OwnedHandle;
 use super::pipe::{PIPE_BUFFER_BYTES, PipeStream};
 use super::security::{
     apply_hardened_pipe_dacl, create_non_inheritable_event, create_pipe_instance_inner,
+    narrow_pipe_handle, verify_hardened_pipe_dacl,
 };
 use std::collections::VecDeque;
 use std::io::{self, Write};
@@ -216,6 +217,11 @@ impl PoolCore {
     #[cfg(test)]
     pub(crate) fn test_rearm_count(&self) -> usize {
         self.test_rearm_count.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_raw_handle(&self, idx: usize) -> usize {
+        self.test_all_raw_handles.lock().unwrap()[idx]
     }
 
     #[cfg(test)]
@@ -670,13 +676,15 @@ pub(crate) struct PipePoolListener {
 }
 
 impl PipePoolListener {
-    /// Creates all `pool_size` instances (instance 0 with `FILE_FLAG_FIRST_PIPE_INSTANCE`),
-    /// arms every instance, optionally applies Phase-2 `hardened_sddl` via `SetSecurityInfo` on
-    /// handle 0 before returning, and starts the single pool thread.
+    /// Creates all `pool_size` instances (instance 0 with `FILE_FLAG_FIRST_PIPE_INSTANCE` and
+    /// handle-only `WRITE_DAC`), applies Phase-2 `hardened_sddl` via `SetSecurityInfo`, calls
+    /// `DisconnectNamedPipe` on every instance to sever any Phase-1 foreign handle, verifies the
+    /// read-back DACL, narrows handle 0 via `DuplicateHandle(..., 0x0012_019B)` and closes the
+    /// original handle, and only then arms `ConnectNamedPipe` and starts the pool thread.
     pub(crate) fn bind(
         pipe_name: &str,
         init_sddl: &str,
-        hardened_sddl: Option<&str>,
+        hardened_sddl: &str,
         pool_size: u32,
         lock_file: Option<OwnedHandle>,
     ) -> io::Result<(Self, PoolLock)> {
@@ -693,7 +701,7 @@ impl PipePoolListener {
     pub(crate) fn bind_with_max(
         pipe_name: &str,
         init_sddl: &str,
-        hardened_sddl: Option<&str>,
+        hardened_sddl: &str,
         pool_size: u32,
         max_instances: u32,
         lock_file: Option<OwnedHandle>,
@@ -701,11 +709,53 @@ impl PipePoolListener {
         Self::bind_inner(
             pipe_name,
             init_sddl,
-            hardened_sddl,
+            Some(hardened_sddl),
             pool_size,
             max_instances,
             lock_file,
             #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+            |f| {
+                std::thread::Builder::new()
+                    .name("monio-pipe-pool".into())
+                    .spawn(f)
+            },
+        )
+    }
+
+    /// Test-only un-hardened single-phase bind for custom-SDDL fixtures and negative controls.
+    #[cfg(test)]
+    pub(crate) fn bind_unhardened(
+        pipe_name: &str,
+        sddl: &str,
+        pool_size: u32,
+        lock_file: Option<OwnedHandle>,
+    ) -> io::Result<(Self, PoolLock)> {
+        Self::bind_with_max_unhardened(pipe_name, sddl, pool_size, pool_size, lock_file)
+    }
+
+    /// Test-only un-hardened single-phase bind with explicit `max_instances`.
+    #[cfg(test)]
+    pub(crate) fn bind_with_max_unhardened(
+        pipe_name: &str,
+        sddl: &str,
+        pool_size: u32,
+        max_instances: u32,
+        lock_file: Option<OwnedHandle>,
+    ) -> io::Result<(Self, PoolLock)> {
+        Self::bind_inner(
+            pipe_name,
+            sddl,
+            None,
+            pool_size,
+            max_instances,
+            lock_file,
+            None,
+            None,
             None,
             |f| {
                 std::thread::Builder::new()
@@ -719,7 +769,7 @@ impl PipePoolListener {
     pub(crate) fn bind_with_test_hooks<F>(
         pipe_name: &str,
         init_sddl: &str,
-        hardened_sddl: Option<&str>,
+        hardened_sddl: &str,
         pool_size: u32,
         lock_file: Option<OwnedHandle>,
         drop_audit: Option<Arc<SlotDropAudit>>,
@@ -731,12 +781,44 @@ impl PipePoolListener {
         Self::bind_inner(
             pipe_name,
             init_sddl,
-            hardened_sddl,
+            Some(hardened_sddl),
             pool_size,
             pool_size,
             lock_file,
             drop_audit,
+            None,
+            None,
             |f| spawner(Box::new(f)),
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_with_phase_hooks(
+        pipe_name: &str,
+        init_sddl: &str,
+        hardened_sddl: &str,
+        pool_size: u32,
+        max_instances: u32,
+        drop_audit: Option<Arc<SlotDropAudit>>,
+        after_create: Option<Box<dyn FnOnce()>>,
+        before_readback: Option<Box<dyn FnOnce(HANDLE)>>,
+    ) -> io::Result<(Self, PoolLock)> {
+        Self::bind_inner(
+            pipe_name,
+            init_sddl,
+            Some(hardened_sddl),
+            pool_size,
+            max_instances,
+            None,
+            drop_audit,
+            after_create,
+            before_readback,
+            |f| {
+                std::thread::Builder::new()
+                    .name("monio-pipe-pool".into())
+                    .spawn(f)
+            },
         )
     }
 
@@ -749,6 +831,8 @@ impl PipePoolListener {
         max_instances: u32,
         lock_file: Option<OwnedHandle>,
         #[cfg(test)] drop_audit: Option<Arc<SlotDropAudit>>,
+        #[cfg(test)] after_create: Option<Box<dyn FnOnce()>>,
+        #[cfg(test)] before_readback: Option<Box<dyn FnOnce(HANDLE)>>,
         spawner: F,
     ) -> io::Result<(Self, PoolLock)>
     where
@@ -765,8 +849,8 @@ impl PipePoolListener {
         let mut slots = Vec::with_capacity(pool_size as usize);
         for i in 0..pool_size {
             // P2-8 Phase 1: grant `WRITE_DAC` only as a handle access flag on instance 0 when
-            // Phase-2 tightening is requested (never in any SDDL ACE). Handle 0 remains strictly
-            // private inside the host pool (it retains handle-level WRITE_DAC after Phase 2).
+            // Phase-2 tightening is requested (never in any SDDL ACE). B3-4 narrows handle 0 via
+            // DuplicateHandle(..., 0x0012_019B) and closes the original before arming.
             let grant_write_dac = i == 0 && hardened_sddl.is_some();
             let h = create_pipe_instance_inner(
                 pipe_name,
@@ -791,25 +875,55 @@ impl PipePoolListener {
             });
         }
 
-        // Arm all instances before exposing the listener or writing any endpoint file (M-02 I-1/I-2).
-        for s in &mut slots {
-            if let Err(e) = s.arm() {
-                for slot in &mut slots {
-                    drop(slot.cancel_and_park());
-                }
-                return Err(e);
-            }
+        #[cfg(test)]
+        if let Some(hook) = after_create {
+            hook();
         }
 
-        // P2-8 Phase 2: strip `FILE_CREATE_PIPE_INSTANCE` (0x0004) and restore `(A;;RC;;;OW)` on
-        // the shared pipe object via handle 0 strictly before returning / publishing endpoint.
+        // B3-1 & B3-4: Harden BEFORE arming (`ConnectNamedPipe`) or publishing any endpoint file.
+        // Order proven on Win11 kernel:
+        //   1. SetSecurityInfo(inst0, hardened_sddl)
+        //   2. DisconnectNamedPipe(0..n-1) — severs any foreign WRITE_DAC handle opened in Phase 1
+        //      (subsequent foreign SetSecurityInfo fails with ERROR_PIPE_NOT_CONNECTED = 233)
+        //   3. GetSecurityInfo read-back verification against canonical hardened DACL (fail closed)
+        //   4. DuplicateHandle(inst0, 0x0012_019B) + close original WRITE_DAC handle
         if let Some(hardened) = hardened_sddl {
             let h0 = slots[0]
                 .handle
                 .as_ref()
                 .expect("slot 0 handle present during bind")
                 .raw();
-            if let Err(e) = apply_hardened_pipe_dacl(h0, hardened) {
+            apply_hardened_pipe_dacl(h0, hardened)?;
+            for s in &slots {
+                let h = s
+                    .handle
+                    .as_ref()
+                    .expect("slot handle present during Phase-2 disconnect")
+                    .raw();
+                unsafe {
+                    DisconnectNamedPipe(h).map_err(|_| io::Error::last_os_error())?;
+                }
+            }
+            #[cfg(test)]
+            if let Some(hook) = before_readback {
+                hook(h0);
+            }
+            verify_hardened_pipe_dacl(h0, hardened)?;
+            let narrowed = narrow_pipe_handle(h0)?;
+            #[cfg(test)]
+            {
+                raw_handles[0] = narrowed.raw().0 as usize;
+            }
+            // Swap in narrowed handle and drop old TrackedPipeHandle (closing original WRITE_DAC handle).
+            let old = slots[0]
+                .handle
+                .replace(TrackedPipeHandle::new(narrowed, open_handles.clone()));
+            drop(old);
+        }
+
+        // Arm all instances strictly after Phase-2 hardening & handle narrowing (M-02 I-1/I-2, B3-1).
+        for s in &mut slots {
+            if let Err(e) = s.arm() {
                 for slot in &mut slots {
                     drop(slot.cancel_and_park());
                 }

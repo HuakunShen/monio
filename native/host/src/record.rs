@@ -1670,6 +1670,9 @@ mod tests {
         let sym_res = std::os::windows::fs::symlink_file(&target, &sym_manifest);
         match sym_res {
             Ok(()) => {
+                println!(
+                    "patch_manifest Windows test: symlink_file succeeded (exercising reparse-point rejection)"
+                );
                 let err = patch_manifest(&sym_dir, "secret", json!("overwritten"))
                     .expect_err("symlinked manifest.json must be rejected");
                 assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
@@ -1678,12 +1681,23 @@ mod tests {
                     serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
                 assert_eq!(target_parsed["secret"], "keep");
             }
-            // Non-elevated machines without Developer Mode return ERROR_PRIVILEGE_NOT_HELD (1314).
-            Err(e) if e.raw_os_error() == Some(1314) => {}
-            Err(e) => panic!("unexpected symlink_file error: {e}"),
+            // Fail loudly unless caller explicitly opts into skipping on non-Dev-Mode accounts.
+            Err(e)
+                if e.raw_os_error() == Some(1314)
+                    && std::env::var("MONIO_ALLOW_WINDOWS_SYMLINK_SKIP").as_deref() == Ok("1") =>
+            {
+                println!(
+                    "patch_manifest Windows test: SKIPPED symlink_file leg (ERROR_PRIVILEGE_NOT_HELD=1314)"
+                );
+            }
+            Err(e) => panic!(
+                "symlink_file failed ({e}); enable Windows Developer Mode or set MONIO_ALLOW_WINDOWS_SYMLINK_SKIP=1"
+            ),
         }
 
-        // Unprivileged NTFS directory junction at manifest.json must also be rejected cleanly.
+        // Unprivileged NTFS directory junction at manifest.json must also be rejected (either
+        // PermissionDenied from opening a directory without FILE_FLAG_BACKUP_SEMANTICS or
+        // InvalidInput from the reparse-point attribute check).
         let junc_target = base.join("junc-target");
         std::fs::create_dir_all(&junc_target).unwrap();
         let junc_dir = base.join("junc-rec");
@@ -1700,9 +1714,14 @@ mod tests {
             .status()
             .expect("spawn cmd mklink /J");
         assert!(st.success(), "mklink /J failed: {st}");
+        let junc_err = patch_manifest(&junc_dir, "state", json!("bad"))
+            .expect_err("junction at manifest.json must be rejected");
         assert!(
-            patch_manifest(&junc_dir, "state", json!("bad")).is_err(),
-            "junction at manifest.json must be rejected"
+            matches!(
+                junc_err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
+            ),
+            "unexpected junction error: {junc_err:?}"
         );
 
         let _ = std::fs::remove_dir_all(&base);

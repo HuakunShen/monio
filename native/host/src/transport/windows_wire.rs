@@ -391,7 +391,7 @@ pub fn bind_listener(lock: &mut Lock, endpoint_path: &Path) -> io::Result<Listen
     let (pool, mut pool_lock) = PipePoolListener::bind(
         &lock.pipe_name,
         &init_sddl,
-        Some(&hardened_sddl),
+        &hardened_sddl,
         PIPE_POOL,
         lock_file,
     )?;
