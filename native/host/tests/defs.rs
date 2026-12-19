@@ -859,13 +859,33 @@ fn data_channel_closes_with_the_session_and_stalled_reader_does_not_block_stop()
     let send = |s: &mut monio_native_host::transport::Stream, v: serde_json::Value| {
         monio_native_core::wire::write_frame(s, &serde_json::to_vec(&v).unwrap()).unwrap()
     };
+    let ticket = tk["ticket"].as_str().unwrap();
+    let holder_proof = proof(c2.conn_key(), "capture", &[&sub2, ticket]);
     send(
         &mut raw,
-        json!({"jsonrpc":"2.0","id":"1","method":"data.attach","params":{"ticket":tk["ticket"]}}),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "1",
+            "method": "data.attach",
+            "params": {
+                "kind": "capture",
+                "subscription": sub2,
+                "ticket": ticket,
+                "proof": holder_proof,
+            }
+        }),
     );
-    monio_native_core::wire::read_frame(&mut raw)
-        .unwrap()
-        .unwrap();
+    let attach_reply: serde_json::Value = serde_json::from_slice(
+        &monio_native_core::wire::read_frame(&mut raw)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        attach_reply["result"]["ok"],
+        json!(true),
+        "stalled reader must actually attach before blocking: {attach_reply}"
+    );
     for i in 0..4 {
         send(
             &mut raw,

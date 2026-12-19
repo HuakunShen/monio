@@ -390,7 +390,7 @@ fn patch_manifest(dir: &Path, key: &str, val: Value) -> std::io::Result<()> {
             libc::openat(
                 dir_fd.as_raw_fd(),
                 manifest_c.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
         if rd_raw < 0 {
@@ -459,14 +459,22 @@ fn patch_manifest(dir: &Path, key: &str, val: Value) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::io::{Read, Write};
+        use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+            GetFileInformationByHandle,
         };
 
         let p = dir.join("manifest.json");
-        let mut f = std::fs::OpenOptions::new().read(true).open(&p)?;
+        // P3-1: open with FILE_FLAG_OPEN_REPARSE_POINT so the handle check inspects the entry
+        // itself rather than following a symlink/junction to its target. Note: cloud-placeholder
+        // files also carry FILE_ATTRIBUTE_REPARSE_POINT (acceptable for private local recording dirs).
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&p)?;
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         unsafe {
             GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info)
@@ -636,6 +644,18 @@ impl RecordHost {
         }
         let mut t = lock(&self.table);
         for p in list_recoverable(&self.dir).unwrap_or_default() {
+            // P3-4: sweep stale temp files left by crashed manifest patches.
+            if let Ok(entries) = std::fs::read_dir(&p) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str()
+                        && name.starts_with(".manifest.json.")
+                        && name.ends_with(".tmp")
+                        && entry.file_type().is_ok_and(|ft| ft.is_file())
+                    {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
             if let Some(id) = p
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -1180,11 +1200,10 @@ impl RecordHost {
                         "clientRequestId already used with different parameters",
                     ));
                 }
-                if let Some(existing_slot) = t
-                    .slots
-                    .iter()
-                    .find(|s| s.id == prev.recording_id && s.owner == c.session)
-                {
+                if let Some(existing_slot) = t.slots.iter().find(|s| {
+                    s.owner == c.session
+                        && (s.id == prev.recording_id || lock(&s.inner).id == prev.recording_id)
+                }) {
                     let existing_slot = existing_slot.clone();
                     drop(t);
                     let g = lock(&existing_slot.inner);
@@ -1218,9 +1237,11 @@ impl RecordHost {
                 {
                     let evicted = bucket.evict_oldest_non_live(|rid| {
                         slots.iter().any(|s| {
-                            s.id == rid
-                                && s.owner == c.session
-                                && Self::is_live(lock(&s.inner).state)
+                            if s.owner != c.session {
+                                return false;
+                            }
+                            let g = lock(&s.inner);
+                            (s.id == rid || g.id == rid) && Self::is_live(g.state)
                         })
                     });
                     if !evicted {
@@ -1740,6 +1761,14 @@ mod tests {
         let target_parsed: Value =
             serde_json::from_slice(&std::fs::read(&target).unwrap()).unwrap();
         assert_eq!(target_parsed["secret"], "keep");
+
+        // Planted FIFO must fail immediately without blocking (P3-3 O_NONBLOCK).
+        let fifo_dir = base.join("fifo-rec");
+        std::fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo_c =
+            std::ffi::CString::new(fifo_dir.join("manifest.json").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(patch_manifest(&fifo_dir, "state", json!("bad")).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
     }

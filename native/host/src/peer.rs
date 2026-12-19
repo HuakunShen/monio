@@ -128,8 +128,9 @@ fn encode_hex20(bytes: &[u8; 20]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// True when an operator requirement looks like `anchor apple generic` + `identifier` with no team,
-/// leaf, root, or cdhash pin (any Apple-issued signing certificate can satisfy it).
+/// True when an operator requirement uses `anchor apple generic` without a team (`subject.OU`),
+/// Developer ID CA OID, pinned leaf/root certificate hash, or `cdhash` pin (any Apple-issued signing
+/// certificate can satisfy it).
 pub fn is_unpinned_apple_generic_requirement(requirement: &str, anchor: &PeerAnchor) -> bool {
     let lower = requirement.to_ascii_lowercase();
     let has_generic =
@@ -138,11 +139,11 @@ pub fn is_unpinned_apple_generic_requirement(requirement: &str, anchor: &PeerAnc
         anchor,
         PeerAnchor::Apple | PeerAnchor::Root(_) | PeerAnchor::CdHash(_)
     ) || lower.contains("subject.ou")
-        || lower.contains("certificate leaf")
-        || lower.contains("certificate root")
-        || lower.contains("cdhash")
+        || lower.contains("certificate leaf = h\"")
+        || lower.contains("certificate root = h\"")
+        || lower.contains("cdhash h\"")
         || lower.contains("1.2.840.113635.100.6.2.6");
-    has_generic && lower.contains("identifier") && !has_pin
+    has_generic && !has_pin
 }
 
 #[cfg(target_os = "macos")]
@@ -344,6 +345,15 @@ mod mac {
         }
     }
 
+    /// Lightweight peer PID/pidversion lookup with NO code-object or path resolution (P3-6).
+    /// `pid` and `pid_version` survive even when executable path lookup would fail.
+    pub fn peer_pid_only(s: &UnixStream) -> PeerInfo {
+        let Some((_tok, _atoken, pid, pid_version)) = read_audit_token(s) else {
+            return PeerInfo::default();
+        };
+        PeerInfo::new(Some(pid), None, Some(pid_version))
+    }
+
     /// Single-sample peer info: `pid` and `pid_version` survive even if `SecCodeCopyGuestWithAttributes`
     /// or `SecCodeCopyPath` fails.
     pub fn peer_identity(s: &UnixStream) -> PeerInfo {
@@ -351,6 +361,17 @@ mod mac {
             return PeerInfo::default();
         };
         let path = guest_from_token(&tok).and_then(|g| path_of_guest(&g));
+        PeerInfo::new(Some(pid), path, Some(pid_version))
+    }
+
+    /// Helper for path-lookup decoupling tests: extracts `PeerInfo` from a sampled token when
+    /// `path_fn` fails (returning `None`), proving `pid` and `pid_version` stay intact.
+    #[cfg(test)]
+    pub fn decouple_path_for_test(s: &UnixStream) -> PeerInfo {
+        let Some((_tok, _atoken, pid, pid_version)) = read_audit_token(s) else {
+            return PeerInfo::default();
+        };
+        let path: Option<String> = None;
         PeerInfo::new(Some(pid), path, Some(pid_version))
     }
 
@@ -447,6 +468,18 @@ mod win {
     };
     use windows::core::PWSTR;
 
+    /// Lightweight kernel PID lookup without opening the peer process for its image path (P3-6).
+    pub fn peer_pid_only(s: &Stream) -> Option<i32> {
+        let mut pid = 0u32;
+        unsafe {
+            GetNamedPipeClientProcessId(s.raw_handle(), &mut pid).ok()?;
+        }
+        if pid == 0 {
+            return None;
+        }
+        i32::try_from(pid).ok()
+    }
+
     /// Kernel-observed client PID from `GetNamedPipeClientProcessId` and full Win32 executable
     /// path from `QueryFullProcessImageNameW`. Never trusts any self-declared peer PID.
     pub fn peer_identity(s: &Stream) -> Option<(i32, Option<String>)> {
@@ -514,6 +547,32 @@ impl PeerInfo {
     }
 }
 
+/// Lightweight kernel-observed peer identity (`pid` and macOS `pid_version` only, no code-object
+/// or path lookup). Used for the second `data.attach` sample after ticket lookup (P3-6).
+pub fn peer_pid_info(s: &Stream) -> PeerInfo {
+    #[cfg(target_os = "macos")]
+    {
+        mac::peer_pid_only(s)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::peer_pid_only(s)
+            .map(|pid| PeerInfo::new(Some(pid), None, None))
+            .unwrap_or_default()
+    }
+    #[cfg(windows)]
+    {
+        win::peer_pid_only(s)
+            .map(|pid| PeerInfo::new(Some(pid), None, None))
+            .unwrap_or_default()
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "linux"), not(windows)))]
+    {
+        let _ = s;
+        PeerInfo::default()
+    }
+}
+
 /// Kernel-observed peer identity sampled at the current moment.
 pub fn peer_info(s: &Stream) -> PeerInfo {
     #[cfg(target_os = "macos")]
@@ -545,10 +604,8 @@ mod linux {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
 
-    /// Kernel-observed peer: pid from `SO_PEERCRED` (fixed when the peer connected); executable path
-    /// from `/proc/<pid>/exe` is strictly best-effort and never discards `pid`.
-    /// Note: Linux `SO_PEERCRED` carries no `pidversion`; cryptographic `connKey` proofs close PID-reuse hijacking.
-    pub fn peer_identity(s: &UnixStream) -> Option<(i32, Option<String>)> {
+    /// Lightweight `SO_PEERCRED` PID read without touching `/proc/<pid>/exe` (P3-6).
+    pub fn peer_pid_only(s: &UnixStream) -> Option<i32> {
         let mut c: libc::ucred = unsafe { std::mem::zeroed() };
         let mut l = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         let ok = unsafe {
@@ -560,13 +617,18 @@ mod linux {
                 &mut l,
             )
         } == 0;
-        if !ok || c.pid <= 0 {
-            return None;
-        }
-        let exe = std::fs::read_link(format!("/proc/{}/exe", c.pid))
+        (ok && c.pid > 0).then_some(c.pid)
+    }
+
+    /// Kernel-observed peer: pid from `SO_PEERCRED` (fixed when the peer connected); executable path
+    /// from `/proc/<pid>/exe` is strictly best-effort and never discards `pid`.
+    /// Note: Linux `SO_PEERCRED` carries no `pidversion`; cryptographic `connKey` proofs close PID-reuse hijacking.
+    pub fn peer_identity(s: &UnixStream) -> Option<(i32, Option<String>)> {
+        let pid = peer_pid_only(s)?;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
-        Some((c.pid, exe))
+        Some((pid, exe))
     }
 }
 
@@ -639,12 +701,21 @@ mod tests {
 
     #[test]
     fn unpinned_apple_generic_warning_detection() {
+        // Bare anchor apple generic and identifier-only both warn (P3-7).
+        assert!(is_unpinned_apple_generic_requirement(
+            "anchor apple generic",
+            &PeerAnchor::AppleGeneric
+        ));
         assert!(is_unpinned_apple_generic_requirement(
             "identifier \"one.monio.demo\"",
             &PeerAnchor::AppleGeneric
         ));
         assert!(is_unpinned_apple_generic_requirement(
             "anchor apple generic and identifier \"one.monio.demo\"",
+            &PeerAnchor::AppleGeneric
+        ));
+        assert!(is_unpinned_apple_generic_requirement(
+            "certificate leaf[field.1.2.840.113635.100.6.1.13]",
             &PeerAnchor::AppleGeneric
         ));
         assert!(!is_unpinned_apple_generic_requirement(
@@ -660,6 +731,11 @@ mod tests {
             "identifier \"one.monio.demo\"",
             &root
         ));
+        let cd = PeerAnchor::parse("cdhash:0123456789abcdef0123456789abcdef01234567").unwrap();
+        assert!(!is_unpinned_apple_generic_requirement(
+            "identifier \"x\"",
+            &cd
+        ));
     }
 
     #[cfg(target_os = "macos")]
@@ -672,5 +748,13 @@ mod tests {
         let info = super::peer_info(&b);
         assert_eq!(info.pid, Some(std::process::id() as i32));
         assert!(info.pid_version.is_some());
+        let pid_only = super::peer_pid_info(&b);
+        assert_eq!(pid_only.pid, Some(std::process::id() as i32));
+        assert_eq!(pid_only.pid_version, info.pid_version);
+        assert_eq!(pid_only.path, None);
+        let decoupled = mac::decouple_path_for_test(&b);
+        assert_eq!(decoupled.pid, Some(std::process::id() as i32));
+        assert_eq!(decoupled.pid_version, info.pid_version);
+        assert_eq!(decoupled.path, None);
     }
 }

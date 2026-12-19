@@ -228,7 +228,7 @@ impl Client {
     }
 
     /// Per-connection key derived at `host.hello` for HMAC-bound data-channel proofs.
-    /// The raw host token is never retained after handshake.
+    /// The raw host token is never retained after handshake. Secret credential: MUST NOT be logged.
     pub fn conn_key(&self) -> &str {
         &self.conn_key
     }

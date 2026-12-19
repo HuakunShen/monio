@@ -1293,12 +1293,10 @@ fn serve_data(
     if let Some(e) = stale_host_ref(sh, "data.attach", p) {
         return fail(c, e);
     }
-    // F1/N2: sample peer credentials a second time AFTER reading the data.attach frame so the frame
-    // writer is reflected in macOS LOCAL_PEERTOKEN (`last_pid`). Both samples must match the ticket owner;
-    // connKey below is the cryptographic binding that holds even against a polling confused deputy.
-    let attach_peer_info = crate::peer::peer_info(c);
-    // Validate peer binding, kind, resource id, and connKey proof BEFORE atomically consuming a valid
-    // ticket so an unauthorized caller cannot burn or hijack another process's ticket.
+    // Validate ticket/session FIRST so garbage tickets skip the second peer sample (P3-6), then
+    // validate peer binding (pid/pidversion-only read), kind, resource id, and connKey proof
+    // BEFORE atomically consuming a valid ticket so an unauthorized caller cannot burn or hijack
+    // another process's ticket.
     let (entry, s) = {
         let mut tickets = sh.tickets.lock().unwrap();
         let now = std::time::Instant::now();
@@ -1314,6 +1312,11 @@ fn serve_data(
                 RpcError::new(ErrorCode::Stopped, "data.attach", "session stopped"),
             );
         }
+        // F1/N2/P3-6: second lightweight peer sample (pid + pid_version only, no code-object/path lookup)
+        // AFTER reading the data.attach frame so the frame writer is reflected in macOS LOCAL_PEERTOKEN.
+        // Both samples must match the ticket owner; connKey below is the cryptographic binding that holds
+        // even against a polling confused deputy.
+        let attach_peer_info = crate::peer::peer_pid_info(c);
         let pid_ok = single_peer_matches(peek.owner_pid, peek.owner_pid_version, accept_peer_info)
             && single_peer_matches(peek.owner_pid, peek.owner_pid_version, &attach_peer_info);
         if !pid_ok {
@@ -1369,7 +1372,7 @@ fn serve_data(
         let consumed = tickets.remove(ticket).unwrap();
         (consumed, sess)
     };
-    let (cap_sub_id, aud_sub_id) = match &entry.kind {
+    let (cap_sub_id, aud_sub_id): (Option<String>, Option<String>) = match &entry.kind {
         TicketKind::Capture { subscription_id } => (Some(subscription_id.clone()), None),
         #[cfg(feature = "audio")]
         TicketKind::Audio { subscription_id } => (None, Some(subscription_id.clone())),
@@ -1901,6 +1904,7 @@ fn dispatch(
                 host_epoch: sh.hub.host_epoch.clone(),
                 host_proof,
                 features: {
+                    #[allow(unused_mut)]
                     let mut f = vec![
                         format!("capture.{name}{}", if sim { ".simulated" } else { "" }),
                         DATA_CONN_KEY_FEATURE.into(),

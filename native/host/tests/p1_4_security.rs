@@ -25,6 +25,7 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 fn start_host(rt: &Path, require_challenge: bool) -> RunningHost {
+    #[allow(unused_mut)]
     let mut caps = vec!["screen.read".into()];
     #[cfg(feature = "audio")]
     caps.push("audio.system".into());
@@ -90,6 +91,7 @@ fn uniform_invalid_proof_does_not_burn_ticket_and_rejects_raw_token() {
     let sock = rt.join("host.sock");
 
     let mut c = Client::connect(&rt, "owner").unwrap();
+    #[allow(unused_mut)]
     let mut caps = vec!["metadata.list", "target.select", "screen.read"];
     #[cfg(feature = "audio")]
     caps.push("audio.system");
@@ -161,6 +163,7 @@ fn bearer_session_is_refused_challenge_required_and_repeated_hello_is_rejected()
     );
     assert_eq!(dup["error"]["data"]["code"], "badRequest", "{dup}");
 
+    #[allow(unused_mut)]
     let mut caps = vec!["metadata.list", "target.select", "screen.read"];
     #[cfg(feature = "audio")]
     caps.push("audio.system");
@@ -262,6 +265,7 @@ fn a6_old_session_refused_at_issuance_and_03_client_refuses_02_host() {
     assert!(feats.iter().any(|f| f == DATA_CONN_KEY_FEATURE));
     assert!(!feats.iter().any(|f| f == "display.snapshot.v1"));
 
+    #[allow(unused_mut)]
     let mut caps = vec!["metadata.list", "target.select", "screen.read"];
     #[cfg(feature = "audio")]
     caps.push("audio.system");
@@ -414,16 +418,44 @@ fn p14_child_helper() {
     let holder_proof = std::env::var("MONIO_P14_PROOF").unwrap();
     match role.as_str() {
         "steal_cross_proc" => {
-            let err = DataChannel::attach_with_proof(
+            let err = match DataChannel::attach_with_proof(
                 &sock,
                 "capture",
                 &sub,
                 &ticket,
                 &holder_proof,
                 1 << 24,
+            ) {
+                Err(e) => e,
+                Ok(_) => panic!("different PID must fail peerMismatch"),
+            };
+            assert_rpc_reason(err, ErrorCode::NotAuthorized, "peerMismatch");
+        }
+        #[cfg(feature = "audio")]
+        "steal_audio_cross_proc" => {
+            let err = match DataChannel::attach_with_proof(
+                &sock,
+                "audio",
+                &sub,
+                &ticket,
+                &holder_proof,
+                1 << 24,
+            ) {
+                Err(e) => e,
+                Ok(_) => panic!("different PID must fail peerMismatch for audio ticket"),
+            };
+            assert_rpc_reason(err, ErrorCode::NotAuthorized, "peerMismatch");
+        }
+        #[cfg(feature = "display")]
+        "steal_snapshot_cross_proc" => {
+            let err = monio_native_client::SnapshotChannel::attach_with_proof(
+                &sock,
+                &sub,
+                &ticket,
+                &holder_proof,
             )
             .err()
-            .expect("different PID must fail peerMismatch");
+            .expect("different PID must fail peerMismatch for snapshot ticket");
             assert_rpc_reason(err, ErrorCode::NotAuthorized, "peerMismatch");
         }
         "post_exec_attach" => {
@@ -544,7 +576,13 @@ fn unix_cross_process_peer_mismatch_leaves_ticket_unburned() {
     let sock = rt.join("host.sock");
 
     let mut c = Client::connect(&rt, "parent").unwrap();
-    c.open_session().unwrap();
+    #[allow(unused_mut)]
+    let mut caps = vec!["metadata.list", "target.select", "screen.read"];
+    #[cfg(feature = "audio")]
+    caps.push("audio.system");
+    #[cfg(feature = "display")]
+    caps.push("screen.display.read");
+    c.open_session_with(&caps).unwrap();
     let target = c.targets().unwrap().remove(0).target;
     c.pick(&target).unwrap();
     let sub = c.subscribe(&target, 30).unwrap();
@@ -567,7 +605,7 @@ fn unix_cross_process_peer_mismatch_leaves_ticket_unburned() {
         .unwrap();
     assert!(
         out.status.success(),
-        "child failed:\nstdout={}\nstderr={}",
+        "capture child failed:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -575,8 +613,80 @@ fn unix_cross_process_peer_mismatch_leaves_ticket_unburned() {
     // Owner still attaches cleanly.
     let mut ch =
         DataChannel::attach_with_proof(&sock, "capture", &sub, &ticket, &holder_proof, 1 << 24)
-            .expect("parent ticket must remain unburned");
+            .expect("parent capture ticket must remain unburned");
     assert!(ch.next(2000, None, false).is_ok());
+
+    #[cfg(feature = "audio")]
+    {
+        let asub = c.call("audio.subscribe", json!({})).unwrap()["subscription"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let aticket = c
+            .call("audio.dataChannel", json!({"subscription": asub}))
+            .unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let aproof = proof(c.conn_key(), "audio", &[&asub, &aticket]);
+        let aout = Command::new(std::env::current_exe().unwrap())
+            .args(["p14_child_helper", "--exact", "--nocapture"])
+            .env("MONIO_P14_ROLE", "steal_audio_cross_proc")
+            .env("MONIO_P14_RT", &rt)
+            .env("MONIO_P14_SUB", &asub)
+            .env("MONIO_P14_TICKET", &aticket)
+            .env("MONIO_P14_PROOF", &aproof)
+            .output()
+            .unwrap();
+        assert!(
+            aout.status.success(),
+            "audio child failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&aout.stdout),
+            String::from_utf8_lossy(&aout.stderr)
+        );
+        let _ach =
+            DataChannel::attach_with_proof(&sock, "audio", &asub, &aticket, &aproof, 1 << 24)
+                .expect("parent audio ticket must remain unburned");
+    }
+
+    #[cfg(feature = "display")]
+    {
+        c.call("display.pick", json!({"displayId": "1"})).unwrap();
+        let meta = c
+            .call(
+                "display.snapshot",
+                json!({
+                    "displayId": "1",
+                    "region": { "x": 0, "y": 0, "w": 32, "h": 32 },
+                    "encoding": "bgra8-premul"
+                }),
+            )
+            .unwrap();
+        let sid = meta["snapshotId"].as_str().unwrap().to_string();
+        let sticket = meta["ticket"].as_str().unwrap().to_string();
+        let sproof = proof(c.conn_key(), "snapshot", &[&sid, &sticket]);
+        let sout = Command::new(std::env::current_exe().unwrap())
+            .args(["p14_child_helper", "--exact", "--nocapture"])
+            .env("MONIO_P14_ROLE", "steal_snapshot_cross_proc")
+            .env("MONIO_P14_RT", &rt)
+            .env("MONIO_P14_SUB", &sid)
+            .env("MONIO_P14_TICKET", &sticket)
+            .env("MONIO_P14_PROOF", &sproof)
+            .output()
+            .unwrap();
+        assert!(
+            sout.status.success(),
+            "snapshot child failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&sout.stdout),
+            String::from_utf8_lossy(&sout.stderr)
+        );
+        let payload = c
+            .attach_snapshot(&sid, &sticket)
+            .expect("parent snapshot ticket must remain unburned")
+            .read(5000)
+            .unwrap();
+        assert_eq!(payload.bytes.len(), 32 * 32 * 4);
+    }
 
     h.shutdown();
     let _ = std::fs::remove_dir_all(&base);

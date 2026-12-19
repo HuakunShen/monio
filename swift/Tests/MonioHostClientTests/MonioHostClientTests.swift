@@ -249,23 +249,28 @@ final class MonioHostClientTests: XCTestCase {
 
     let fsock = try FramedSocket(path: sockPath)
     defer { fsock.close() }
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/bin/sh")
-    p.arguments = ["-c", "ls /dev/fd | tr '\\n' ' '"]
-    let outPipe = Pipe()
-    p.standardOutput = outPipe
-    try p.run()
-    p.waitUntilExit()
-    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-    let inherited = String(decoding: data, as: UTF8.self)
-      .split(separator: " ")
-      .compactMap { Int32($0) }
-    XCTAssertEqual(p.terminationStatus, 0)
-    // Confirm the client socket fd itself has FD_CLOEXEC set (checked directly via fcntl on the open fd).
-    let flags = fcntl(fsock.rawFDForTesting, F_GETFD)
+    let sockFD = fsock.rawFDForTesting
+    // Confirm the client socket fd itself has FD_CLOEXEC set directly via fcntl.
+    let flags = fcntl(sockFD, F_GETFD)
     XCTAssertGreaterThanOrEqual(flags, 0)
     XCTAssertNotEqual(flags & FD_CLOEXEC, 0, "FramedSocket fd must have FD_CLOEXEC set")
-    XCTAssertFalse(inherited.contains(fsock.rawFDForTesting), "child process must not inherit FramedSocket fd")
+
+    // P3-9: verify using raw posix_spawn (not Foundation Process, which closes extra fds itself)
+    // that the kernel does NOT pass sockFD across exec().
+    // `/bin/sh -c 'test -e /dev/fd/<fd>'` exits 0 if inherited (bug) and non-zero if closed (pass).
+    let probe = "test -e /dev/fd/\(sockFD)"
+    var pid: pid_t = 0
+    let args: [String] = ["/bin/sh", "-c", probe]
+    var cArgs = args.map { strdup($0) } + [nil]
+    defer { for p in cArgs where p != nil { free(p) } }
+    let spErr = posix_spawn(&pid, "/bin/sh", nil, nil, &cArgs, nil)
+    XCTAssertEqual(spErr, 0, "posix_spawn failed: \(spErr)")
+    var status: Int32 = 0
+    XCTAssertEqual(waitpid(pid, &status, 0), pid)
+    let exited = (status & 0x7f) == 0
+    let exitCode = (status >> 8) & 0xff
+    XCTAssertTrue(exited, "probe shell did not exit normally")
+    XCTAssertNotEqual(exitCode, 0, "raw posix_spawn child must not inherit FramedSocket fd \(sockFD)")
   }
 
   /// REAL: only with MONIO_REAL_HOST_DIR set to the runtime dir of a monio-host running the real helper with --helper-jpeg.
