@@ -20,6 +20,7 @@ fn audio_is_refused_when_not_compiled_in() {
             preauth_ms: 0,
             lease_ms: 0,
             session_policy: None,
+            target_policy: None,
             require_challenge: false,
             peer_requirement: None,
         },

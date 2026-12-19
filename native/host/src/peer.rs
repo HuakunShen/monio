@@ -547,6 +547,138 @@ impl PeerInfo {
     }
 }
 
+/// Host-resolved identity of an arbitrary running process (used for `window.manage`
+/// `focus`/`killApp` approval prompts and post-Allow TOCTOU re-validation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: i32,
+    pub exe_path: Option<String>,
+    pub identity_token: String,
+}
+
+/// Inspect a running process by PID without prompting. Returns `None` if the process
+/// does not exist or its identity cannot be read on this platform.
+pub fn inspect_process(pid: i32) -> Option<ProcessIdentity> {
+    if pid <= 0 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn proc_pidpath(
+                pid: libc::c_int,
+                buffer: *mut libc::c_void,
+                buffersize: u32,
+            ) -> libc::c_int;
+            fn proc_pidinfo(
+                pid: libc::c_int,
+                flavor: libc::c_int,
+                arg: u64,
+                buffer: *mut libc::c_void,
+                buffersize: libc::c_int,
+            ) -> libc::c_int;
+        }
+        const PROC_PIDTBSDINFO: libc::c_int = 3;
+        const PROC_BSDINFO_SIZE: usize = 136;
+        const PBI_START_TVSEC_OFFSET: usize = 120;
+        const PBI_START_TVUSEC_OFFSET: usize = 128;
+        let mut info = [0u8; PROC_BSDINFO_SIZE];
+        let rc = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                PROC_BSDINFO_SIZE as libc::c_int,
+            )
+        };
+        if rc != PROC_BSDINFO_SIZE as libc::c_int {
+            return None;
+        }
+        let tvsec = u64::from_ne_bytes(
+            info[PBI_START_TVSEC_OFFSET..PBI_START_TVSEC_OFFSET + 8]
+                .try_into()
+                .ok()?,
+        );
+        let tvusec = u64::from_ne_bytes(
+            info[PBI_START_TVUSEC_OFFSET..PBI_START_TVUSEC_OFFSET + 8]
+                .try_into()
+                .ok()?,
+        );
+        let mut buf = vec![0u8; 4096];
+        let plen = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        let exe_path = if plen > 0 {
+            Some(String::from_utf8_lossy(&buf[..plen as usize]).into_owned())
+        } else {
+            None
+        };
+        Some(ProcessIdentity {
+            pid,
+            exe_path,
+            identity_token: format!("pid:{pid}:st:{tvsec}.{tvusec}"),
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_comm = stat.rsplit_once(')')?.1;
+        // Field 22 (1-indexed) is starttime; after `)` field 3 is index 0, so index 19.
+        let starttime = after_comm.split_whitespace().nth(19)?;
+        let exe_path = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        Some(ProcessIdentity {
+            pid,
+            exe_path,
+            identity_token: format!("pid:{pid}:st:{starttime}"),
+        })
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
+            let mut create = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            let ok = GetProcessTimes(h, &mut create, &mut exit, &mut kernel, &mut user).is_ok();
+            let mut buf = vec![0u16; 4096];
+            let mut size = buf.len() as u32;
+            let exe_path = if QueryFullProcessImageNameW(
+                h,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            )
+            .is_ok()
+            {
+                Some(String::from_utf16_lossy(&buf[..size as usize]))
+            } else {
+                None
+            };
+            let _ = CloseHandle(h);
+            if !ok {
+                return None;
+            }
+            let ft = ((create.dwHighDateTime as u64) << 32) | (create.dwLowDateTime as u64);
+            Some(ProcessIdentity {
+                pid,
+                exe_path,
+                identity_token: format!("pid:{pid}:ft:{ft}"),
+            })
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
 /// Lightweight kernel-observed peer identity (`pid` and macOS `pid_version` only, no code-object
 /// or path lookup). Used for the second `data.attach` sample after ticket lookup (P3-6).
 pub fn peer_pid_info(s: &Stream) -> PeerInfo {

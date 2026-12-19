@@ -59,6 +59,7 @@ fn host_cfg(rt: &Path, preauth_ms: u64) -> HostConfig {
         preauth_ms,
         lease_ms: 0,
         session_policy: None,
+        target_policy: None,
         require_challenge: true,
         peer_requirement: None,
     }
@@ -602,6 +603,7 @@ fn ws5b_cross_process_snapshot_ticket_refused_with_peer_mismatch_even_with_valid
             preauth_ms: 0,
             lease_ms: 0,
             session_policy: None,
+            target_policy: None,
             require_challenge: true,
             peer_requirement: None,
         },

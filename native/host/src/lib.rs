@@ -46,6 +46,9 @@ pub mod server;
 #[cfg(feature = "trajectory")]
 pub mod trajectory;
 pub mod transport;
+pub use approval::{
+    DialogGate, TargetApprovalRequest, TargetApprovalSubject, TargetPolicy, validate_approver_path,
+};
 #[cfg(any(feature = "input-hook", feature = "input-inject"))]
 pub use input_hook::{HookIndicator, HookIndicatorEvent, InputHookConfig, StderrIndicator};
 pub use options::HostOptions;

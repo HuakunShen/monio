@@ -41,6 +41,8 @@ export const ERROR_REASONS = [
   "tooManySteps", "nestedBatch", "notBatchable", "batchResultTooLarge",
   // Protocol 0.3: data-channel peer binding and connKey holder proofs.
   "peerMismatch", "peerIdentityUnavailable", "invalidProof", "challengeRequired",
+  // P1-2: host-wide suspension while a consent dialog is active plus post-close grace period.
+  "consentDialogActive",
 ] as const;
 export type ErrorReason = (typeof ERROR_REASONS)[number] | (string & {});
 

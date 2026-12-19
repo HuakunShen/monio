@@ -178,6 +178,35 @@ impl DisplayHost {
             })
     }
 
+    pub(crate) fn find_with_gen(
+        &self,
+        stage: &str,
+        id: &str,
+    ) -> Result<(DisplayInfo, u64), RpcError> {
+        let layout_gen = self.layout_generation.load(Ordering::SeqCst);
+        let d = self.find(stage, id)?;
+        Ok((d, layout_gen))
+    }
+
+    pub(crate) fn record_approved(
+        &self,
+        session: &str,
+        method: &str,
+        display_id: &str,
+    ) -> Result<Value, RpcError> {
+        let mut m = self.approved.lock().unwrap();
+        let set = m.entry(session.to_string()).or_default();
+        if set.len() >= MAX_APPROVED && !set.contains(display_id) {
+            return Err(RpcError::new(
+                ErrorCode::ResourceLimit,
+                method,
+                "too many approved displays",
+            ));
+        }
+        set.insert(display_id.to_string());
+        Ok(json!({"displayId": display_id, "approved": true}))
+    }
+
     pub fn is_approved_display(&self, session: &str, id: &str) -> bool {
         self.is_approved(session, id)
     }

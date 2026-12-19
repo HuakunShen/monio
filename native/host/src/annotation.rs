@@ -611,6 +611,24 @@ impl AnnotationHost {
             p.shutdown();
         }
     }
+
+    /// Force-hide and clear every session's annotations host-wide without tearing down
+    /// the overlay helper (called when a consent dialog opens, per A1).
+    pub(crate) fn force_hide_all(&self) {
+        let sessions: Vec<String> = {
+            let mut st = self.store.lock().unwrap_or_else(|p| p.into_inner());
+            let mut ids: Vec<String> = st.marks.keys().map(|(s, _)| s.clone()).collect();
+            ids.sort();
+            ids.dedup();
+            st.marks.clear();
+            ids
+        };
+        if let Some(p) = &self.provider {
+            for sid in sessions {
+                p.session_ended(&sid);
+            }
+        }
+    }
 }
 
 fn parse_layer(p: &Value) -> Result<String, RpcError> {

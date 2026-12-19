@@ -87,6 +87,7 @@ fn main() {
     let mut peer_anchor = monio_native_host::PeerAnchor::default();
     let mut peer_anchor_explicit = false;
     let mut approval_cmd: Option<String> = None;
+    let mut target_approval_cmd: Option<String> = None;
     let mut allow_weak_peer = false;
     let mut helper: Option<String> = None;
     let mut helper_jpeg = false; // JPEG frames instead of PNG (much cheaper to encode and ship for live media)
@@ -184,6 +185,23 @@ fn main() {
                 }
                 if approval_cmd.is_none() {
                     eprintln!("--approval-cmd needs the ABSOLUTE path of an approver program");
+                    std::process::exit(2);
+                }
+            }
+            "--target-approval-cmd" => {
+                #[cfg(unix)]
+                {
+                    target_approval_cmd = a.next().filter(|c| c.starts_with('/'));
+                }
+                #[cfg(not(unix))]
+                {
+                    target_approval_cmd =
+                        a.next().filter(|c| std::path::Path::new(c).is_absolute());
+                }
+                if target_approval_cmd.is_none() {
+                    eprintln!(
+                        "--target-approval-cmd needs the ABSOLUTE path of an approver program"
+                    );
                     std::process::exit(2);
                 }
             }
@@ -411,6 +429,24 @@ fn main() {
         eprintln!("--runtime-dir is required");
         std::process::exit(2)
     };
+    if target_approval_cmd.is_some() && !matches!(approve, Approve::None) {
+        eprintln!(
+            "--target-approval-cmd is mutually exclusive with --approve all and --approve <Apps>"
+        );
+        std::process::exit(2);
+    }
+    if let Some(ref c) = approval_cmd
+        && let Err(e) = monio_native_host::validate_approver_path(std::path::Path::new(c))
+    {
+        eprintln!("--approval-cmd rejected: {e}");
+        std::process::exit(2);
+    }
+    if let Some(ref c) = target_approval_cmd
+        && let Err(e) = monio_native_host::validate_approver_path(std::path::Path::new(c))
+    {
+        eprintln!("--target-approval-cmd rejected: {e}");
+        std::process::exit(2);
+    }
     // Windows: enforce C-04 unprivileged session check before serving over the named pipe.
     #[cfg(windows)]
     if let Err(reason) = win_priv::check_unprivileged_session() {
@@ -796,6 +832,12 @@ fn main() {
             lease_ms: 0,
             session_policy: approval_cmd.map(|c| {
                 monio_native_host::approval::command_policy(
+                    c.into(),
+                    std::time::Duration::from_secs(60),
+                )
+            }),
+            target_policy: target_approval_cmd.map(|c| {
+                monio_native_host::approval::target_command_policy(
                     c.into(),
                     std::time::Duration::from_secs(60),
                 )

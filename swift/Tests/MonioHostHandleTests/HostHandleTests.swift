@@ -203,4 +203,29 @@ final class HostHandleTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("rt/host.token").path),
                    "the token must not be written to disk by this handle")
   }
+
+  func testTargetApproverBinaryFlagPassedWhenConfigured() throws {
+    let bin = try hostBinaryOrSkip()
+    let root = try scratchRoot("t9")
+    defer { try? FileManager.default.removeItem(at: root) }
+    var defaultOpts = options(bin, root)
+    XCTAssertNil(defaultOpts.targetApproverBinary)
+    let approver = root.appendingPathComponent("approver.sh")
+    try Data("#!/bin/sh\nexit 1\n".utf8).write(to: approver)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: approver.path)
+    defaultOpts.extraArguments = ["--synthetic", "--grant", "screen.read"]
+    defaultOpts.targetApproverBinary = approver
+    let h = try HostHandle.start(defaultOpts)
+    defer { try? h.stop() }
+    let ps = Process()
+    ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+    ps.arguments = ["-o", "command=", "-p", "\(h.pid)"]
+    let out = Pipe()
+    ps.standardOutput = out
+    try ps.run()
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    ps.waitUntilExit()
+    let command = String(decoding: data, as: UTF8.self)
+    XCTAssertTrue(command.contains("--target-approval-cmd \(approver.path)"), "child command line: \(command)")
+  }
 }

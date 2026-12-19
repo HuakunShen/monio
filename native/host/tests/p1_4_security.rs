@@ -31,6 +31,7 @@ fn start_host(rt: &Path, require_challenge: bool) -> RunningHost {
     caps.push("audio.system".into());
     #[cfg(feature = "display")]
     caps.push("screen.display.read".into());
+    #[allow(clippy::needless_update)]
     let desktop = DesktopBackends {
         #[cfg(feature = "display")]
         display: Some(std::sync::Arc::new(
@@ -47,6 +48,7 @@ fn start_host(rt: &Path, require_challenge: bool) -> RunningHost {
             preauth_ms: 0,
             lease_ms: 0,
             session_policy: None,
+            target_policy: None,
             require_challenge,
             peer_requirement: None,
         },

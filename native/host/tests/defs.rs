@@ -23,6 +23,7 @@ fn cfg(d: &std::path::Path) -> HostConfig {
         preauth_ms: 0,
         lease_ms: 0,
         session_policy: None,
+        target_policy: None,
         require_challenge: false,
         peer_requirement: None,
     }

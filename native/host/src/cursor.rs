@@ -442,6 +442,11 @@ impl CursorHost {
         }
     }
 
+    /// Force-hide any active cursor overlay host-wide (called when a consent dialog opens).
+    pub(crate) fn force_hide_all(&self) {
+        self.shutdown();
+    }
+
     /// Best-effort automatic visual cursor update during `input.act` (computer use).
     /// Respects another session's active lock and never fails the caller's input action.
     pub fn auto_show_for_input(

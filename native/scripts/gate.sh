@@ -66,9 +66,15 @@ echo "gate: MONIO_RECORD_HELPER=${MONIO_RECORD_HELPER:-unset} MONIO_ENCODE_HELPE
 run_profile feat "$FEAT" -p monio-native-core -p monio-native-host -p monio-native-client
 FEAT_HOST="${GATE}-feat/debug/monio-host"
 if [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>&1; then
-  step "swift snapshot connKey test" env MONIO_HOST_BIN="$FEAT_HOST" TMPDIR="$TMPDIR" \
-    swift test --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" \
-    --filter "MonioHostClientTests/testDisplaySnapshotV1AndCGImage"
+  step "swift snapshot connKey test" bash -c '
+    out=$(env MONIO_HOST_BIN="$1" TMPDIR="$2" swift test --package-path "$3/swift" --scratch-path "$4" \
+      --filter "MonioHostClientTests/testDisplaySnapshotV1AndCGImage" 2>&1)
+    rc=$?
+    printf "%s\n" "$out"
+    [ "$rc" -eq 0 ] || exit "$rc"
+    printf "%s\n" "$out" | grep -q "Executed 1 test" || { echo "gate: snapshot test did not run" >&2; exit 1; }
+    ! printf "%s\n" "$out" | grep -q "Test skipped" || { echo "gate: snapshot test was skipped" >&2; exit 1; }
+  ' _ "$FEAT_HOST" "$TMPDIR" "$REPO" "$SWIFT_BUILD"
   step "swift studio & helper tests" env MONIO_HOST_BIN="$FEAT_HOST" TMPDIR="$TMPDIR" \
     swift test --package-path "$REPO/swift" --scratch-path "$SWIFT_BUILD" \
     --filter "MonioStudioTests|MonioRecordManifestTests|MonioRecorderTests|MonioMenuHelperTests|MonioEncodeHelperTests|MonioCursorHelperTests|MonioScrollHelperTests|MonioWindowManageHelperTests|MonioDisplayHelperTests"
