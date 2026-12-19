@@ -44,8 +44,6 @@ mod with_display {
     };
     use monio_native_core::error::{ErrorCode, RpcError};
     use serde_json::json;
-    #[cfg(unix)]
-    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
