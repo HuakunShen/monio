@@ -908,6 +908,7 @@ mod tests {
                 delta: [0.0, 0.0],
                 value: None,
                 foreground_allowed: false,
+                foreground: false,
             })
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::NotAuthorized);

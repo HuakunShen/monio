@@ -171,4 +171,121 @@ final class ManifestTests: XCTestCase {
       XCTAssertEqual($0 as? ManifestError, .notAManifest)
     }
   }
+
+  func testCursorInVideoRoundTripsAndDefaultsToNil() throws {
+    let m = try ManifestCodec.decode(fixture("cursor-separate"))
+    XCTAssertTrue(m.complete)
+    XCTAssertEqual(m.tracks.count, 2)
+    XCTAssertEqual(m.tracks[0].kind, .video)
+    XCTAssertEqual(m.tracks[0].cursorInVideo, false)
+    XCTAssertEqual(m.tracks[1].kind, .pointer)
+    XCTAssertEqual(m.tracks[1].coordinateSpace, PointerTrackSidecar.normalizedSpace)
+    XCTAssertEqual(m.problemCodes, [])
+    let encoded = try ManifestCodec.encode(m)
+    let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    let tracks = try XCTUnwrap(obj["tracks"] as? [[String: Any]])
+    XCTAssertEqual(tracks[0]["cursorInVideo"] as? Bool, false)
+    XCTAssertNil(tracks[1]["cursorInVideo"])
+    XCTAssertEqual(try ManifestCodec.decode(encoded), m)
+
+    // A track without cursorInVideo decodes as nil and is written without the key.
+    let old = try ManifestCodec.decode(fixture("pointer-and-drift"))
+    XCTAssertNil(old.tracks[0].cursorInVideo)
+    let oldObj = try XCTUnwrap(JSONSerialization.jsonObject(with: ManifestCodec.encode(old)) as? [String: Any])
+    let oldTracks = try XCTUnwrap(oldObj["tracks"] as? [[String: Any]])
+    XCTAssertNil(oldTracks[0]["cursorInVideo"])
+    let built = ManifestTrack(id: "video", kind: .video, file: "video.mp4")
+    XCTAssertNil(built.cursorInVideo)
+    let explicit = ManifestTrack(id: "video", kind: .video, file: "video.mp4", cursorInVideo: true)
+    XCTAssertEqual(explicit.cursorInVideo, true)
+    let m2 = RecordManifest(recordingId: "cursor1", tracks: [explicit])
+    XCTAssertEqual(try ManifestCodec.decode(ManifestCodec.encode(m2)), m2)
+  }
+
+  func testPointerSidecarSpaceClicksKindAndVisibleRoundTrip() throws {
+    let s = try PointerTrackCodec.decode(fixture("pointer-normalized"))
+    XCTAssertEqual(s.coordinateSpace, "captureNormalized")
+    XCTAssertEqual(s.coordinateSpace, PointerTrackSidecar.normalizedSpace)
+    XCTAssertEqual(s.space, PointerSpace(kind: "display", widthPt: 1728, heightPt: 1117))
+    XCTAssertEqual(s.sampleHz, 120)
+    XCTAssertEqual(s.samples.count, 5)
+    XCTAssertEqual(s.samples.filter { $0.visible == false }.count, 1)
+    XCTAssertEqual(s.samples[2].visible, false)
+    XCTAssertEqual(s.samples.filter { $0.kind == "iBeam" }.count, 1)
+    XCTAssertEqual(s.samples[1].kind, "iBeam")
+    XCTAssertEqual(s.clicks?.count, 2)
+    XCTAssertEqual(s.clicks?[0].button, "left")
+    XCTAssertNil(s.clicks?[1].button)
+    XCTAssertEqual(s.problemCodes, [])
+    XCTAssertEqual(try PointerTrackCodec.decode(PointerTrackCodec.encode(s)), s)
+
+    XCTAssertEqual(PointerSample.cursorKinds,
+                   ["arrow", "iBeam", "hand", "resizeHorizontal", "resizeVertical", "other"])
+
+    // Missing optional keys are omitted on the wire.
+    let minimal = PointerTrackSidecar(coordinateSpace: "captureNormalized",
+                                      samples: [PointerSample(tNs: "0", x: 0.5, y: 0.5, event: .move)])
+    let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: PointerTrackCodec.encode(minimal)) as? [String: Any])
+    for key in ["space", "sampleHz", "clicks"] {
+      XCTAssertNil(obj[key], "\(key) must be omitted when nil")
+    }
+    let samples = try XCTUnwrap(obj["samples"] as? [[String: Any]])
+    XCTAssertNil(samples[0]["visible"])
+    XCTAssertNil(samples[0]["kind"])
+
+    // Missing keys inside the new nested types default rather than throwing.
+    let sparse = Data("""
+    {
+      "schema": "monio.pointer",
+      "coordinateSpace": "captureNormalized",
+      "space": {},
+      "clicks": [{}]
+    }
+    """.utf8)
+    let decoded = try PointerTrackCodec.decode(sparse)
+    XCTAssertEqual(decoded.space, PointerSpace(kind: "", widthPt: 0, heightPt: 0))
+    XCTAssertEqual(decoded.clicks, [PointerClick(tNs: "", x: 0, y: 0, button: nil)])
+    XCTAssertEqual(decoded.problemCodes, ["click_ns_invalid", "space_invalid"])
+  }
+
+  func testPointerSpaceAndClickProblems() throws {
+    func codes(space: PointerSpace? = nil, clicks: [PointerClick]? = nil,
+               samples: [PointerSample] = []) -> [String] {
+      PointerTrackSidecar(coordinateSpace: "captureNormalized", samples: samples,
+                          space: space, sampleHz: 120, clicks: clicks).problemCodes
+    }
+    XCTAssertEqual(codes(space: PointerSpace(kind: "display", widthPt: 1728, heightPt: 1117)), [])
+    XCTAssertEqual(codes(space: PointerSpace(kind: "window", widthPt: 800, heightPt: 600)), [])
+    XCTAssertEqual(codes(space: PointerSpace(kind: "synthetic", widthPt: 320, heightPt: 180)), [])
+    XCTAssertEqual(codes(space: PointerSpace(kind: "unknownKind", widthPt: 800, heightPt: 600)), [],
+                   "unknown space kind is kept verbatim, not a problem")
+    for bad in [
+      PointerSpace(kind: "display", widthPt: 0, heightPt: 600),
+      PointerSpace(kind: "display", widthPt: -1, heightPt: 600),
+      PointerSpace(kind: "display", widthPt: 800, heightPt: 0),
+      PointerSpace(kind: "display", widthPt: 800, heightPt: -0.5),
+      PointerSpace(kind: "display", widthPt: .nan, heightPt: 600),
+      PointerSpace(kind: "display", widthPt: 800, heightPt: .infinity),
+    ] {
+      XCTAssertEqual(codes(space: bad), ["space_invalid"], "\(bad)")
+    }
+
+    XCTAssertEqual(codes(clicks: [PointerClick(tNs: "0", x: 0, y: 0, button: "left")]), [])
+    XCTAssertEqual(codes(clicks: [PointerClick(tNs: "bad", x: 0.5, y: 0.5)]), ["click_ns_invalid"])
+    XCTAssertEqual(codes(clicks: [PointerClick(tNs: "", x: 0.5, y: 0.5)]), ["click_ns_invalid"])
+    XCTAssertEqual(codes(clicks: [PointerClick(tNs: "-25", x: 0.5, y: 0.5)]), [])
+    XCTAssertEqual(codes(clicks: [PointerClick(tNs: "0", x: .nan, y: 0.5)]), ["click_coord_invalid"])
+    XCTAssertEqual(codes(clicks: [PointerClick(tNs: "0", x: 0.5, y: .infinity)]), ["click_coord_invalid"])
+    XCTAssertEqual(codes(clicks: [PointerClick(tNs: "x", x: .infinity, y: 0.5)]),
+                   ["click_coord_invalid", "click_ns_invalid"])
+    XCTAssertEqual(codes(space: PointerSpace(kind: "display", widthPt: 0, heightPt: 0),
+                         clicks: [PointerClick(tNs: "x", x: .nan, y: 0)]),
+                   ["click_coord_invalid", "click_ns_invalid", "space_invalid"])
+
+    // kind is a closed vocabulary but an unknown value is kept, not a problem.
+    let sample = PointerSample(tNs: "0", x: 0.5, y: 0.5, event: .move, visible: false, kind: "resizeDiagonal")
+    XCTAssertEqual(codes(samples: [sample]), [])
+    let encoded = try PointerTrackCodec.encode(PointerTrackSidecar(coordinateSpace: "captureNormalized", samples: [sample]))
+    XCTAssertTrue(String(decoding: encoded, as: UTF8.self).contains("\"resizeDiagonal\""))
+  }
 }

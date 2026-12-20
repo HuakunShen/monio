@@ -39,6 +39,12 @@ pub enum RecordError {
     FinalizeFailed,
     #[error("io: {0}")]
     Io(String),
+    /// A virtual pointer location lies outside the recorded window or display; nothing was written.
+    #[error("virtual pointer location outside the recorded target")]
+    OutsideTarget,
+    /// The recording does not take virtual pointer locations (sampled pointer, or no pointer track).
+    #[error("recording has no virtual pointer track")]
+    NotVirtual,
 }
 
 impl RecordError {
@@ -49,6 +55,8 @@ impl RecordError {
             Self::LimitAboveCeiling(_) => "badRequest",
             Self::Unsupported => "unsupported",
             Self::ConsentNeeded(_) => "consentNeeded",
+            Self::OutsideTarget => "badRequest",
+            Self::NotVirtual => "conflict",
             Self::InsecureDir(_)
             | Self::IndicatorFailed
             | Self::SourceFailed
@@ -67,6 +75,8 @@ impl RecordError {
             Self::ConsentNeeded(_) => "consentNeeded",
             Self::FinalizeFailed => "finalizeFailed",
             Self::Io(_) => "storageUnavailable",
+            Self::OutsideTarget => "outsideTarget",
+            Self::NotVirtual => "noVirtualPointer",
         }
     }
 }
@@ -372,6 +382,92 @@ impl RecordLimits {
 
 // ---------------------------------------------------------------- spec, handle, outcome, trait
 
+/// Whether the cursor is burned into the video pixels, sampled as a separate pointer track, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CursorMode {
+    /// Cursor in the video pixels only; no pointer track (default).
+    #[default]
+    Embedded,
+    /// Clean video pixels; the cursor is drawn from the pointer track at export.
+    Separate,
+    /// Cursor stays in the video pixels and a pointer track is also written (drives auto zoom).
+    Both,
+}
+
+impl CursorMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Embedded => "embedded",
+            Self::Separate => "separate",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "embedded" => Some(Self::Embedded),
+            "separate" => Some(Self::Separate),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+}
+
+/// Where a separate pointer track comes from: the real pointer, sampled by the recorder (default), or the agent's
+/// actions, forwarded by the host (`virtual`: the real pointer is never sampled; needs `CursorMode::Separate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PointerSource {
+    #[default]
+    Sampled,
+    Virtual,
+}
+
+impl PointerSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sampled => "sampled",
+            Self::Virtual => "virtual",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "sampled" => Some(Self::Sampled),
+            "virtual" => Some(Self::Virtual),
+            _ => None,
+        }
+    }
+}
+
+/// One successful agent action forwarded into a `PointerSource::Virtual` recording. Locations only, in global
+/// display points (top-left origin): never text, keys or modifiers. The recorder turns it into an eased path
+/// (travel, then down/up, drag points) and refuses it whole when a location lies outside the recorded target.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VirtualPointerAction {
+    /// `move` | `click` | `drag` | `scroll`.
+    pub op: &'static str,
+    pub at: [f64; 2],
+    /// Drag end.
+    pub to: Option<[f64; 2]>,
+    /// `left` | `right`.
+    pub button: &'static str,
+    /// 1, or 2 for a double click.
+    pub count: u32,
+}
+
+impl VirtualPointerAction {
+    /// The line-protocol body sent to the recorder (`pointer` command).
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut v = serde_json::json!({"op": self.op, "x": self.at[0], "y": self.at[1],
+            "button": self.button, "count": self.count});
+        if let Some([x, y]) = self.to {
+            v["toX"] = serde_json::json!(x);
+            v["toY"] = serde_json::json!(y);
+        }
+        v
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordSpec {
     pub recording_id: Option<String>,
@@ -381,6 +477,10 @@ pub struct RecordSpec {
     pub video: bool,
     pub system_audio: bool,
     pub mic: bool,
+    /// Cursor handling for this recording; `Embedded` is the default and matches legacy behaviour.
+    pub cursor: CursorMode,
+    /// Source of the pointer track; `Virtual` only with `CursorMode::Separate`.
+    pub pointer: PointerSource,
     pub limits: RecordLimits,
     pub output_dir: PathBuf,
 }
@@ -410,6 +510,14 @@ pub trait RecorderProvider: Send {
     fn resume(&mut self, h: &RecorderHandle) -> Result<(), RecordError>;
     fn stop(&mut self, h: &RecorderHandle) -> Result<RecordOutcome, RecordError>;
     fn state(&mut self, h: &RecorderHandle) -> RecordState;
+    /// Write one agent action into a `PointerSource::Virtual` recording; returns the samples written (0 while paused).
+    fn virtual_pointer(
+        &mut self,
+        _h: &RecorderHandle,
+        _a: &VirtualPointerAction,
+    ) -> Result<u32, RecordError> {
+        Err(RecordError::Unsupported)
+    }
 }
 
 /// Per-job handle for a concurrent recording backend (no shared lock held across IPC/disk work).
@@ -418,6 +526,10 @@ pub trait RecordJobHandle: Send + Sync {
     fn resume(&self) -> Result<(), RecordError>;
     fn stop(&self) -> Result<RecordOutcome, RecordError>;
     fn state(&self) -> RecordState;
+    /// See [`RecorderProvider::virtual_pointer`].
+    fn virtual_pointer(&self, _a: &VirtualPointerAction) -> Result<u32, RecordError> {
+        Err(RecordError::Unsupported)
+    }
 }
 
 /// Concurrent recording provider factory/worker endpoint. Only `RecordHost::start_recording` invokes `begin`.
@@ -867,6 +979,39 @@ impl RecorderProvider for SyntheticRecorder {
             Err(_) => RecordState::Idle,
         }
     }
+
+    /// SIMULATED: appends the action as one JSON line to `virtual-pointer.jsonl` in the recording directory (no
+    /// geometry, no easing; the real recorder writes the eased track). Paused writes nothing.
+    fn virtual_pointer(
+        &mut self,
+        h: &RecorderHandle,
+        a: &VirtualPointerAction,
+    ) -> Result<u32, RecordError> {
+        self.poll();
+        let l = self.live_for(h)?;
+        if l.spec.pointer != PointerSource::Virtual {
+            return Err(RecordError::NotVirtual);
+        }
+        match l.machine.state() {
+            RecordState::Recording => {}
+            RecordState::Paused => return Ok(0),
+            st => {
+                return Err(RecordError::WrongState {
+                    state: st,
+                    event: "pointer",
+                });
+            }
+        }
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(l.handle.partial_dir.join("virtual-pointer.jsonl"))?;
+        let mut line = a.to_json().to_string();
+        line.push('\n');
+        f.write_all(line.as_bytes())?;
+        Ok(1)
+    }
 }
 
 impl fmt::Debug for SyntheticRecorder {
@@ -1162,6 +1307,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cursor_mode_names_round_trip_and_default_is_embedded() {
+        assert_eq!(CursorMode::default(), CursorMode::Embedded);
+        for m in [CursorMode::Embedded, CursorMode::Separate, CursorMode::Both] {
+            assert_eq!(CursorMode::parse(m.as_str()), Some(m), "{m:?}");
+        }
+        for s in ["", "Embedded", "hidden", "all"] {
+            assert_eq!(CursorMode::parse(s), None, "{s:?}");
+        }
+    }
+
     // ------------------------------------------------------------ fs helpers
 
     static N: AtomicU64 = AtomicU64::new(0);
@@ -1192,6 +1348,8 @@ mod tests {
             video: true,
             system_audio: true,
             mic: false,
+            cursor: CursorMode::Embedded,
+            pointer: PointerSource::Sampled,
             limits: RecordLimits {
                 max_duration_s: secs,
                 ..Default::default()
@@ -1346,6 +1504,68 @@ mod tests {
 
     fn manifest_of(dir: &Path) -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn pointer_source_parses_and_virtual_actions_are_lines() {
+        assert_eq!(
+            PointerSource::parse("virtual"),
+            Some(PointerSource::Virtual)
+        );
+        assert_eq!(
+            PointerSource::parse("sampled"),
+            Some(PointerSource::Sampled)
+        );
+        assert_eq!(PointerSource::parse("mouse"), None);
+        assert_eq!(PointerSource::default(), PointerSource::Sampled);
+        let d = tmp();
+        let (mut r, _c) = synth();
+        let click = VirtualPointerAction {
+            op: "click",
+            at: [10.0, 20.0],
+            to: None,
+            button: "left",
+            count: 1,
+        };
+        let h = r.start(spec(&d, 100)).unwrap();
+        assert_eq!(
+            r.virtual_pointer(&h, &click),
+            Err(RecordError::NotVirtual),
+            "a sampled recording takes no virtual actions"
+        );
+        assert_eq!(RecordError::NotVirtual.reason(), "noVirtualPointer");
+        r.stop(&h).unwrap();
+        let mut sp = spec(&d, 100);
+        sp.pointer = PointerSource::Virtual;
+        let h2 = r.start(sp).unwrap();
+        assert_eq!(r.virtual_pointer(&h2, &click), Ok(1));
+        let drag = VirtualPointerAction {
+            op: "drag",
+            at: [1.0, 2.0],
+            to: Some([3.0, 4.0]),
+            button: "left",
+            count: 1,
+        };
+        assert_eq!(r.virtual_pointer(&h2, &drag), Ok(1));
+        r.pause(&h2).unwrap();
+        assert_eq!(
+            r.virtual_pointer(&h2, &click),
+            Ok(0),
+            "paused: nothing written"
+        );
+        let lines =
+            std::fs::read_to_string(partial_dir(&d, &h2.id).join("virtual-pointer.jsonl")).unwrap();
+        let v: Vec<serde_json::Value> = lines
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            v,
+            [
+                serde_json::json!({"op": "click", "x": 10.0, "y": 20.0, "button": "left", "count": 1}),
+                serde_json::json!({"op": "drag", "x": 1.0, "y": 2.0, "toX": 3.0, "toY": 4.0, "button": "left", "count": 1}),
+            ]
+        );
     }
 
     #[test]

@@ -84,6 +84,8 @@ let package = Package(
     // Optional editor (R9/R10): pure edit-decision-list model and the AVFoundation export. Runs in the embedding app; nothing here depends on it.
     .library(name: "MonioEditorCore", targets: ["MonioEditorCore"]),
     .library(name: "MonioEditorRender", targets: ["MonioEditorRender"]),
+    // Headless editing and export of a recording for scripts and agents: a CLI and a stdio MCP server over the editor.
+    .executable(name: "monio-render", targets: ["MonioRender"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -114,7 +116,8 @@ let package = Package(
     .testTarget(name: "MonioWindowManageHelperTests", dependencies: ["MonioWindowManageHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .target(name: "MonioAXRead"),
     .executableTarget(name: "MonioUITree", dependencies: ["MonioAXRead"]),
-    .executableTarget(name: "MonioInputHelper", dependencies: ["MonioAXRead"]),
+    .executableTarget(name: "MonioInputHelper", dependencies: ["MonioAXRead", "MonioAgentCursor"]),
+    .testTarget(name: "MonioInputHelperTests", dependencies: ["MonioInputHelper", "MonioAgentCursor"]),
     .executableTarget(name: "MonioDisplayHelper", exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioDisplayHelperTests", dependencies: ["MonioDisplayHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .executableTarget(name: "MonioMenuHelper", swiftSettings: [.swiftLanguageMode(.v5)]),
@@ -148,13 +151,16 @@ let package = Package(
     .target(name: "MonioRecordManifest"),
     .target(name: "MonioRecorder", dependencies: ["MonioRecordManifest"], exclude: ["README.md", "FRAGMENT-RESULTS.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .executableTarget(name: "MonioRecorderKillProbe", dependencies: ["MonioRecorder"], swiftSettings: [.swiftLanguageMode(.v5)]),
-    .executableTarget(name: "MonioRecordHelper", dependencies: ["MonioRecorder", "MonioRecordManifest"], exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
-    .testTarget(name: "MonioRecordHelperTests", dependencies: ["MonioRecordHelper", "MonioRecorder", "MonioRecordManifest"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .executableTarget(name: "MonioRecordHelper", dependencies: ["MonioRecorder", "MonioRecordManifest", "MonioAgentCursor"], exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(name: "MonioRecordHelperTests", dependencies: ["MonioRecordHelper", "MonioRecorder", "MonioRecordManifest", "MonioAgentCursor"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioRecordManifestTests", dependencies: ["MonioRecordManifest"], resources: [.copy("Fixtures")]),
     .testTarget(name: "MonioRecorderTests", dependencies: ["MonioRecorder", "MonioRecordManifest", "MonioRecorderKillProbe"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .target(name: "MonioEditorCore", dependencies: ["MonioRecordManifest"], exclude: ["README.md"]),
     .target(name: "MonioEditorRender", dependencies: ["MonioEditorCore", "MonioRecordManifest"], exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioEditorCoreTests", dependencies: ["MonioEditorCore", "MonioRecordManifest"], resources: [.copy("Fixtures")]),
     .testTarget(name: "MonioEditorRenderTests", dependencies: ["MonioEditorRender", "MonioEditorCore", "MonioRecordManifest", "MonioRecorder"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .target(name: "MonioRenderKit", dependencies: ["MonioEditorCore", "MonioEditorRender", "MonioRecordManifest"], exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .executableTarget(name: "MonioRender", dependencies: ["MonioRenderKit"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(name: "MonioRenderKitTests", dependencies: ["MonioRenderKit", "MonioEditorCore", "MonioRecordManifest", "MonioRecorder"], swiftSettings: [.swiftLanguageMode(.v5)]),
   ]
 )

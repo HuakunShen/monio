@@ -48,6 +48,92 @@ public struct ZoomKeyframe: Codable, Equatable, Sendable {
 public struct ZoomState: Equatable, Sendable {
   public var scale: Double, cx: Double, cy: Double
   public static let identity = ZoomState(scale: 1, cx: 0.5, cy: 0.5)
+  public init(scale: Double, cx: Double, cy: Double) { self.scale = scale; self.cx = cx; self.cy = cy }
+}
+
+/// How the cursor is drawn over a recording whose cursor is not baked into the video pixels.
+public struct CursorLook: Codable, Equatable, Sendable {
+  /// Default true.
+  public var visible: Bool
+  /// "auto" (the recorded kind) | "arrow" | "hand" | "dot". Unknown strings are kept and drawn as "arrow".
+  public var style: String
+  /// Default 1.5, valid 0.25...8; 1.0 is the cursor's natural size in the recording.
+  public var scale: Double
+
+  /// A short expanding ring at each click, under the cursor. Default false.
+  public var clickEffect: Bool
+  /// Smoothing of the pointer path, 0 (off, the default) to 1. Click positions stay exact.
+  public var smoothing: Double
+
+  public static let knownStyles: [String] = ["auto", "arrow", "hand", "dot"]
+  public static let scaleRange: ClosedRange<Double> = 0.25...8
+  public static let smoothingRange: ClosedRange<Double> = 0...1
+  /// What "Demo look" and generated auto zooms use.
+  public static let demoSmoothing = 0.5
+
+  public init(visible: Bool = true, style: String = "auto", scale: Double = 1.5, clickEffect: Bool = false,
+              smoothing: Double = 0) {
+    self.visible = visible; self.style = style; self.scale = scale
+    self.clickEffect = clickEffect; self.smoothing = smoothing
+  }
+  /// This look with the click effect and smoothing turned on.
+  public var polished: CursorLook {
+    var next = self
+    next.clickEffect = true
+    if next.smoothing <= 0 { next.smoothing = Self.demoSmoothing }
+    return next
+  }
+  enum CodingKeys: String, CodingKey { case visible, style, scale, clickEffect, smoothing }
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    visible = try c.decodeIfPresent(Bool.self, forKey: .visible) ?? true
+    style = try c.decodeIfPresent(String.self, forKey: .style) ?? "auto"
+    scale = try c.decodeIfPresent(Double.self, forKey: .scale) ?? 1.5
+    clickEffect = try c.decodeIfPresent(Bool.self, forKey: .clickEffect) ?? false
+    smoothing = try c.decodeIfPresent(Double.self, forKey: .smoothing) ?? 0
+  }
+}
+
+/// One zoom block: the camera moves in from `start`, holds, and moves out from `end`.
+public struct ZoomRegion: Codable, Equatable, Sendable {
+  /// Short random id, stable across edits.
+  public var id: String
+  /// Source seconds.
+  public var start: Double
+  public var end: Double
+  /// 1...16.
+  public var scale: Double
+  /// Focus, normalized 0...1, origin top-left.
+  public var cx: Double
+  public var cy: Double
+  /// "auto" | "manual"; unknown strings are kept.
+  public var source: String
+  /// The camera pans with the pointer while this region is zoomed; `cx`, `cy` are where it starts. Default false.
+  public var follow: Bool
+
+  public init(id: String? = nil, start: Double, end: Double, scale: Double, cx: Double, cy: Double, source: String = "manual",
+              follow: Bool = false) {
+    self.id = id ?? Self.newId()
+    self.start = start; self.end = end; self.scale = scale; self.cx = cx; self.cy = cy; self.source = source
+    self.follow = follow
+  }
+  /// 8 characters, lowercase hex.
+  public static func newId() -> String {
+    String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
+  }
+  enum CodingKeys: String, CodingKey { case id, start, end, scale, cx, cy, source, follow }
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let decodedId = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+    id = decodedId.isEmpty ? Self.newId() : decodedId
+    start = try c.decodeIfPresent(Double.self, forKey: .start) ?? 0
+    end = try c.decodeIfPresent(Double.self, forKey: .end) ?? 0
+    scale = try c.decodeIfPresent(Double.self, forKey: .scale) ?? 1
+    cx = try c.decodeIfPresent(Double.self, forKey: .cx) ?? 0.5
+    cy = try c.decodeIfPresent(Double.self, forKey: .cy) ?? 0.5
+    source = try c.decodeIfPresent(String.self, forKey: .source) ?? "manual"
+    follow = try c.decodeIfPresent(Bool.self, forKey: .follow) ?? false
+  }
 }
 
 public enum ZoomPan {
@@ -115,6 +201,10 @@ public enum EditOp: Equatable, Sendable {
   case speed(start: Double, end: Double, factor: Double)
   case crop(NormRect)
   case zoomPan([ZoomKeyframe])
+  /// How to draw the cursor when it is not in the video pixels. The LAST cursor op wins (like crop).
+  case cursor(CursorLook)
+  /// One zoom block; regions drive the camera when present.
+  case zoomRegion(ZoomRegion)
   case annotation(Annotation)
   /// Gain (linear, 0...4) and mute for one manifest track id.
   case audio(track: String, gain: Double, muted: Bool)
@@ -151,6 +241,8 @@ extension EditOp: Codable {
       case "speed": let p = try Speed(from: decoder); self = .speed(start: p.start, end: p.end, factor: p.factor)
       case "crop": self = .crop(try NormRect(from: decoder))
       case "zoomPan": self = .zoomPan(try Zoom(from: decoder).keyframes)
+      case "cursor": self = .cursor(try CursorLook(from: decoder))
+      case "zoomRegion": self = .zoomRegion(try ZoomRegion(from: decoder))
       case "annotation": self = .annotation(try Annotation(from: decoder))
       case "audio": let p = try Audio(from: decoder); self = .audio(track: p.track, gain: p.gain, muted: p.muted)
       default: self = .unknown(kind: kind, raw: try JSONValue(from: decoder))
@@ -171,6 +263,8 @@ extension EditOp: Codable {
     case .speed(let s, let e, let f): try Speed(start: s, end: e, factor: f).encode(to: encoder)
     case .crop(let r): try r.encode(to: encoder)
     case .zoomPan(let k): try Zoom(keyframes: k).encode(to: encoder)
+    case .cursor(let look): try look.encode(to: encoder)
+    case .zoomRegion(let r): try r.encode(to: encoder)
     case .annotation(let a): try a.encode(to: encoder)
     case .audio(let t, let g, let m): try Audio(track: t, gain: g, muted: m).encode(to: encoder)
     case .unknown: break
@@ -184,6 +278,8 @@ extension EditOp: Codable {
     case .speed: return "speed"
     case .crop: return "crop"
     case .zoomPan: return "zoomPan"
+    case .cursor: return "cursor"
+    case .zoomRegion: return "zoomRegion"
     case .annotation: return "annotation"
     case .audio: return "audio"
     case .unknown(let k, _): return k

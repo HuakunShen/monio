@@ -1,0 +1,29 @@
+{
+  "schema": "monio.recording",
+  "version": 1,
+  "recordingId": "c0ffee123456789a",
+  "complete": true,
+  "recovered": false,
+  "state": "done",
+  "reason": "requested",
+  "createdAt": "2026-12-18T12:00:00Z",
+  "clock": {
+    "base": "hostMonotonicNs",
+    "t0HostNs": "5000000000"
+  },
+  "durationSec": 8.0,
+  "pausedSec": 0.0,
+  "segments": [
+    { "mediaStartSec": 0, "mediaEndSec": 8.0, "hostStartNs": "5000000000", "hostEndNs": "13000000000" }
+  ],
+  "tracks": [
+    { "id": "video", "kind": "video", "file": "video.mp4", "trackIndex": 0, "codec": "h264",
+      "width": 1280, "height": 720, "fpsNominal": 30, "framesWritten": 240, "framesDropped": 0,
+      "cursorInVideo": false },
+    { "id": "pointer", "kind": "pointer", "file": "pointer.json",
+      "sampleCount": 5, "coordinateSpace": "captureNormalized", "includeClicks": true, "includeKeys": false }
+  ],
+  "driftWarning": false,
+  "nonMonotonic": 0,
+  "extensions": {}
+}

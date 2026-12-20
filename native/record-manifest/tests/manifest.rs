@@ -206,6 +206,7 @@ fn pointer_track_and_drift_fields_round_trip() {
                 drift_ppm: Some(725.5),
                 drift_corrected_frames: Some(140),
                 drift_correction_applied: Some(true),
+                cursor_in_video: None,
                 ..Track::default()
             },
             Track {
@@ -216,6 +217,7 @@ fn pointer_track_and_drift_fields_round_trip() {
                 coordinate_space: Some("display".into()),
                 include_clicks: Some(true),
                 include_keys: Some(false),
+                cursor_in_video: None,
                 ..Track::default()
             },
         ],
@@ -306,6 +308,8 @@ fn pointer_sidecar_refuses_wrong_schema_version_or_bad_json() {
         event: PointerEventKind::Move,
         button: None,
         display_id: None,
+        visible: None,
+        kind: None,
     });
     assert_eq!(
         bad.problem_codes(),
@@ -313,5 +317,129 @@ fn pointer_sidecar_refuses_wrong_schema_version_or_bad_json() {
             "sample_coord_invalid".to_string(),
             "sample_ns_invalid".to_string()
         ]
+    );
+}
+
+#[test]
+fn cursor_in_video_round_trips() {
+    let mut video = Track {
+        id: "video".into(),
+        kind: TrackKind::Video,
+        file: "video.mp4".into(),
+        ..Track::default()
+    };
+    assert_eq!(video.cursor_in_video, None);
+    let m = Manifest {
+        recording_id: "ab12cd34".into(),
+        complete: true,
+        state: ManifestState::Done,
+        created_at: "2026-12-18T10:00:00Z".into(),
+        duration_sec: 4.0,
+        tracks: vec![video.clone()],
+        ..Manifest::default()
+    };
+    let v: Value = serde_json::from_str(&m.encode()).unwrap();
+    assert!(
+        v["tracks"][0].get("cursorInVideo").is_none(),
+        "missing cursorInVideo must stay omitted"
+    );
+
+    video.cursor_in_video = Some(false);
+    let m = Manifest {
+        tracks: vec![video],
+        ..m
+    };
+    let encoded = m.encode();
+    let v: Value = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(v["tracks"][0]["cursorInVideo"], false);
+    let decoded = Manifest::decode(&encoded).unwrap();
+    assert_eq!(decoded.tracks[0].cursor_in_video, Some(false));
+    assert_eq!(decoded, m);
+
+    let from_fixture = Manifest::decode(&fx("cursor-separate.json")).unwrap();
+    assert_eq!(from_fixture.tracks[0].cursor_in_video, Some(false));
+    assert!(from_fixture.validate().is_empty());
+}
+
+#[test]
+fn pointer_space_clicks_and_kind_round_trip() {
+    let sidecar = PointerTrackSidecar {
+        coordinate_space: "captureNormalized".into(),
+        include_clicks: true,
+        space: Some(PointerSpace {
+            kind: "display".into(),
+            width_pt: 1728.0,
+            height_pt: 1117.0,
+        }),
+        sample_hz: Some(120.0),
+        samples: vec![
+            PointerSample {
+                t_ns: "0".into(),
+                x: 0.25,
+                y: 0.5,
+                event: PointerEventKind::Move,
+                visible: Some(true),
+                kind: Some("iBeam".into()),
+                ..PointerSample::default()
+            },
+            PointerSample {
+                t_ns: "8333333".into(),
+                x: 1.0,
+                y: 1.0,
+                event: PointerEventKind::Move,
+                visible: Some(false),
+                ..PointerSample::default()
+            },
+        ],
+        clicks: Some(vec![
+            PointerClick {
+                t_ns: "16666667".into(),
+                x: 0.25,
+                y: 0.5,
+                button: Some("left".into()),
+            },
+            PointerClick {
+                t_ns: "33333333".into(),
+                x: 0.4,
+                y: 0.6,
+                button: None,
+            },
+        ]),
+        ..PointerTrackSidecar::default()
+    };
+    assert!(
+        sidecar.problem_codes().is_empty(),
+        "{:?}",
+        sidecar.problem_codes()
+    );
+    let encoded = sidecar.to_json_vec();
+    let v: Value = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(v["space"]["widthPt"], 1728.0);
+    assert_eq!(v["space"]["heightPt"], 1117.0);
+    assert_eq!(v["sampleHz"], 120.0);
+    assert_eq!(v["samples"][0]["kind"], "iBeam");
+    assert_eq!(v["samples"][0]["visible"], true);
+    assert_eq!(v["samples"][1]["visible"], false);
+    assert_eq!(v["clicks"][0]["tNs"], "16666667");
+    assert_eq!(v["clicks"][0]["button"], "left");
+    assert!(v["clicks"][1].get("button").is_none());
+    let decoded = PointerTrackSidecar::from_json_slice(&encoded).unwrap();
+    assert_eq!(decoded, sidecar);
+
+    let minimal = PointerTrackSidecar::new("captureNormalized");
+    let v: Value = serde_json::from_slice(&minimal.to_json_vec()).unwrap();
+    for key in ["space", "sampleHz", "clicks"] {
+        assert!(v.get(key).is_none(), "{key} must be omitted when absent");
+    }
+    let decoded = PointerTrackSidecar::decode(
+        r#"{"schema":"monio.pointer","coordinateSpace":"captureNormalized",
+            "samples":[{"tNs":"0","x":0.5,"y":0.5,"event":"move","visible":false,"kind":"customKind"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(decoded.samples[0].visible, Some(false));
+    assert_eq!(decoded.samples[0].kind.as_deref(), Some("customKind"));
+    assert!(
+        decoded.problem_codes().is_empty(),
+        "unknown kind is kept verbatim"
     );
 }

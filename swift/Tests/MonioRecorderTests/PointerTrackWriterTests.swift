@@ -89,4 +89,85 @@ final class PointerTrackWriterTests: XCTestCase {
     XCTAssertNil(w.finish())
     XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
   }
+
+  func testWritesSpaceHzVisibleAndKind() throws {
+    let defaults = PointerTrackOptions()
+    XCTAssertEqual(defaults.coordinateSpace, "display", "the default coordinate space is unchanged")
+    XCTAssertNil(defaults.space)
+    XCTAssertNil(defaults.sampleHz)
+
+    let space = PointerSpace(kind: "display", widthPt: 1440, heightPt: 900)
+    let opts = PointerTrackOptions(coordinateSpace: PointerTrackSidecar.normalizedSpace, includeClicks: true, includeKeys: false,
+                                   space: space, sampleHz: 120)
+    let url = dir.appendingPathComponent("normalized.json")
+    let w = PointerTrackWriter(url: url, options: opts)
+    let s: UInt64 = 1_000_000_000
+
+    XCTAssertTrue(w.append(x: 0.25, y: 0.5, event: .move, hostNs: s, visible: nil, kind: "iBeam"))
+    XCTAssertTrue(w.append(x: 1.0, y: 1.0, event: .move, hostNs: s + s / 2, visible: false))
+    XCTAssertEqual(w.appendSample(mediaNs: 1_200_000_000, x: 0.4, y: 0.6, event: .drag, button: "left", visible: nil, kind: "hand"), true)
+
+    XCTAssertEqual(w.finish(), url)
+    let sidecar = try PointerTrackCodec.decode(Data(contentsOf: url))
+    XCTAssertEqual(sidecar.coordinateSpace, "captureNormalized")
+    XCTAssertEqual(sidecar.space, space)
+    XCTAssertEqual(sidecar.sampleHz, 120)
+    XCTAssertNil(sidecar.clicks, "no clicks were recorded")
+
+    XCTAssertEqual(sidecar.samples.count, 3)
+    XCTAssertEqual(sidecar.samples[0].kind, "iBeam")
+    XCTAssertNil(sidecar.samples[0].visible)
+    XCTAssertEqual(sidecar.samples[1].visible, false)
+    XCTAssertNil(sidecar.samples[1].kind)
+    XCTAssertEqual(sidecar.samples[2].kind, "hand")
+    XCTAssertEqual(sidecar.samples[2].event, .drag)
+    XCTAssertEqual(sidecar.problemCodes, [], "the written sidecar has no problems")
+
+    let raw = try String(contentsOf: url, encoding: .utf8)
+    XCTAssertFalse(raw.contains("\"visible\" : null"), "nil visible is not encoded")
+    XCTAssertFalse(raw.contains("\"kind\" : null"), "nil kind is not encoded")
+  }
+
+  func testClicksAreSortedAndIndependentOfSampleOrder() throws {
+    let url = dir.appendingPathComponent("clicks.json")
+    let w = PointerTrackWriter(url: url, coordinateSpace: PointerTrackSidecar.normalizedSpace)
+    let s: UInt64 = 1_000_000_000
+
+    XCTAssertTrue(w.append(x: 0.1, y: 0.2, event: .move, hostNs: s))
+    XCTAssertTrue(w.appendClick(mediaNs: 1_500_000_000, x: 0.3, y: 0.4, button: "left"))
+    XCTAssertTrue(w.append(x: 0.2, y: 0.3, event: .move, hostNs: s + 2 * s))
+    // A click older than the last sample is still accepted: click times are in the past.
+    XCTAssertTrue(w.appendClick(mediaNs: 500_000_000, x: 0.5, y: 0.6, button: "left"))
+    XCTAssertEqual(w.sampleCount, 2)
+    XCTAssertEqual(w.clickCount, 2)
+
+    XCTAssertEqual(w.finish(), url)
+    let sidecar = try PointerTrackCodec.decode(Data(contentsOf: url))
+    let clicks = try XCTUnwrap(sidecar.clicks)
+    XCTAssertEqual(clicks.map(\.tNs), ["500000000", "1500000000"])
+    XCTAssertEqual(clicks.map(\.x), [0.5, 0.3])
+    XCTAssertEqual(clicks.map(\.y), [0.6, 0.4])
+    XCTAssertEqual(clicks.map(\.button), ["left", "left"])
+  }
+
+  func testClicksRefusedWhenIncludeClicksIsFalse() throws {
+    let url = dir.appendingPathComponent("noclicks.json")
+    let w = PointerTrackWriter(url: url, coordinateSpace: "display", includeClicks: false, includeKeys: false)
+    let s: UInt64 = 1_000_000_000
+    XCTAssertTrue(w.append(x: 1, y: 2, event: .move, hostNs: s))
+    XCTAssertFalse(w.appendClick(mediaNs: 500_000_000, x: 0.5, y: 0.5))
+    XCTAssertEqual(w.clickCount, 0)
+
+    let withClicks = PointerTrackWriter(url: dir.appendingPathComponent("clicks.json"))
+    XCTAssertFalse(withClicks.appendClick(mediaNs: 1, x: .nan, y: 0.5), "non-finite coordinates are refused")
+    XCTAssertFalse(withClicks.appendClick(mediaNs: 1, x: 0.5, y: .infinity), "non-finite coordinates are refused")
+    XCTAssertEqual(withClicks.clickCount, 0)
+    XCTAssertTrue(withClicks.appendClick(mediaNs: 1, x: 0.1, y: 0.2))
+    XCTAssertEqual(withClicks.appendClick(mediaNs: 2, x: 0.1, y: 0.2), true, "no monotonic rule for clicks")
+    XCTAssertEqual(withClicks.clickCount, 2)
+
+    XCTAssertEqual(w.finish(), url)
+    let sidecar = try PointerTrackCodec.decode(Data(contentsOf: url))
+    XCTAssertNil(sidecar.clicks)
+  }
 }

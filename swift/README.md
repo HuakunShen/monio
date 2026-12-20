@@ -82,3 +82,20 @@ can tell you that.
 A binary run from a terminal is trusted through **that terminal**, not by its
 own name. Add Terminal.app or iTerm under System Settings > Privacy & Security >
 Accessibility. A shipping app needs its own signed bundle identity.
+
+## Other products in this package
+
+The package also holds the pieces around the native host ([`../native`](../native/README.md)); the root
+[README](../README.md#embedding-monio-in-your-app) says which to use for what. `Package.swift` lists every product.
+
+| Product | What it is |
+| --- | --- |
+| `MonioHostClient`, `MonioHostHandle` | client of `monio-host`; start and restart a private host |
+| `MonioPermissionKit`, `MonioConsent`, `MonioPermissionGuide` | permission status, explicit requests, drag-to-grant guide |
+| `MonioCapture`, `MonioRecorder`, `MonioRecordManifest` | single-window capture, recording file writer, manifest types |
+| `monio-record-helper`, `monio-input-helper` | helper processes the host spawns for recording and window input |
+| [`MonioEditorCore`](Sources/MonioEditorCore/README.md), [`MonioEditorRender`](Sources/MonioEditorRender/README.md) | edit model and export: drawn cursor, click rings, smoothing, auto and follow zoom, backdrops |
+| [`monio-render`](Sources/MonioRenderKit/README.md) | headless edit and export, CLI and stdio MCP |
+| [`monio-studio`](Sources/MonioStudio/README.md) | reference app; its Record page records synthetic frames only today |
+
+The package targets macOS 13+. Capture, recording and the editor are macOS only.

@@ -19,6 +19,11 @@ final class SCKFrameSource: NSObject, FrameSource, SCStreamOutput, SCStreamDeleg
 
   init(plan: SourcePlan) { self.plan = plan }
 
+  /// The screen's pixel scale, lowered so the long edge stays within what the H.264 encoder accepts.
+  static func nativeScale(_ native: Double, width: Double, height: Double) -> Double {
+    min(native, max(1, 4096 / max(width, height, 1)))
+  }
+
   static func evenPixels(_ points: Double, scale: Double) -> Int {
     let v = Int((points * scale).rounded())
     return max(2, min(8192, v)) & ~1
@@ -58,8 +63,14 @@ final class SCKFrameSource: NSObject, FrameSource, SCStreamOutput, SCStreamDeleg
     }
     let cfg = SCStreamConfiguration()
     cfg.pixelFormat = kCVPixelFormatType_32BGRA
-    cfg.width = Self.evenPixels(size.0, scale: plan.pixelScale)
-    cfg.height = Self.evenPixels(size.1, scale: plan.pixelScale)
+    var scale = plan.pixelScale
+    if scale == 0 {
+      var native = 1.0
+      if #available(macOS 14.0, *) { native = Double(filter.pointPixelScale) }
+      scale = Self.nativeScale(native, width: size.0, height: size.1)
+    }
+    cfg.width = Self.evenPixels(size.0, scale: scale)
+    cfg.height = Self.evenPixels(size.1, scale: scale)
     cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, plan.fps)))
     cfg.showsCursor = plan.showsCursor
     cfg.queueDepth = 5

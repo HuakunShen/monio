@@ -28,6 +28,18 @@ struct SystemPermissionProbe: PermissionProbe {
   }
 }
 
+/// What the recording does with the system cursor: in the pixels (`embedded`, the default), recorded separately as a
+/// pointer track with the stream cursor hidden (`separate`), or both (`both`: the track still drives auto zoom).
+enum CursorMode: String {
+  case embedded, separate, both
+}
+
+/// Where a separate pointer track comes from: the real pointer (`sampled`, default) or the host's forwarded agent
+/// actions (`virtual`: the real pointer is never read; needs cursor `separate`).
+enum PointerSourceKind: String {
+  case sampled, virtual
+}
+
 /// What `start` asked for, after the spec was parsed and validated (no capture API touched yet).
 struct SourcePlan: Equatable {
   enum TargetKind: String { case display, window }
@@ -37,8 +49,12 @@ struct SourcePlan: Equatable {
   var fps: Int
   var pixelScale: Double
   var showsCursor: Bool
+  var cursorMode: CursorMode = .embedded
+  var pointerHz: Int = 120
   var excludedWindowIDs: [UInt32] = []
   var annotationMode: String? = nil
+  var pointerSource: PointerSourceKind = .sampled
+  var wantsPointerTrack: Bool { cursorMode != .embedded }
   var needsScreenRecording: Bool { video || systemAudio }
 }
 

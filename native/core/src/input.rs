@@ -4,6 +4,13 @@
 //! whether the effect was observed (`Delivery`, PARITY G5). A provider that could only act by raising the window or
 //! moving the real pointer refuses with reason `foregroundRequired` unless the host allowed the foreground fallback
 //! (call flag `allowForeground` AND capability `input.control.foreground`).
+//!
+//! Foreground MODE (`Action::foreground`, call `cursorMode: "foreground"` AND the same capability) is different from
+//! that fallback: the provider activates the window, moves the real pointer along an eased path to the point and acts
+//! there, and leaves the pointer where it is (hover states stay visible, a screen recorder samples the real pointer).
+//! Before every button, wheel or key event it checks that the target window is still the frontmost window under the
+//! point (keys: the front window of the frontmost app) and refuses with `targetNotFrontmost` otherwise. Only
+//! providers that implement that check say so through [`InputProvider::supports_foreground_mode`].
 //! Platform providers implement [`InputProvider`]; [`SyntheticInput`] is SIMULATED.
 use crate::error::{ErrorCode, RpcError};
 use crate::uitree::UiElement;
@@ -11,7 +18,15 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const OPS: &[&str] = &["click", "drag", "scroll", "type", "key", "set_value"];
+pub const OPS: &[&str] = &[
+    "click",
+    "drag",
+    "scroll",
+    "type",
+    "key",
+    "set_value",
+    "move",
+];
 /// Longest text accepted by `type` and `set_value` (characters).
 pub const MAX_INPUT_TEXT: usize = 4096;
 pub const MODIFIERS: &[&str] = &["cmd", "shift", "alt", "ctrl", "fn"];
@@ -47,6 +62,9 @@ pub struct Action {
     pub value: Option<String>,
     /// The host allows the foreground fallback for this call (flag AND capability).
     pub foreground_allowed: bool,
+    /// Foreground MODE for this call (`cursorMode: "foreground"` AND capability): activate, eased real-pointer
+    /// travel, frontmost check before each event, pointer left in place. See the module docs.
+    pub foreground: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +83,11 @@ pub trait InputProvider: Send + Sync {
     /// None when it cannot be read.
     fn trusted(&self) -> Option<bool>;
     fn act(&self, a: &Action) -> Result<Delivery, RpcError>;
+    /// Whether this provider implements foreground MODE (eased real-pointer travel and the frontmost check before
+    /// every event). The host refuses `cursorMode: "foreground"` for a provider that does not.
+    fn supports_foreground_mode(&self) -> bool {
+        false
+    }
 }
 
 pub fn consent() -> RpcError {
@@ -101,6 +124,16 @@ pub fn foreground_required() -> RpcError {
     .reason("foregroundRequired")
     .next("allowForeground")
 }
+/// Foreground mode: the target window is not (or no longer) the frontmost window under the point; nothing more was
+/// sent. Never retried into whatever window is in front.
+pub fn not_frontmost() -> RpcError {
+    RpcError::new(
+        ErrorCode::Conflict,
+        "input.act",
+        "the target window is not the frontmost window under the point",
+    )
+    .reason("targetNotFrontmost")
+}
 pub fn element_changed() -> RpcError {
     RpcError::new(
         ErrorCode::StaleTarget,
@@ -127,6 +160,11 @@ fn d(mode: &str, effect: &str) -> Delivery {
 pub struct SyntheticInput {
     pub trusted: AtomicBool,
     pub log: Mutex<Vec<String>>,
+    /// Foreground mode: the window that is frontmost under the point after activation. `None`: the target itself.
+    /// Set it to another id to simulate a window that covers the target (the action is then refused).
+    pub frontmost: Mutex<Option<String>>,
+    /// The SIMULATED real pointer (global points). Foreground mode moves it and never puts it back.
+    pub pointer: Mutex<Option<[f64; 2]>>,
     frames: HashMap<String, [f64; 4]>,
     values: Mutex<HashMap<(String, String), String>>,
 }
@@ -137,6 +175,8 @@ impl SyntheticInput {
         Self {
             trusted: AtomicBool::new(true),
             log: Mutex::new(vec![]),
+            frontmost: Mutex::new(None),
+            pointer: Mutex::new(None),
             frames: HashMap::from([
                 ("A".to_string(), f(80.0)),
                 ("B".to_string(), f(440.0)),
@@ -151,6 +191,73 @@ impl SyntheticInput {
     fn record(&self, w: &str, op: &str, detail: String) {
         self.log.lock().unwrap().push(format!("{w} {op} {detail}"));
     }
+
+    /// SIMULATED foreground mode: "activate" the window, check it is frontmost (see `frontmost`), "travel" the
+    /// pointer to the global point and act there. The pointer stays at the last point.
+    fn act_foreground(&self, a: &Action) -> Result<Delivery, RpcError> {
+        let fr = *self.frames.get(&a.window_id).ok_or_else(|| {
+            RpcError::new(ErrorCode::StaleTarget, "input.act", "window is gone")
+                .next("targets.list")
+        })?;
+        let w = a.window_id.as_str();
+        if let Some(e) = &a.element
+            && e.element.secure
+            && matches!(a.op.as_str(), "type" | "set_value")
+        {
+            return Err(secure_field());
+        }
+        let front = self.frontmost.lock().unwrap().clone();
+        if front.as_deref().is_some_and(|f| f != w) {
+            return Err(not_frontmost());
+        }
+        let inside = |p: [f64; 2]| p[0] >= 0.0 && p[1] >= 0.0 && p[0] < fr[2] && p[1] < fr[3];
+        let global = |p: [f64; 2]| [fr[0] + p[0], fr[1] + p[1]];
+        let point = match (&a.element, a.point) {
+            (Some(e), _) => Some([
+                e.element.frame[0] + e.element.frame[2] / 2.0,
+                e.element.frame[1] + e.element.frame[3] / 2.0,
+            ]),
+            (None, Some(p)) if inside(p) => Some(global(p)),
+            (None, Some(_)) => return Err(outside_window()),
+            (None, None) => None,
+        };
+        let travel = |g: [f64; 2]| {
+            *self.pointer.lock().unwrap() = Some(g);
+            format!("travel {},{}", g[0], g[1])
+        };
+        match a.op.as_str() {
+            "move" | "click" | "scroll" => {
+                let g = point.ok_or_else(|| bad("needs elementToken or x,y"))?;
+                let t = travel(g);
+                let what = match a.op.as_str() {
+                    "click" => format!(" {} x{}", a.button, a.count),
+                    "scroll" => format!(" by {},{}", a.delta[0], a.delta[1]),
+                    _ => String::new(),
+                };
+                self.record(w, &a.op, format!("foreground-mode {t}{what}"));
+            }
+            "drag" => {
+                let p = point.ok_or_else(|| bad("drag needs x,y"))?;
+                let q = a.to.ok_or_else(|| bad("drag needs toX,toY"))?;
+                if !inside(q) {
+                    return Err(outside_window());
+                }
+                let t = travel(p);
+                let q = global(q);
+                *self.pointer.lock().unwrap() = Some(q);
+                self.record(
+                    w,
+                    "drag",
+                    format!("foreground-mode {t} to {},{}", q[0], q[1]),
+                );
+            }
+            "type" | "key" | "set_value" => {
+                self.record(w, &a.op, "foreground-mode keys".to_string());
+            }
+            _ => return Err(bad("unknown op")),
+        }
+        Ok(d("foreground", "unverifiable"))
+    }
 }
 
 impl InputProvider for SyntheticInput {
@@ -163,9 +270,18 @@ impl InputProvider for SyntheticInput {
     fn trusted(&self) -> Option<bool> {
         Some(self.trusted.load(Ordering::SeqCst))
     }
+    fn supports_foreground_mode(&self) -> bool {
+        true
+    }
     fn act(&self, a: &Action) -> Result<Delivery, RpcError> {
         if !self.trusted.load(Ordering::SeqCst) {
             return Err(consent());
+        }
+        if a.foreground {
+            return self.act_foreground(a);
+        }
+        if a.op == "move" {
+            return Err(bad("move needs cursorMode virtual or foreground"));
         }
         let fr = *self.frames.get(&a.window_id).ok_or_else(|| {
             RpcError::new(ErrorCode::StaleTarget, "input.act", "window is gone")

@@ -5,8 +5,11 @@
 //!
 //! Read-only by default: the default tools are `monio_describe`, `monio_list_targets`, `monio_read_frame` and, per
 //! compiled group, `monio_list_windows` (`window`) and `monio_get_window_state` (`ui-tree`). The `input-control`
-//! tools (`monio_click`, `monio_type_text`, `monio_press_key`, `monio_scroll`, `monio_drag`, `monio_set_value`)
-//! ACT on a window; they are compiled but served only when named in `--tools`, and never use the foreground.
+//! tools (`monio_click`, `monio_type_text`, `monio_press_key`, `monio_scroll`, `monio_drag`, `monio_set_value`, `monio_move`)
+//! ACT on a window; they are compiled but served only when named in `--tools`. They never use the foreground
+//! FALLBACK; foreground MODE (`cursorMode: foreground`, also `monio_move`) needs `--allow-foreground` plus the host
+//! operator's grant of `input.control.foreground`. `cursorMode: virtual` writes action locations into this session's
+//! `pointer: virtual` recording instead (see `monio_record_start`).
 //! There is no camera, microphone, raw HID injection or OBS tool here. The `record` and `trajectory` tools (features of the
 //! same names) are compiled in only when those features are on, are off until named, and forward only to the host's
 //! `record.start|stop|state` and `trajectory.start|stop|state` RPCs. They never call `record.release`, `record.discard`,
@@ -515,7 +518,9 @@ impl Server {
 }
 
 /// Arguments shared by the input tools; each tool fills `op`. Pixel coordinates are window-relative points.
-/// There is no foreground option over MCP: an action that would need the foreground is refused.
+/// The foreground FALLBACK (`allowForeground`) is never sent over MCP; foreground MODE is `cursorMode: foreground`,
+/// which the host refuses unless this server asked for `input.control.foreground` (`--allow-foreground`) and the
+/// host operator granted it.
 #[cfg(feature = "input-control")]
 #[derive(Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -537,6 +542,11 @@ struct InputArgs {
     /// 1 (default) or 2 for a double click
     #[serde(default, skip_serializing_if = "Option::is_none")]
     count: Option<u32>,
+    /// background (default; virtual while this session records with pointer virtual), virtual (write the location
+    /// into this session's pointer-virtual recording, action stays in the background) or foreground (eased real
+    /// pointer, window activated; needs the server started with --allow-foreground and the host grant)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor_mode: Option<String>,
 }
 #[cfg(feature = "input-control")]
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -548,6 +558,11 @@ struct TypeArgs {
     element_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<String>,
+    /// background (default; virtual while this session records with pointer virtual), virtual (write the location
+    /// into this session's pointer-virtual recording, action stays in the background) or foreground (eased real
+    /// pointer, window activated; needs the server started with --allow-foreground and the host grant)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor_mode: Option<String>,
 }
 #[cfg(feature = "input-control")]
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -559,6 +574,11 @@ struct KeyArgs {
     /// any of cmd, shift, alt, ctrl, fn
     #[serde(default)]
     modifiers: Vec<String>,
+    /// background (default; virtual while this session records with pointer virtual), virtual (write the location
+    /// into this session's pointer-virtual recording, action stays in the background) or foreground (eased real
+    /// pointer, window activated; needs the server started with --allow-foreground and the host grant)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor_mode: Option<String>,
 }
 #[cfg(feature = "input-control")]
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -578,6 +598,11 @@ struct ScrollArgs {
     /// points to scroll down (negative: up)
     #[serde(default)]
     dy: f64,
+    /// background (default; virtual while this session records with pointer virtual), virtual (write the location
+    /// into this session's pointer-virtual recording, action stays in the background) or foreground (eased real
+    /// pointer, window activated; needs the server started with --allow-foreground and the host grant)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor_mode: Option<String>,
 }
 #[cfg(feature = "input-control")]
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -588,6 +613,31 @@ struct DragArgs {
     y: f64,
     to_x: f64,
     to_y: f64,
+    /// background (default; virtual while this session records with pointer virtual), virtual (write the location
+    /// into this session's pointer-virtual recording, action stays in the background) or foreground (eased real
+    /// pointer, window activated; needs the server started with --allow-foreground and the host grant)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor_mode: Option<String>,
+}
+/// Arguments of `monio_move`: a pointer move with no click. Needs cursorMode virtual or foreground.
+#[cfg(feature = "input-control")]
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct MoveArgs {
+    /// element token from monio_get_window_state (moves to its centre)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    element_token: Option<String>,
+    /// target id of an approved window (with x, y)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    /// window-relative x in points
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    y: Option<f64>,
+    /// virtual (default while this session records with pointer virtual) or foreground; background is refused
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor_mode: Option<String>,
 }
 #[cfg(feature = "input-control")]
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -607,11 +657,22 @@ impl Server {
     ) -> Result<CallToolResult, ErrorData> {
         let mut p = serde_json::to_value(args).unwrap_or_default();
         p["op"] = op.into();
-        json_tool(self.inner.clone(), move |c| {
+        let tool = match op {
+            "type" => "monio_type_text",
+            "key" => "monio_press_key",
+            "click" => "monio_click",
+            "scroll" => "monio_scroll",
+            "drag" => "monio_drag",
+            "set_value" => "monio_set_value",
+            _ => "monio_move",
+        };
+        // Like the record tools: a refusal keeps the session (closing it would end this session's recording, the
+        // one a virtual cursor writes into) and comes back as the host's typed code and reason, never its text.
+        session_tool(self.inner.clone(), tool, move |c| {
             if let Some(t) = p.get("target").and_then(|v| v.as_str()) {
-                c.pick(&TargetRef(t.into())).map_err(|e| e.to_string())?;
+                c.pick(&TargetRef(t.into()))?;
             }
-            c.call("input.act", p).map_err(|e| e.to_string())
+            c.call("input.act", p)
         })
         .await
     }
@@ -673,6 +734,15 @@ impl Server {
         Parameters(a): Parameters<SetValueArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         self.act("set_value", a).await
+    }
+    #[tool(
+        description = "Move the pointer to an element (elementToken) or window-relative x,y of an approved window, without clicking. cursorMode virtual writes the move into this session's pointer-virtual recording; foreground moves the real pointer along an eased path (hover). Background is refused (reason moveNeedsCursorMode)."
+    )]
+    async fn monio_move(
+        &self,
+        Parameters(a): Parameters<MoveArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.act("move", a).await
     }
 }
 
@@ -940,6 +1010,14 @@ struct RecordStartArgs {
     /// microphone: needs the audio.mic grant, which this tool does not request (refused as notGranted)
     #[serde(default)]
     mic: Option<bool>,
+    /// cursor handling: `embedded` (default: cursor in the video pixels only), `separate` (clean video plus a
+    /// pointer track for the editor) or `both` (cursor in the video pixels and a pointer track for auto zoom)
+    #[serde(default)]
+    cursor: Option<String>,
+    /// pointer track source with cursor `separate`: `sampled` (default: the real pointer) or `virtual` (the real
+    /// pointer is never sampled; this session's monio_click/drag/scroll/move locations are written as a smooth path)
+    #[serde(default)]
+    pointer: Option<String>,
     /// media-time ceiling in seconds; the session may ask lower than the host owner's limit, never higher
     #[serde(default)]
     max_duration_s: Option<u64>,
@@ -990,6 +1068,12 @@ impl Server {
         }
         if let Some(v) = a.mic {
             p.insert("mic".into(), v.into());
+        }
+        if let Some(v) = a.cursor {
+            p.insert("cursor".into(), v.into());
+        }
+        if let Some(v) = a.pointer {
+            p.insert("pointer".into(), v.into());
         }
         if let Some(v) = a.max_duration_s {
             p.insert("maxDurationS".into(), v.into());
@@ -1439,6 +1523,7 @@ const INPUT_TOOLS: &[ToolEntry] = &[
         &["input.control"],
         false,
     ),
+    ("monio_move", "input-control", &["input.control"], false),
 ];
 #[cfg(not(feature = "input-control"))]
 const INPUT_TOOLS: &[ToolEntry] = &[];
@@ -1628,6 +1713,34 @@ impl Server {
         Ok(self)
     }
 
+    /// `monio mcp --allow-foreground`: the session also asks for `input.control.foreground`, so input tools may
+    /// use `cursorMode: foreground` (activate the window, move the real pointer). The host still decides: without
+    /// its operator's `--grant input.control.foreground` the capability is denied and every foreground call is
+    /// refused `notAuthorized` + `notGranted`. Needs an input-control tool in the selection.
+    pub fn allow_foreground(mut self) -> Result<Self, String> {
+        if !self.inner.caps.contains(&"input.control") {
+            return Err(
+                "--allow-foreground needs an input tool in --tools (e.g. monio_click,monio_move)"
+                    .into(),
+            );
+        }
+        let mut caps = self.inner.caps.clone();
+        caps.push("input.control.foreground");
+        self.inner = Arc::new(Inner {
+            dir: self.inner.dir.clone(),
+            client: Mutex::new(None),
+            caps,
+            bound_host: Mutex::new(None),
+            restarted: AtomicBool::new(false),
+        });
+        Ok(self)
+    }
+
+    /// Capabilities this server's session asks the host for (tests and `monio mcp` diagnostics).
+    pub fn requested_capabilities(&self) -> Vec<&'static str> {
+        self.inner.caps.clone()
+    }
+
     /// JSON-RPC over stdio until the client closes stdin.
     pub fn serve_stdio(&self) -> Result<(), String> {
         let rt = runtime()?;
@@ -1770,6 +1883,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "record")]
+    #[test]
+    fn record_start_args_accept_cursor_and_stay_closed() {
+        let v: RecordStartArgs =
+            serde_json::from_value(serde_json::json!({"target": "t", "cursor": "separate"}))
+                .unwrap();
+        assert_eq!(v.target.as_deref(), Some("t"));
+        assert_eq!(v.cursor.as_deref(), Some("separate"));
+        let v: RecordStartArgs =
+            serde_json::from_value(serde_json::json!({"target": "t"})).unwrap();
+        assert_eq!(v.cursor, None, "absent cursor keeps the host default");
+        assert!(
+            serde_json::from_value::<RecordStartArgs>(
+                serde_json::json!({"target": "t", "outputDir": "/elsewhere"})
+            )
+            .is_err(),
+            "unknown fields stay refused"
+        );
+    }
+
+    #[cfg(feature = "input-control")]
+    #[test]
+    fn foreground_is_opt_in_and_needs_an_input_tool() {
+        let s = Server::new(Path::new("/nonexistent"))
+            .select_tools(&["monio_click".to_string(), "monio_move".to_string()])
+            .unwrap();
+        assert!(
+            !s.requested_capabilities()
+                .contains(&"input.control.foreground"),
+            "never asked unless --allow-foreground"
+        );
+        let s = s.allow_foreground().unwrap();
+        assert!(
+            s.requested_capabilities()
+                .contains(&"input.control.foreground")
+        );
+        let e = Server::new(Path::new("/nonexistent"))
+            .select_tools(&["monio_list_targets".to_string()])
+            .unwrap()
+            .allow_foreground()
+            .err()
+            .unwrap();
+        assert!(e.contains("--allow-foreground"), "{e}");
+        // Default server: no move tool, no foreground.
+        let d = Server::new(Path::new("/nonexistent"));
+        assert!(
+            !d.requested_capabilities()
+                .contains(&"input.control.foreground")
+        );
+        let mv = tools().find(|t| t.0 == "monio_move").unwrap();
+        assert!(!mv.3, "monio_move is off by default");
+        // cursorMode is optional and old argument shapes still parse.
+        let a: InputArgs =
+            serde_json::from_value(serde_json::json!({"target": "t", "x": 1, "y": 2})).unwrap();
+        assert_eq!(a.cursor_mode, None);
+        let a: InputArgs = serde_json::from_value(
+            serde_json::json!({"target": "t", "x": 1, "y": 2, "cursorMode": "virtual"}),
+        )
+        .unwrap();
+        assert_eq!(a.cursor_mode.as_deref(), Some("virtual"));
+    }
+
+    #[cfg(feature = "record")]
+    #[test]
+    fn record_start_args_accept_pointer() {
+        let v: RecordStartArgs = serde_json::from_value(
+            serde_json::json!({"target": "t", "cursor": "separate", "pointer": "virtual"}),
+        )
+        .unwrap();
+        assert_eq!(v.pointer.as_deref(), Some("virtual"));
+        let v: RecordStartArgs =
+            serde_json::from_value(serde_json::json!({"target": "t"})).unwrap();
+        assert_eq!(v.pointer, None);
     }
 
     #[test]

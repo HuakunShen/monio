@@ -79,4 +79,88 @@ final class ValidateTests: XCTestCase {
     let p = project([.speed(start: 0, end: 20, factor: 99), .cut(start: 8, end: 12), .trim(inSec: 2, outSec: 40)])
     XCTAssertEqual(EditValidator.validate(p, manifest: manifest()), EditValidator.validate(p, manifest: manifest()))
   }
+
+  // MARK: cursor and zoom
+
+  private func withPointerTrack(videoHasCursor: Bool? = false) -> RecordManifest {
+    manifest(tracks: [
+      ManifestTrack(id: "video", kind: .video, file: "video.mp4", cursorInVideo: videoHasCursor),
+      ManifestTrack(id: "pointer", kind: .pointer, file: "pointer.json"),
+    ])
+  }
+
+  func testCursorScaleOutOfRangeBlocks() {
+    for s in [0.1, 0.249, 8.01, 100, .nan, .infinity, -.infinity] {
+      XCTAssertTrue(codes(project([.cursor(CursorLook(scale: s))])).contains("badCursorScale"), "\(s)")
+    }
+    for s in [0.25, 1, 1.5, 8] {
+      XCTAssertFalse(codes(project([.cursor(CursorLook(scale: s))])).contains("badCursorScale"), "\(s)")
+    }
+  }
+
+  func testUnknownCursorStyleWarns() {
+    XCTAssertTrue(codes(project([.cursor(CursorLook(style: "laser"))])).contains("unknownCursorStyle"))
+    for s in CursorLook.knownStyles {
+      XCTAssertFalse(codes(project([.cursor(CursorLook(style: s))])).contains("unknownCursorStyle"), s)
+    }
+  }
+
+  func testBadZoomRegionBlocks() {
+    let good = ZoomRegion(id: "r1", start: 1, end: 3, scale: 2, cx: 0.5, cy: 0.5)
+    XCTAssertFalse(codes(project([.zoomRegion(good)])).contains("badZoomRegion"))
+
+    let bad: [(String, ZoomRegion)] = [
+      ("negative start", ZoomRegion(id: "r", start: -0.5, end: 2, scale: 2, cx: 0.5, cy: 0.5)),
+      ("end equals start", ZoomRegion(id: "r", start: 2, end: 2, scale: 2, cx: 0.5, cy: 0.5)),
+      ("end before start", ZoomRegion(id: "r", start: 2, end: 1, scale: 2, cx: 0.5, cy: 0.5)),
+      ("scale below 1", ZoomRegion(id: "r", start: 1, end: 3, scale: 0.9, cx: 0.5, cy: 0.5)),
+      ("scale above 16", ZoomRegion(id: "r", start: 1, end: 3, scale: 16.5, cx: 0.5, cy: 0.5)),
+      ("nan scale", ZoomRegion(id: "r", start: 1, end: 3, scale: .nan, cx: 0.5, cy: 0.5)),
+      ("infinite end", ZoomRegion(id: "r", start: 1, end: .infinity, scale: 2, cx: 0.5, cy: 0.5)),
+      ("cx above 1", ZoomRegion(id: "r", start: 1, end: 3, scale: 2, cx: 1.1, cy: 0.5)),
+      ("cx below 0", ZoomRegion(id: "r", start: 1, end: 3, scale: 2, cx: -0.1, cy: 0.5)),
+      ("cy above 1", ZoomRegion(id: "r", start: 1, end: 3, scale: 2, cx: 0.5, cy: 1.01)),
+      ("nan focus", ZoomRegion(id: "r", start: 1, end: 3, scale: 2, cx: 0.5, cy: .nan)),
+    ]
+    for (name, r) in bad {
+      XCTAssertTrue(codes(project([.zoomRegion(r)])).contains("badZoomRegion"), name)
+    }
+    for r in [ZoomRegion(id: "r", start: 1, end: 3, scale: 1, cx: 0, cy: 0), ZoomRegion(id: "r", start: 1, end: 3, scale: 16, cx: 1, cy: 1)] {
+      XCTAssertFalse(codes(project([.zoomRegion(r)])).contains("badZoomRegion"), "boundaries are valid: \(r)")
+    }
+  }
+
+  func testZoomRegionBeyondDurationIsReported() {
+    let beyond = ZoomRegion(id: "r", start: 8, end: 12, scale: 2, cx: 0.5, cy: 0.5)
+    XCTAssertTrue(codes(project([.zoomRegion(beyond)])).contains("opBeyondDuration"))
+    let inside = ZoomRegion(id: "r", start: 8, end: 9.5, scale: 2, cx: 0.5, cy: 0.5)
+    XCTAssertFalse(codes(project([.zoomRegion(inside)])).contains("opBeyondDuration"))
+  }
+
+  func testCursorOpWithoutPointerTrackWarns() {
+    let m = manifest(tracks: [ManifestTrack(id: "video", kind: .video, file: "video.mp4", cursorInVideo: false)])
+    XCTAssertEqual(codes(project([.cursor(CursorLook())]), m), ["noPointerTrack"])
+    XCTAssertEqual(codes(project([.cursor(CursorLook())]), withPointerTrack()), [], "a pointer track is enough")
+    XCTAssertEqual(codes(project([.cursor(CursorLook(visible: false))]), m), [], "hiding the cursor needs no track")
+  }
+
+  func testCursorOpOnEmbeddedCursorVideoWarns() {
+    XCTAssertEqual(codes(project([.cursor(CursorLook())]), manifest()), ["cursorAlreadyInVideo"])
+    // Still a warning when the recording also stored a pointer track: the cursor is in the pixels.
+    XCTAssertEqual(codes(project([.cursor(CursorLook())]), withPointerTrack(videoHasCursor: true)), ["cursorAlreadyInVideo"])
+    XCTAssertEqual(codes(project([.cursor(CursorLook())]), withPointerTrack(videoHasCursor: nil)), ["cursorAlreadyInVideo"])
+    // No cursor op, no warning; a hidden cursor is fine either way.
+    XCTAssertEqual(codes(project([.trim(inSec: 0, outSec: 5)]), manifest()), [])
+    XCTAssertEqual(codes(project([.cursor(CursorLook(visible: false))]), manifest()), [])
+  }
+
+  func testZoomPanShadowedWarns() {
+    let region = ZoomRegion(id: "r", start: 1, end: 3, scale: 2, cx: 0.5, cy: 0.5)
+    let both = project([.zoomPan([ZoomKeyframe(time: 1, scale: 2)]), .zoomRegion(region)])
+    let problems = EditValidator.validate(both, manifest: manifest())
+    XCTAssertEqual(problems.map(\.code), ["zoomPanShadowed"])
+    XCTAssertEqual(problems.first?.opIndex, 0)
+    XCTAssertEqual(codes(project([.zoomRegion(region)])), [], "regions alone are fine")
+    XCTAssertEqual(codes(project([.zoomPan([ZoomKeyframe(time: 1, scale: 2)])])), [], "keyframes alone are fine")
+  }
 }

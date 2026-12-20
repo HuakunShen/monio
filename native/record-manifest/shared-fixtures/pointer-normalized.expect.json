@@ -1,0 +1,9 @@
+{
+  "schema": "monio.pointer",
+  "decodes": true,
+  "coordinateSpace": "captureNormalized",
+  "includeClicks": true,
+  "includeKeys": false,
+  "sampleCount": 5,
+  "problemCodes": []
+}

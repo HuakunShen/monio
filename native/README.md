@@ -21,9 +21,9 @@ never trusts client identity claims.
 ## Recording and trajectory (groups `record` and `trajectory`)
 Two optional groups, off by default and compiled only with the cargo features `record` and `trajectory`. A recording of
 one approved window and an agent audit folder start only from an explicit RPC on a session that holds the capability;
-the host never starts either by itself. Everything here is SIMULATED (synthetic recorder with placeholder bytes,
-synthetic providers); the REAL recorder helper is not merged. Embedder duties, retention and `.partial` recovery are in
-`EMBEDDING.md` ("Recording and trajectory").
+the host never starts either by itself. The default providers are synthetic; the host records the real screen only with
+`--record-provider real --record-helper ABS_PATH` (Swift `monio-record-helper`, macOS). Embedder duties, retention and
+`.partial` recovery are in `EMBEDDING.md` ("Recording and trajectory").
 
 ## Gate (one command)
 
@@ -202,6 +202,62 @@ NOT done: Swift and TS bindings, the `--token-fd` path (the handle starts the ho
 - ui-tree change: elements now carry `secure`; a secure field's value is never returned (host strips it, helper never reads it).
 - Decisions (no owner question needed): (1) design 19 §5.2 listed no MCP tools for input; the slice brief asked for them, so they exist but are off unless named (default MCP stays read-only); (2) `input.control.foreground` is a separate capability in the same group, never implied by `input.control`; (3) cargo feature `input-control` requires `ui-tree` (tokens), and is in the host's and client's default features for development, while the capability is granted only by `--grant`; (4) the walk is shared code so a token index means the same element in both helpers; (5) an AX press reports `unverifiable` because nothing re-reads its effect.
 - Owner step for the REAL path on another Mac or a signed embedder: grant Accessibility to the app that launches `monio-input-helper` (it covers PostEvent on current macOS). Monio never prompts.
+### Cursor modes for agent demo recordings (`cursorMode`, `monio_move`, `pointer: virtual`) — 2026-12-20
+
+An agent that drives apps through MCP can make a demo recording with a visible, smoothly moving cursor. Each input call
+picks a mode with the optional parameter `cursorMode` (RPC `input.act` and the MCP tools `monio_click`, `monio_drag`,
+`monio_scroll`, `monio_type_text`, `monio_press_key`, `monio_move`):
+
+- `background` (default when the session owns no virtual recording; unchanged behaviour): the action is delivered in the
+  background (AX or a posted event), the real pointer and focus do not change. `op: move` is refused here
+  (`badRequest` + `moveNeedsCursorMode`).
+- `virtual` (default while the session owns a recording started with `pointer: "virtual"`): the action is still delivered
+  in the background, but the host forwards each successful click, drag, scroll and move to the record helper, which writes
+  it into that recording's pointer track as an eased path (minimum-jerk travel on a slight arc, then down/up at the exact
+  point, or down, drag samples, up). Element actions use the element centre. The real pointer is not sampled at all in such
+  a recording. Only points inside the recorded window or display are written (`track: outsideTarget` otherwise), only
+  the owning session's actions are written, and nothing about typed text or keys. `monio_move` in this mode only moves the
+  recorded cursor (`delivery {mode: virtual, effect: none}`). Asking for `virtual` without an owned virtual recording is
+  `conflict` + `noVirtualRecording` (next `record.start`).
+- `foreground` (cua-like): the helper activates the window, moves the REAL pointer along an eased path to the point, then
+  acts, and leaves the pointer there. Before every button, wheel or key event it checks that the target window is still the
+  frontmost window under the point (keys: the frontmost window); otherwise the call stops with `conflict` +
+  `targetNotFrontmost` and nothing more is sent, so it never clicks or types into another window. Needs BOTH the host
+  operator's `--grant input.control.foreground` AND an MCP server started with `--allow-foreground`; without either it is
+  `notAuthorized` + `notGranted` (next `session.open`). A provider without the mode answers `unsupported` +
+  `foregroundModeUnsupported`. This is separate from the older `allowForeground` fallback flag.
+
+`record.start` / `monio_record_start` take `pointer: "sampled"` (default, the real pointer as before) or `"virtual"`;
+`virtual` needs `cursor: "separate"` (`badRequest` + `virtualPointerNeedsSeparateCursor`). Input results carry
+`cursorMode` (when asked or not background) and, for virtual pointer actions, `track`: `written`, `paused`,
+`outsideTarget`, `otherTarget` (the recording shows another window), `noGeometry` or `failed`. A failed track write never
+fails the action.
+
+Commands (default MCP stays read-only; tools are served only when named):
+
+```bash
+# background (unchanged)
+monio --runtime-dir DIR mcp --tools monio_list_targets,monio_get_window_state,monio_click,monio_type_text
+# virtual: host also needs a recorder (real: --record-provider real --record-helper PATH --recordings-dir DIR) and
+# --grant ...,input.control,screen.record; the client binary built with --features record
+monio --runtime-dir DIR mcp --tools monio_list_targets,monio_get_window_state,monio_click,monio_drag,monio_move,monio_type_text,monio_record_start,monio_record_stop
+# foreground: host --grant ...,input.control,input.control.foreground (owner decision), then
+monio --runtime-dir DIR mcp --tools monio_list_targets,monio_get_window_state,monio_click,monio_move --allow-foreground
+```
+
+- Swift: `MonioRecordHelper/VirtualPointer.swift` (planner on `MonioAgentCursor.MotionPlanner`, helper command `pointer`
+  in the one-shot and `--worker-v2` protocols); `MonioInputHelper/Foreground.swift` (`ForegroundDriver` over a
+  `ForegroundSystem` seam; the real system lists windows front to back with `CGWindowListCopyWindowInfo`).
+- The recorder also needs an indicator: from the command line only `--record-indicator stderr`, which a release host
+  refuses, so use a debug build (or install `RecordConfig.indicator` in your own host binary).
+- Status: **SIMULATED** tests pass: `host/tests/input_cursor_modes.rs` (SyntheticInput + SyntheticRecorder: exact forwarded
+  actions, ownership, refusals, capability gating), `host/tests/cursor_modes_e2e.rs` (host + real `monio-record-helper` on its
+  synthetic source + `monio mcp`: eased track, exact click, no real-pointer reads, foreground gating), Swift
+  `VirtualPointerPlannerTests`, `VirtualPointerRecordingTests` (counting pointer probe stays at 0 reads),
+  `MonioInputHelperTests` (fake system: covered window refuses before any button event, no jump back, keys need the front
+  window). **NOT RUN**: real ScreenCaptureKit recording with a virtual track, the real foreground path (activation, real
+  pointer, frontmost detection).
+
 ### Group `display` (cargo feature `display`, default OFF) — G7, 2026-12-18
 
 One-shot screenshot of a whole display or a region (`capture.display`), capability `screen.display.read` (distinct from

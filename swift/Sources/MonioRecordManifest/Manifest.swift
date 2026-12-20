@@ -194,6 +194,8 @@ public struct ManifestTrack: Codable, Equatable, Sendable {
   public var annotationCompositing: String?
   /// Free-form source description (`{"type":"window","app":"Safari"}`); never a window title.
   public var source: JSONValue?
+  /// Whether the cursor is burned into the video pixels. Missing means treated as `true`.
+  public var cursorInVideo: Bool?
 
   public init(id: String, kind: TrackKind, file: String, trackIndex: Int? = nil, codec: String? = nil, width: Int? = nil,
               height: Int? = nil, fpsNominal: Double? = nil, framesWritten: Int? = nil, framesDropped: Int? = nil,
@@ -201,7 +203,7 @@ public struct ManifestTrack: Codable, Equatable, Sendable {
               lastHostNs: String? = nil, lastHostFrame: Int64? = nil, driftPpm: Double? = nil, source: JSONValue? = nil,
               driftCorrectedFrames: Int? = nil, driftCorrectionApplied: Bool? = nil, sampleCount: Int? = nil,
               coordinateSpace: String? = nil, includeClicks: Bool? = nil, includeKeys: Bool? = nil,
-              annotationCompositing: String? = nil) {
+              annotationCompositing: String? = nil, cursorInVideo: Bool? = nil) {
     self.id = id; self.kind = kind; self.file = file; self.trackIndex = trackIndex; self.codec = codec
     self.width = width; self.height = height; self.fpsNominal = fpsNominal; self.framesWritten = framesWritten
     self.framesDropped = framesDropped; self.sampleRate = sampleRate; self.channels = channels
@@ -210,13 +212,13 @@ public struct ManifestTrack: Codable, Equatable, Sendable {
     self.driftCorrectedFrames = driftCorrectedFrames; self.driftCorrectionApplied = driftCorrectionApplied
     self.sampleCount = sampleCount; self.coordinateSpace = coordinateSpace
     self.includeClicks = includeClicks; self.includeKeys = includeKeys
-    self.annotationCompositing = annotationCompositing
+    self.annotationCompositing = annotationCompositing; self.cursorInVideo = cursorInVideo
   }
   enum CodingKeys: String, CodingKey {
     case id, kind, file, trackIndex, codec, width, height, fpsNominal, framesWritten, framesDropped
     case sampleRate, channels, chunksDropped, firstHostNs, lastHostNs, lastHostFrame, driftPpm, source
     case driftCorrectedFrames, driftCorrectionApplied, sampleCount, coordinateSpace, includeClicks, includeKeys
-    case annotationCompositing
+    case annotationCompositing, cursorInVideo
   }
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -244,6 +246,7 @@ public struct ManifestTrack: Codable, Equatable, Sendable {
     includeClicks = try c.decodeIfPresent(Bool.self, forKey: .includeClicks)
     includeKeys = try c.decodeIfPresent(Bool.self, forKey: .includeKeys)
     annotationCompositing = try c.decodeIfPresent(String.self, forKey: .annotationCompositing)
+    cursorInVideo = try c.decodeIfPresent(Bool.self, forKey: .cursorInVideo)
     source = try? c.decodeIfPresent(JSONValue.self, forKey: .source)
   }
 }
@@ -495,18 +498,64 @@ public enum PointerEventKind: Equatable, Sendable, Codable {
   }
 }
 
+/// Capture target geometry at the start of a pointer track. `kind` is closed in practice
+/// (`display`, `window`, `synthetic`) but kept verbatim.
+public struct PointerSpace: Codable, Equatable, Sendable {
+  public var kind: String
+  public var widthPt: Double
+  public var heightPt: Double
+
+  public init(kind: String, widthPt: Double, heightPt: Double) {
+    self.kind = kind; self.widthPt = widthPt; self.heightPt = heightPt
+  }
+  enum CodingKeys: String, CodingKey { case kind, widthPt, heightPt }
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? ""
+    widthPt = try c.decodeIfPresent(Double.self, forKey: .widthPt) ?? 0
+    heightPt = try c.decodeIfPresent(Double.self, forKey: .heightPt) ?? 0
+  }
+}
+
+/// A real click time and position inside the capture target.
+public struct PointerClick: Codable, Equatable, Sendable {
+  public var tNs: String
+  public var x: Double
+  public var y: Double
+  public var button: String?
+
+  public init(tNs: String, x: Double, y: Double, button: String? = nil) {
+    self.tNs = tNs; self.x = x; self.y = y; self.button = button
+  }
+  enum CodingKeys: String, CodingKey { case tNs, x, y, button }
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    tNs = try c.decodeIfPresent(String.self, forKey: .tNs) ?? ""
+    x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 0
+    y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 0
+    button = try c.decodeIfPresent(String.self, forKey: .button)
+  }
+}
+
 public struct PointerSample: Codable, Equatable, Sendable {
+  /// Cursor kind vocabulary recorded at capture time; `nil` (arrow or unknown) is omitted on the wire.
+  public static let cursorKinds: Set<String> = ["arrow", "iBeam", "hand", "resizeHorizontal", "resizeVertical", "other"]
+
   public var tNs: String
   public var x: Double
   public var y: Double
   public var event: PointerEventKind
   public var button: String?
   public var displayId: String?
+  public var visible: Bool?
+  public var kind: String?
 
-  public init(tNs: String, x: Double, y: Double, event: PointerEventKind, button: String? = nil, displayId: String? = nil) {
+  public init(tNs: String, x: Double, y: Double, event: PointerEventKind, button: String? = nil, displayId: String? = nil,
+              visible: Bool? = nil, kind: String? = nil) {
     self.tNs = tNs; self.x = x; self.y = y; self.event = event; self.button = button; self.displayId = displayId
+    self.visible = visible; self.kind = kind
   }
-  enum CodingKeys: String, CodingKey { case tNs, x, y, event, button, displayId }
+  enum CodingKeys: String, CodingKey { case tNs, x, y, event, button, displayId, visible, kind }
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     tNs = try c.decodeIfPresent(String.self, forKey: .tNs) ?? ""
@@ -515,12 +564,16 @@ public struct PointerSample: Codable, Equatable, Sendable {
     event = try c.decodeIfPresent(PointerEventKind.self, forKey: .event) ?? .other("")
     button = try c.decodeIfPresent(String.self, forKey: .button)
     displayId = try c.decodeIfPresent(String.self, forKey: .displayId)
+    visible = try c.decodeIfPresent(Bool.self, forKey: .visible)
+    kind = try c.decodeIfPresent(String.self, forKey: .kind)
   }
 }
 
 public struct PointerTrackSidecar: Codable, Equatable, Sendable {
   public static let schemaName = "monio.pointer"
   public static let currentVersion = 1
+  /// Normalized coordinates (0...1, origin top-left) of the captured target.
+  public static let normalizedSpace = "captureNormalized"
 
   public var schema: String
   public var version: Int
@@ -528,17 +581,26 @@ public struct PointerTrackSidecar: Codable, Equatable, Sendable {
   public var includeClicks: Bool
   public var includeKeys: Bool
   public var samples: [PointerSample]
+  public var space: PointerSpace?
+  public var sampleHz: Double?
+  public var clicks: [PointerClick]?
 
-  public init(coordinateSpace: String = "", includeClicks: Bool = false, includeKeys: Bool = false, samples: [PointerSample] = []) {
+  public init(coordinateSpace: String = "", includeClicks: Bool = false, includeKeys: Bool = false, samples: [PointerSample] = [],
+              space: PointerSpace? = nil, sampleHz: Double? = nil, clicks: [PointerClick]? = nil) {
     self.schema = Self.schemaName
     self.version = Self.currentVersion
     self.coordinateSpace = coordinateSpace
     self.includeClicks = includeClicks
     self.includeKeys = includeKeys
     self.samples = samples
+    self.space = space
+    self.sampleHz = sampleHz
+    self.clicks = clicks
   }
 
-  enum CodingKeys: String, CodingKey { case schema, version, coordinateSpace, includeClicks, includeKeys, samples }
+  enum CodingKeys: String, CodingKey {
+    case schema, version, coordinateSpace, includeClicks, includeKeys, samples, space, sampleHz, clicks
+  }
 
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -548,6 +610,9 @@ public struct PointerTrackSidecar: Codable, Equatable, Sendable {
     includeClicks = try c.decodeIfPresent(Bool.self, forKey: .includeClicks) ?? false
     includeKeys = try c.decodeIfPresent(Bool.self, forKey: .includeKeys) ?? false
     samples = try c.decodeIfPresent([PointerSample].self, forKey: .samples) ?? []
+    space = try c.decodeIfPresent(PointerSpace.self, forKey: .space)
+    sampleHz = try c.decodeIfPresent(Double.self, forKey: .sampleHz)
+    clicks = try c.decodeIfPresent([PointerClick].self, forKey: .clicks)
   }
 
   public func problems() -> [ManifestProblem] {
@@ -556,10 +621,17 @@ public struct PointerTrackSidecar: Codable, Equatable, Sendable {
     if schema != Self.schemaName { add("schema_mismatch", "schema must be \(Self.schemaName), got \(schema)") }
     if version == 0 || version > Self.currentVersion { add("version_unsupported", "version \(version) unsupported") }
     if coordinateSpace.isEmpty { add("coordinate_space_empty", "coordinateSpace is empty") }
+    if let space, !(space.widthPt.isFinite && space.widthPt > 0 && space.heightPt.isFinite && space.heightPt > 0) {
+      add("space_invalid", "space must have finite positive widthPt and heightPt")
+    }
     for (i, s) in samples.enumerated() {
       if !RecordManifest.isNs(s.tNs) { add("sample_ns_invalid", "samples[\(i)].tNs is not a decimal string") }
       if !s.x.isFinite || !s.y.isFinite { add("sample_coord_invalid", "samples[\(i)] has non-finite coordinates") }
       if case .other(let raw) = s.event { add("sample_event_unknown", "samples[\(i)].event \"\(raw)\" unknown") }
+    }
+    for (i, c) in (clicks ?? []).enumerated() {
+      if !RecordManifest.isNs(c.tNs) { add("click_ns_invalid", "clicks[\(i)].tNs is not a decimal string") }
+      if !c.x.isFinite || !c.y.isFinite { add("click_coord_invalid", "clicks[\(i)] has non-finite coordinates") }
     }
     return p
   }

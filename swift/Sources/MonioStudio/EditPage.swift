@@ -1,4 +1,4 @@
-// The Edit page: open a `.rec`, see its manifest summary, trim / cut / change speed, export to a file you choose.
+// The Edit page: open a `.rec`, preview it, set the cursor and zooms, trim / cut / change speed, export to a file you choose.
 // Opening and exporting go through panels, which never appear in automated runs.
 
 import AppKit
@@ -18,6 +18,12 @@ struct EditPage: View {
           .buttonStyle(.soft).disabled(StudioLaunch.options.automated)
       }
       if let summary = edit.summary {
+        if edit.session != nil {
+          EditPreviewCard(preview: edit.preview)
+          EditBackdropCard(edit: edit)
+          EditCursorCard(edit: edit)
+          EditZoomCard(edit: edit)
+        }
         summaryCard(summary)
         if edit.session != nil {
           operationCards
@@ -157,5 +163,44 @@ struct EditPage: View {
     if panel.runModal() == .OK, let url = panel.url {
       Task { await edit.export(to: url) }
     }
+  }
+}
+
+/// The rendered frame at the playhead with a scrubber. Silent.
+private struct EditPreviewCard: View {
+  @ObservedObject var preview: EditPreviewModel
+
+  var body: some View {
+    MonioSection("Preview", systemImage: "play.rectangle") {
+      MonioCard {
+        VStack(alignment: .leading, spacing: MonioTheme.Spacing.xs) {
+          ZStack {
+            Color.black
+            if let image = preview.image {
+              Image(decorative: image, scale: 1).resizable().aspectRatio(contentMode: .fit)
+            } else {
+              Text(preview.status.isEmpty ? "Preparing preview" : preview.status)
+                .font(.callout).foregroundStyle(.white.opacity(0.7)).padding()
+            }
+          }
+          .frame(maxWidth: .infinity)
+          .frame(height: 340)
+          HStack(spacing: MonioTheme.Spacing.xs) {
+            Button(preview.isPlaying ? "Pause" : "Play") { preview.togglePlay() }
+              .buttonStyle(.soft).disabled(preview.duration <= 0)
+            Slider(
+              value: Binding(get: { min(preview.time, preview.duration) }, set: { preview.seek($0) }),
+              in: 0...max(preview.duration, 0.001))
+              .disabled(preview.duration <= 0)
+            Text("\(RecordClock.format(preview.time)) / \(RecordClock.format(preview.duration))")
+              .font(.system(.caption, design: .monospaced))
+          }
+          if preview.image != nil, !preview.status.isEmpty {
+            Text(preview.status).font(.caption).foregroundStyle(.orange)
+          }
+        }
+      }
+    }
+    .onDisappear { preview.stop() }
   }
 }

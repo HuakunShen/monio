@@ -1,0 +1,13 @@
+{
+  "futureTopLevelKey": {"ignored": true},
+  "ops": [
+    {"kind": "cursor", "visible": true, "style": "hand", "scale": 2},
+    {"kind": "zoomRegion", "id": "z0000001", "start": 1.2, "end": 3.4, "scale": 2.5, "cx": 0.25, "cy": 0.75, "source": "auto"},
+    {"kind": "zoomRegion", "start": 4, "end": 5, "scale": 1.6, "cx": 0.5, "cy": 0.5}
+  ],
+  "recordingId": "rec-cursor",
+  "recordingPath": "rec-cursor.rec",
+  "render": {},
+  "schema": "monio.edit",
+  "version": 1
+}

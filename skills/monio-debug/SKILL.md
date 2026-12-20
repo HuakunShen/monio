@@ -49,6 +49,9 @@ UI, input and coordinates
 Batching
 - [U. `batch.run` refused or a step failed: `tooManySteps`, `nestedBatch`, `notBatchable`, `batchResultTooLarge`](#u-batchrun-refused-or-a-step-failed)
 
+Screen recording picture, cursor and zoom
+- [Cursor, zoom, blur, synthetic picture, agent cursor modes](#screen-recording-cursor-and-zoom-troubleshooting)
+
 Contributors
 - [T. Host tests fail spuriously (build-order pitfall)](#t-host-tests-fail-spuriously-build-order-pitfall)
 - [U. `permissions open` refused: "stdin is not a terminal"](#u-permissions-open-refused-stdin-is-not-a-terminal)
@@ -375,3 +378,66 @@ If a result in the user's setup is not in the REAL list, say it is not verified 
 ## What to report back
 
 Give the user: the symptom you matched, the confirm output you saw (paste the real lines), the cause in one sentence, what you did or what they must do by hand, and whether anything is still unverified. Do not claim a permission is granted unless `permissions` or `monio-permissions status --json` shows it on a real host.
+
+## Screen recording: cursor and zoom troubleshooting
+
+Recordings are `<id>.rec/` folders with `manifest.json`, `video.mp4` and, for the `separate` and `both` cursor modes, `pointer.json`. The confirm commands below only read those files. `<rec>` is the recording folder.
+
+Cursor modes: `embedded` (default for RPC and MCP) keeps the cursor in the video pixels. `separate` (Studio default) records a clean video and a pointer track, and the cursor is drawn at export. `both` keeps the cursor in the video and also records the track for auto zoom.
+
+Zoom edits: a zoom you change by hand (start, end, scale, focus) becomes `manual`. "Generate from clicks" skips any generated zoom that overlaps a manual one, so it does not stack a new zoom over an edited one. Use "Remove automatic zooms" to clear only the generated ones.
+
+### The recording shows generated frames, not the screen
+- Symptom: a finished recording shows a moving gradient and a tone instead of the screen, or MonioStudio's Record page is badged SIMULATED.
+- Cause: the host runs a synthetic recorder. `monio-host` records the real screen only with `--record-provider real`; `--record-helper` alone or `--record-provider synthetic` generates frames. MonioStudio always starts it that way today.
+- Confirm: `ps -axo command | grep '[m]onio-host'` shows the record flags, and `host.describe` reports the record provider and `simulated`.
+- Fix: in MonioStudio there is none yet. With your own host, start it with `--record-provider real --record-helper <ABS> --recordings-dir <ABS>` and an indicator (from the command line only `--record-indicator stderr`, debug builds only). `[OWNER DECISION]` A real recording captures the user's screen.
+
+### The exported video has no cursor
+- Symptom: the video file you play or share has no pointer, or the Studio export shows no cursor.
+- Cause: a `separate` recording was taken straight from `video.mp4`, which never contains the cursor, or it was exported by a Studio build that predates the pointer track.
+- Confirm: `grep -o '"cursorInVideo"[^,}]*' <rec>/manifest.json`. `false` means the cursor is not in the pixels.
+- Fix: open the recording in the current MonioStudio Edit page and export there. The raw `video.mp4` is never edited. Do not change `cursorInVideo` by hand.
+
+### "Generate from clicks" made no zooms
+- Symptom: the Zoom card has no automatic regions after Generate from clicks.
+- Cause: the pointer track has no clicks, or the pointer stayed on another display during the whole take, so no sample is visible.
+- Confirm: `/usr/bin/python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); s=d.get("samples") or []; print("clicks:", len(d.get("clicks") or []), "visible samples:", sum(1 for x in s if x.get("visible") is not False))' <rec>/pointer.json`. Zero clicks, or zero visible samples, explains it.
+- Fix: record again with clicks inside the captured display or window. Clicks outside the target are not recorded by design. If there are zooms you edited by hand, they stay as they are.
+
+### The cursor controls are disabled
+- Symptom: Show cursor, Shape and Size are greyed out on the Edit page.
+- Cause: the recording has the cursor in its video pixels (`cursorInVideo` is `true` or missing), so its shape and size cannot change.
+- Confirm: `grep -o '"cursorInVideo"[^,}]*' <rec>/manifest.json`. A missing key or `true` means embedded.
+- Fix: record again with the cursor mode `separate` or `both`. An existing embedded recording stays as it is.
+
+### The cursor is always an arrow
+- Symptom: the cursor is an arrow everywhere, including over text and links, while Shape is Auto.
+- Cause: this macOS version returned no cursor shape, or the take was recorded before cursor kinds were written. Kinds are stored only when they are not an arrow, so a plain arrow looks the same as an unknown shape.
+- Confirm: `/usr/bin/python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print("kinds:", sorted({x.get("kind") or "arrow" for x in d.get("samples") or []}))' <rec>/pointer.json`. Only `arrow` means the shape was not read.
+- Fix: choose the shape by hand (Hand or Dot) in the Shape picker. Recording again on the same macOS version confirms whether the shape reader works there.
+
+### The cursor is in the wrong place after the window was resized while recording
+- Symptom: after a window was resized during a take, the cursor and zooms drift from the target.
+- Cause: known limit. The pointer is mapped with the window bounds read during the take, and how the capture scales a window that is resized mid-take is not verified. The track stores the size at the start only, so the mapping can be wrong after a resize.
+- Confirm: `grep -o '"space"[^}]*}' <rec>/pointer.json` shows the size at the start only.
+- Fix: none yet. Record with the window at its final size, or record the display instead.
+
+### The exported video is blurry, especially when zoomed
+- Symptom: text looks soft in the export on a Retina display.
+- Cause: the take was captured at one pixel per point. A `cursor: "separate"` recording now defaults to the screen's own pixels; other modes, or an explicit `pixelScale`, keep what was asked.
+- Confirm: `ffprobe -v error -show_entries stream=width,height -of compact <rec>/video.mp4` and compare with the window or display size in points.
+- Fix: record again with `cursor: "separate"` and no `pixelScale`. An existing take cannot gain detail.
+
+### No cursor in a recording an agent made
+- Symptom: an agent clicked through an app while recording, but the exported video shows no cursor, or the cursor sits still while things change.
+- Cause: the recording was started without `pointer: "virtual"` (the track then follows the REAL mouse, which an agent working in the background never moves), or the agent's calls went to a window other than the recorded one, or the calls came from another MCP session than the one that started the recording.
+- Confirm: while it runs, `monio_record_state {recordingId}` shows `pointer` (`virtual` or `sampled`). Each click or move result the agent got has `track`. `written` means it reached the track; `otherTarget`, `outsideTarget`, `noGeometry` or no `track` key say why not. Then `/usr/bin/python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print("samples:", len(d.get("samples") or []), "clicks:", len(d.get("clicks") or []))' <rec>/pointer.json`.
+- Fix: start the recording from the same MCP server with `monio_record_start {target, cursor: "separate", pointer: "virtual"}` and act on the recorded window. A recording without a virtual track cannot gain one afterwards.
+
+### Foreground cursor mode refused
+- Symptom: a call with `cursorMode: "foreground"` fails with `notAuthorized` + `notGranted`, `unsupported` + `foregroundModeUnsupported`, or stops with `conflict` + `targetNotFrontmost`.
+- Cause: `notGranted`: foreground needs both the host operator's `--grant input.control.foreground` and an MCP server started with `--allow-foreground`. `foregroundModeUnsupported`: the input provider has no foreground mode (only the macOS input helper and the test provider have it). `targetNotFrontmost`: another window (a dialog, a notification, another app) was frontmost under the point or took focus, so the helper stopped before sending a button, wheel or key event.
+- Confirm: read the refusal's `reason`, which names the case. `ps -axo command | grep '[m]onio'` shows whether the running host's `--grant` lists `input.control.foreground` and the MCP server has `--allow-foreground`.
+- Fix: `notGranted`: ask the user whether the agent may take the real pointer, then add the grant and the flag. Or use `cursorMode: "virtual"` with a `pointer: "virtual"` recording, which never moves the real pointer. `targetNotFrontmost`: close or move the covering window, then retry; never retry in a loop while the user is working.
+- Marker: `[OWNER DECISION]` for granting foreground.

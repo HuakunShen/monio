@@ -1,0 +1,20 @@
+{
+  "schema": "monio.pointer",
+  "version": 1,
+  "coordinateSpace": "captureNormalized",
+  "includeClicks": true,
+  "includeKeys": false,
+  "space": { "kind": "display", "widthPt": 1728, "heightPt": 1117 },
+  "sampleHz": 120,
+  "samples": [
+    { "tNs": "0", "x": 0.1, "y": 0.2, "event": "move", "visible": true },
+    { "tNs": "8333333", "x": 0.2, "y": 0.3, "event": "drag", "button": "left", "visible": true, "kind": "iBeam" },
+    { "tNs": "16666667", "x": 1.0, "y": 1.0, "event": "move", "visible": false },
+    { "tNs": "25000000", "x": 0.4, "y": 0.5, "event": "down", "button": "left", "visible": true },
+    { "tNs": "33333333", "x": 0.4, "y": 0.5, "event": "up", "button": "left", "visible": true }
+  ],
+  "clicks": [
+    { "tNs": "25000000", "x": 0.4, "y": 0.5, "button": "left" },
+    { "tNs": "1000000000", "x": 0.6, "y": 0.7 }
+  ]
+}

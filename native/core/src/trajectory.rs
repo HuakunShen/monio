@@ -400,6 +400,7 @@ pub fn redact_params(method: &str, p: &Value, secure: bool) -> Value {
                     "dx",
                     "dy",
                     "allowForeground",
+                    "cursorMode",
                 ],
             );
             if !secure {
@@ -463,7 +464,18 @@ pub fn redact_result(method: &str, r: &Value, inline_tree: bool) -> (Value, Opti
     let mut o = Map::new();
     let mut tree = None;
     match method {
-        "input.act" => copy(r, &mut o, &["op", "target", "delivery", "simulated"]),
+        "input.act" => copy(
+            r,
+            &mut o,
+            &[
+                "op",
+                "target",
+                "delivery",
+                "simulated",
+                "cursorMode",
+                "track",
+            ],
+        ),
         "ui.snapshot" => {
             copy(
                 r,

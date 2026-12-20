@@ -16,8 +16,9 @@
 //!
 //! SOURCES in this slice are SYNTHETIC (frames and tone made by the helper). `--source screen|window` is slice R5.
 use monio_native_core::record::{
-    ConcurrentRecordBackend, RecordError, RecordJobHandle, RecordOutcome, RecordReason, RecordSpec,
-    RecordState, RecorderHandle, RecorderProvider, final_dir, partial_dir,
+    ConcurrentRecordBackend, CursorMode, PointerSource, RecordError, RecordJobHandle,
+    RecordOutcome, RecordReason, RecordSpec, RecordState, RecorderHandle, RecorderProvider,
+    VirtualPointerAction, final_dir, partial_dir,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -392,6 +393,8 @@ fn wrong(state: RecordState, event: &'static str) -> RecordError {
 
 fn refusal(code: &str, state: RecordState, event: &'static str) -> RecordError {
     match code {
+        "outsideTarget" => RecordError::OutsideTarget,
+        "noVirtualPointer" => RecordError::NotVirtual,
         "wrongState" => wrong(state, event),
         "unsupportedSource" => RecordError::Unsupported,
         "pathRefused" => RecordError::InsecureDir("pathRefused"),
@@ -437,6 +440,12 @@ impl RecorderProvider for HelperRecorder {
                 .parse::<u64>()
                 .map_or_else(|_| json!(spec.target_id), |n| json!(n));
             body["spec"]["target"] = json!({"kind": spec.target_kind, "id": id_v});
+        }
+        if spec.cursor != CursorMode::Embedded {
+            body["spec"]["cursor"] = json!(spec.cursor.as_str());
+        }
+        if spec.pointer == PointerSource::Virtual {
+            body["spec"]["pointer"] = json!(spec.pointer.as_str());
         }
         match a.call("start", body, self.timeouts.start) {
             Ok(v) => {
@@ -546,6 +555,25 @@ impl RecorderProvider for HelperRecorder {
             Some(a) => a.state(),
             None => RecordState::Idle,
         }
+    }
+
+    fn virtual_pointer(
+        &mut self,
+        h: &RecorderHandle,
+        va: &VirtualPointerAction,
+    ) -> Result<u32, RecordError> {
+        let t = self.timeouts.reply;
+        let a = self.mine(h).ok_or(wrong(RecordState::Idle, "pointer"))?;
+        let st = a.state();
+        if !matches!(st, RecordState::Recording | RecordState::Paused) {
+            return Err(wrong(st, "pointer"));
+        }
+        a.call("pointer", va.to_json(), t)
+            .map(|v| v.get("written").and_then(Value::as_u64).unwrap_or(0) as u32)
+            .map_err(|e| match e {
+                CallFail::Gone => RecordError::SourceFailed,
+                CallFail::Refused(c) => refusal(&c, st, "pointer"),
+            })
     }
 }
 
@@ -884,6 +912,22 @@ impl RecordJobHandle for WorkerJobHandle {
             .map(|e| e.term.map(|t| t.state).unwrap_or(e.state))
             .unwrap_or(RecordState::Idle)
     }
+
+    fn virtual_pointer(&self, va: &VirtualPointerAction) -> Result<u32, RecordError> {
+        let st = self.state();
+        if !matches!(st, RecordState::Recording | RecordState::Paused) {
+            return Err(wrong(st, "pointer"));
+        }
+        let mut body = va.to_json();
+        body["recordingId"] = json!(self.id);
+        self.conn
+            .send_rpc("pointer", body, self.conn.timeouts.reply)
+            .map(|v| v.get("written").and_then(Value::as_u64).unwrap_or(0) as u32)
+            .map_err(|e| match e {
+                CallFail::Gone => RecordError::SourceFailed,
+                CallFail::Refused(c) => refusal(&c, st, "pointer"),
+            })
+    }
 }
 
 /// Reusable multi-job `monio-record-helper --worker-v2` backend (R3-R5).
@@ -996,6 +1040,12 @@ impl ConcurrentRecordBackend for WorkerRecordBackend {
                 .map_or_else(|_| json!(spec.target_id), |n| json!(n));
             body["spec"]["target"] = json!({"kind": spec.target_kind, "id": id_v});
         }
+        if spec.cursor != CursorMode::Embedded {
+            body["spec"]["cursor"] = json!(spec.cursor.as_str());
+        }
+        if spec.pointer == PointerSource::Virtual {
+            body["spec"]["pointer"] = json!(spec.pointer.as_str());
+        }
         match conn.send_rpc("start", body, conn.timeouts.start) {
             Ok(v) => {
                 if let Some(st) = v
@@ -1092,6 +1142,8 @@ mod tests {
                 video: true,
                 system_audio: false,
                 mic: false,
+                cursor: CursorMode::Embedded,
+                pointer: PointerSource::Sampled,
                 limits: RecordLimits::default(),
                 output_dir: dir.to_path_buf(),
             }
@@ -1119,6 +1171,75 @@ read l"#,
             assert_eq!(v["spec"]["target"]["kind"], "display", "{v}");
             assert_eq!(v["spec"]["target"]["id"], 4242, "{v}");
             let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn start_sends_cursor_only_when_not_embedded() {
+            let modes = [
+                (CursorMode::Embedded, None),
+                (CursorMode::Separate, Some("separate")),
+                (CursorMode::Both, Some("both")),
+            ];
+            // Legacy one-shot helper path.
+            for (mode, want) in modes {
+                let d = tmp(&format!("cur-legacy-{mode:?}"));
+                let got = d.join("start.json");
+                let (p, _) = script(
+                    &d,
+                    &format!(
+                        r#"read l; printf '%s' "$l" > '{}'; echo '{{"id":1,"ok":true,"state":"recording"}}'
+read l"#,
+                        got.display()
+                    ),
+                );
+                let mut r = HelperRecorder::new(p).with_timeouts(quick());
+                let mut sp = spec(&d);
+                sp.cursor = mode;
+                let _h = r.start(sp).unwrap();
+                let v: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&got).unwrap()).unwrap();
+                assert_eq!(v["cmd"], "start");
+                match want {
+                    None => assert!(
+                        v["spec"].get("cursor").is_none(),
+                        "embedded must not send cursor: {v}"
+                    ),
+                    Some(w) => assert_eq!(v["spec"]["cursor"], w, "{v}"),
+                }
+                let _ = std::fs::remove_dir_all(d);
+            }
+            // Concurrent worker path (`--worker-v2`).
+            for (mode, want) in modes {
+                let d = tmp(&format!("cur-worker-{mode:?}"));
+                let got = d.join("start.json");
+                let (p, _) = script(
+                    &d,
+                    &format!(
+                        r#"read l; echo '{{"id":1,"ok":true,"capabilities":["record.worker.v2"]}}'
+read l; printf '%s' "$l" > '{}'; echo '{{"id":2,"ok":true,"state":"recording"}}'
+read l; echo '{{"id":3,"ok":true,"state":"done","reason":"requested","durationMs":10}}'
+read l"#,
+                        got.display()
+                    ),
+                );
+                let backend = WorkerRecordBackend::new(p, 1);
+                let mut sp = spec(&d);
+                sp.cursor = mode;
+                let (_id, _partial, h) = backend.begin(sp).unwrap();
+                let v: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&got).unwrap()).unwrap();
+                assert_eq!(v["cmd"], "start");
+                match want {
+                    None => assert!(
+                        v["spec"].get("cursor").is_none(),
+                        "embedded must not send cursor: {v}"
+                    ),
+                    Some(w) => assert_eq!(v["spec"]["cursor"], w, "{v}"),
+                }
+                let o = h.stop().unwrap();
+                assert_eq!(o.state, RecordState::Done);
+                let _ = std::fs::remove_dir_all(d);
+            }
         }
 
         #[test]

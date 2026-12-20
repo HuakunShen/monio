@@ -221,15 +221,22 @@ struct HostRig {
   func cleanup() { try? FileManager.default.removeItem(at: root) }
 }
 
-/// Writes a complete manifest for a recording folder and returns the folder.
-func writeRecording(in dir: URL, id: String = "rec1", duration: Double = 10, complete: Bool = true) -> URL {
+/// Writes a complete manifest for a recording folder and returns the folder. When `pointer` is given, the manifest
+/// lists a pointer track and the sidecar is written beside it.
+func writeRecording(in dir: URL, id: String = "rec1", duration: Double = 10, complete: Bool = true,
+                    pointer: PointerTrackSidecar? = nil, cursorInVideo: Bool? = nil) -> URL {
   let rec = dir.appendingPathComponent("\(id).rec", isDirectory: true)
   try? FileManager.default.createDirectory(at: rec, withIntermediateDirectories: true)
+  var tracks = [ManifestTrack(id: "v0", kind: .video, file: "video.mp4", width: 320, height: 180, framesWritten: 300),
+                ManifestTrack(id: "m0", kind: .audio, file: "mic.m4a", sampleRate: 48000)]
+  tracks[0].cursorInVideo = cursorInVideo
+  if pointer != nil { tracks.append(ManifestTrack(id: "p0", kind: .pointer, file: "pointer.json")) }
   let manifest = RecordManifest(
     recordingId: id, complete: complete, state: complete ? .done : .failed, reason: "requested", durationSec: duration,
-    pausedSec: 1.5,
-    tracks: [ManifestTrack(id: "v0", kind: .video, file: "video.mp4", width: 320, height: 180, framesWritten: 300),
-             ManifestTrack(id: "m0", kind: .audio, file: "mic.m4a", sampleRate: 48000)])
+    pausedSec: 1.5, tracks: tracks)
   try? ManifestCodec.encode(manifest).write(to: rec.appendingPathComponent("manifest.json"))
+  if let pointer {
+    try? PointerTrackCodec.encode(pointer).write(to: rec.appendingPathComponent("pointer.json"))
+  }
   return rec
 }

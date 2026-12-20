@@ -42,6 +42,14 @@ public struct EditProject: Codable, Equatable, Sendable {
 
   public var crop: NormRect? { ops.compactMap { if case .crop(let r) = $0 { return r } else { return nil } }.last }
   public var zoomKeyframes: [ZoomKeyframe] { ops.flatMap { if case .zoomPan(let k) = $0 { return k } else { return [] } } }
+  /// The last cursor op wins (like crop).
+  public var cursorLook: CursorLook? { ops.compactMap { if case .cursor(let l) = $0 { return l } else { return nil } }.last }
+  /// All zoom regions, sorted by `start` (ties keep op order).
+  public var zoomRegions: [ZoomRegion] {
+    ops.enumerated().compactMap { (i, op) -> (Int, ZoomRegion)? in
+      if case .zoomRegion(let r) = op { return (i, r) } else { return nil }
+    }.sorted { $0.1.start != $1.1.start ? $0.1.start < $1.1.start : $0.0 < $1.0 }.map(\.1)
+  }
   public var annotations: [Annotation] { ops.compactMap { if case .annotation(let a) = $0 { return a } else { return nil } } }
   /// Last audio op per track wins.
   public var audioSettings: [String: (gain: Double, muted: Bool)] {

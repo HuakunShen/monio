@@ -302,6 +302,159 @@ fn system_audio_adds_an_audio_track() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn separate_cursor_writes_a_pointer_track_and_marks_the_video() {
+    let base = scratch("separate");
+    let (rt, rec) = (base.join("rt"), base.join("recs"));
+    private_dir(&rec);
+    let (mut host, _e) = spawn(&rt, &rec);
+    let mut c = Client::connect(&rt, "sep").unwrap();
+    let t = ready(&mut c);
+    let r = c
+        .call("record.start", json!({"target": t, "cursor": "separate"}))
+        .unwrap();
+    assert_eq!(
+        (r["state"].as_str(), r["cursor"].as_str()),
+        (Some("recording"), Some("separate")),
+        "{r}"
+    );
+    let id = r["recordingId"].as_str().unwrap().to_string();
+    let helper = the_helper(&host);
+    std::thread::sleep(Duration::from_millis(600));
+    let s = c.call("record.stop", json!({"recordingId": id})).unwrap();
+    assert_eq!(
+        (s["state"].as_str(), s["cursor"].as_str()),
+        (Some("done"), Some("separate")),
+        "{s}"
+    );
+    let dir = rec.join(format!("{id}.rec"));
+    assert!(dir.is_dir(), "finished recording: {:?}", record_dirs(&rec));
+    let m = manifest(&dir);
+    let video = m
+        .tracks
+        .iter()
+        .find(|t| t.kind == monio_record_manifest::TrackKind::Video)
+        .expect("video track");
+    assert_eq!(
+        video.cursor_in_video,
+        Some(false),
+        "the video pixels carry no cursor"
+    );
+    let pointer = m
+        .tracks
+        .iter()
+        .find(|t| t.kind == monio_record_manifest::TrackKind::Pointer)
+        .expect("pointer track in the manifest");
+    assert_eq!(pointer.file, "pointer.json");
+    assert_eq!(
+        pointer.coordinate_space.as_deref(),
+        Some("captureNormalized"),
+        "{pointer:?}"
+    );
+    assert_eq!(pointer.include_clicks, Some(true), "{pointer:?}");
+    assert_eq!(pointer.include_keys, Some(false), "{pointer:?}");
+    let sidecar = monio_record_manifest::PointerTrackSidecar::from_json_slice(
+        &std::fs::read(dir.join("pointer.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        sidecar.problems().is_empty(),
+        "sidecar problems: {:?}",
+        sidecar.problems()
+    );
+    assert_eq!(sidecar.coordinate_space, "captureNormalized");
+    assert!(sidecar.include_clicks);
+    assert!(!sidecar.include_keys, "the sampler never records keys");
+    assert!(!sidecar.samples.is_empty(), "pointer samples were written");
+    assert_eq!(pointer.sample_count, Some(sidecar.samples.len() as u64));
+    let space = sidecar.space.as_ref().expect("capture space");
+    assert_eq!(space.kind, "synthetic", "{space:?}");
+    assert!(space.width_pt > 0.0 && space.height_pt > 0.0, "{space:?}");
+    assert!(
+        sidecar
+            .sample_hz
+            .is_some_and(|hz| (30.0..=125.0).contains(&hz)),
+        "sampleHz {:?}",
+        sidecar.sample_hz
+    );
+    for smp in &sidecar.samples {
+        assert!(
+            (0.0..=1.0).contains(&smp.x) && (0.0..=1.0).contains(&smp.y),
+            "normalized position: {smp:?}"
+        );
+    }
+    if let Some(clicks) = &sidecar.clicks {
+        for cl in clicks {
+            assert!(
+                (0.0..=1.0).contains(&cl.x) && (0.0..=1.0).contains(&cl.y),
+                "normalized click: {cl:?}"
+            );
+        }
+    }
+    let how = assert_mp4(&dir.join("video.mp4"), &["video"]);
+    eprintln!("separate cursor recording checked with {how}");
+    wait_gone(helper, "helper after stop");
+    drop(c);
+    host.kill().unwrap();
+    host.wait().unwrap();
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn default_start_has_no_pointer_track() {
+    let base = scratch("nopointer");
+    let (rt, rec) = (base.join("rt"), base.join("recs"));
+    private_dir(&rec);
+    let (mut host, _e) = spawn(&rt, &rec);
+    let mut c = Client::connect(&rt, "def").unwrap();
+    let t = ready(&mut c);
+    let r = c.call("record.start", json!({"target": t})).unwrap();
+    assert_eq!(
+        (r["state"].as_str(), r["cursor"].as_str()),
+        (Some("recording"), Some("embedded")),
+        "{r}"
+    );
+    let id = r["recordingId"].as_str().unwrap().to_string();
+    let helper = the_helper(&host);
+    std::thread::sleep(Duration::from_millis(600));
+    let s = c.call("record.stop", json!({"recordingId": id})).unwrap();
+    assert_eq!(
+        (s["state"].as_str(), s["cursor"].as_str()),
+        (Some("done"), Some("embedded")),
+        "{s}"
+    );
+    let dir = rec.join(format!("{id}.rec"));
+    assert!(dir.is_dir(), "finished recording: {:?}", record_dirs(&rec));
+    let m = manifest(&dir);
+    assert!(
+        m.tracks
+            .iter()
+            .all(|t| t.kind != monio_record_manifest::TrackKind::Pointer),
+        "default start writes no pointer track: {:?}",
+        m.tracks
+    );
+    let video = m
+        .tracks
+        .iter()
+        .find(|t| t.kind == monio_record_manifest::TrackKind::Video)
+        .expect("video track");
+    assert_eq!(
+        video.cursor_in_video, None,
+        "default start leaves the manifest as before (cursor in the video, key absent)"
+    );
+    assert!(
+        !dir.join("pointer.json").exists(),
+        "no pointer sidecar file on a default start"
+    );
+    let how = assert_mp4(&dir.join("video.mp4"), &["video"]);
+    eprintln!("default recording checked with {how}");
+    wait_gone(helper, "helper after stop");
+    drop(c);
+    host.kill().unwrap();
+    host.wait().unwrap();
+    let _ = std::fs::remove_dir_all(base);
+}
+
 fn m_tracks(dir: &Path) -> usize {
     manifest(dir).tracks.len()
 }

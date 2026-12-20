@@ -44,6 +44,7 @@ pub const GROUPS: &[Group] = &[
         "monio_scroll",
         "monio_drag",
         "monio_set_value",
+        "monio_move",
     ]),
     g("ui-tree", &["ui.read"], Some("ui-tree"), "read")
         .methods(&["ui.snapshot", "ui.element"])
