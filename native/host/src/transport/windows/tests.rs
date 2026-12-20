@@ -9,22 +9,22 @@ use super::security::{
 use super::{OwnedHandle, wide};
 use monio_native_core::wire;
 use std::io::{ErrorKind, Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, GetLastError,
-    HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree, STATUS_INVALID_HANDLE, STATUS_PENDING,
-    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_PIPE_CONNECTED, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree, STATUS_INVALID_HANDLE,
+    STATUS_PENDING, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertStringSidToSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    ConvertStringSidToSidW, GetSecurityInfo, SE_KERNEL_OBJECT, SetSecurityInfo,
 };
 use windows::Win32::Security::{
     ACL, CREATE_RESTRICTED_TOKEN_FLAGS, CreateRestrictedToken, CreateWellKnownSid,
     DACL_SECURITY_INFORMATION, DuplicateToken, DuplicateTokenEx, GetAce, GetAclInformation,
-    GetSecurityDescriptorControl, LABEL_SECURITY_INFORMATION, LUA_TOKEN,
+    GetSecurityDescriptorControl, GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION, LUA_TOKEN,
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     SID_AND_ATTRIBUTES, SYSTEM_MANDATORY_LABEL_ACE, SecurityIdentification, SetTokenInformation,
     TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL,
@@ -3091,6 +3091,8 @@ fn ws1a_p2_8_two_phase_client_connect_recycle_and_free_slot_block() {
             facts.user_sid, facts.logon_sid
         );
         let audit = SlotDropAudit::new();
+        let created_both_instances = Arc::new(AtomicBool::new(false));
+        let created_flag = created_both_instances.clone();
         let pname = unique_test_pipe("p28-phase2-fail");
         let res = PipePoolListener::bind_with_phase_hooks(
             &pname,
@@ -3099,13 +3101,19 @@ fn ws1a_p2_8_two_phase_client_connect_recycle_and_free_slot_block() {
             2,
             2,
             Some(audit.clone()),
-            None,
+            Some(Box::new(move || {
+                created_flag.store(true, Ordering::SeqCst);
+            })),
             None,
         );
         let err = match res {
             Ok(_) => panic!("Phase 2 must fail when Phase-1 SDDL includes (A;;RC;;;OW)"),
             Err(e) => e,
         };
+        assert!(
+            created_both_instances.load(Ordering::SeqCst),
+            "Phase 1 must create both instances before Phase 2 SetSecurityInfo fails"
+        );
         assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32));
         assert_eq!(
             audit.armed_on_drop.load(Ordering::SeqCst),
@@ -3213,10 +3221,14 @@ fn ws1a_b3_1_foreign_write_dac_race_and_b3_4_narrowed_handle() {
         );
 
         let raw_h0 = HANDLE(lock.core().test_raw_handle(0) as *mut std::ffi::c_void);
-        let dacl = read_pipe_dacl_sddl(raw_h0).unwrap();
+        let sd = read_pipe_dacl_sddl(raw_h0).unwrap();
+        let expected_owner = format!("O:{}", facts.user_sid);
         assert!(
-            dacl.contains("0x12019b") && dacl.contains("(A;;RC;;;OW)"),
-            "unexpected hardened DACL after foreign attack: {dacl}"
+            sd.starts_with(&expected_owner)
+                && sd.contains("0x12019b")
+                && sd.contains("(A;;RC;;;OW)")
+                && sd.ends_with("S:AI(ML;;NWNR;;;ME)"),
+            "unexpected hardened OWNER|DACL|LABEL SD after foreign attack: {sd}"
         );
         let self_ssi = apply_hardened_pipe_dacl(raw_h0, &init_sddl)
             .expect_err("narrowed handle 0 must not allow SetSecurityInfo");
@@ -3268,6 +3280,71 @@ fn ws1a_b3_1_foreign_write_dac_race_and_b3_4_narrowed_handle() {
         };
         assert_eq!(err.kind(), ErrorKind::InvalidData);
         assert!(err.to_string().contains("mismatch"));
+        assert_eq!(audit.armed_on_drop.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            try_open_raw_client(&pname).err(),
+            Some(ERROR_FILE_NOT_FOUND.0)
+        );
+    }
+
+    // 3) B3-5 integrity-label readback-mismatch negative test: hook lowers the mandatory label
+    //    to Low (`S:(ML;;NWNR;;;LW)`) while keeping the hardened OWNER + DACL intact; bind MUST
+    //    fail closed with InvalidData ("mismatch"), 0 armed handles, and pipe name gone.
+    {
+        let pname = unique_test_pipe("b35-label-fail");
+        let audit = SlotDropAudit::new();
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let hook_ran_c = hook_ran.clone();
+        let hardened_c = hardened_sddl.clone();
+        let expected_owner = format!("O:{}", facts.user_sid);
+        let res = PipePoolListener::bind_with_phase_hooks(
+            &pname,
+            &init_sddl,
+            &hardened_sddl,
+            2,
+            2,
+            Some(audit.clone()),
+            None,
+            Some(Box::new(move |h0| {
+                let low_sd = parse_sddl("S:(ML;;NWNR;;;LW)").unwrap();
+                let mut present = false.into();
+                let mut defaulted = false.into();
+                let mut psacl: *mut ACL = std::ptr::null_mut();
+                unsafe {
+                    GetSecurityDescriptorSacl(low_sd.0, &mut present, &mut psacl, &mut defaulted)
+                        .unwrap();
+                    assert!(present.as_bool() && !psacl.is_null());
+                    let rc = SetSecurityInfo(
+                        h0,
+                        SE_KERNEL_OBJECT,
+                        LABEL_SECURITY_INFORMATION,
+                        None,
+                        None,
+                        None,
+                        Some(psacl),
+                    );
+                    assert_eq!(rc, ERROR_SUCCESS, "lowering label on h0 failed: {}", rc.0);
+                }
+                let live_sd = read_pipe_dacl_sddl(h0).unwrap();
+                assert!(
+                    live_sd.starts_with(&expected_owner)
+                        && live_sd.contains("0x12019b")
+                        && live_sd.contains("(A;;RC;;;OW)")
+                        && live_sd.contains("(ML;;NWNR;;;LW)"),
+                    "expected hardened OWNER+DACL with lowered LW label, got: {live_sd} (hardened={hardened_c})"
+                );
+                hook_ran_c.store(true, Ordering::SeqCst);
+            })),
+        );
+        assert!(hook_ran.load(Ordering::SeqCst));
+        let err = match res {
+            Ok(_) => panic!("bind must fail closed on integrity-label readback mismatch"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("mismatch"));
+        assert!(err.to_string().contains("(ML;;NWNR;;;LW)"));
+        assert!(err.to_string().contains("S:(ML;;NWNR;;;ME)"));
         assert_eq!(audit.armed_on_drop.load(Ordering::SeqCst), 0);
         assert_eq!(
             try_open_raw_client(&pname).err(),
