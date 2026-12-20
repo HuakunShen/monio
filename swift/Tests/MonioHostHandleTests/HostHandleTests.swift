@@ -79,6 +79,11 @@ final class HostHandleTests: XCTestCase {
     let group = DispatchGroup()
     let lock = NSLock()
     var handles: [HostHandle] = []
+    defer {
+      for h in handles { try? h.stop() }
+      handles.removeAll()
+      try? FileManager.default.removeItem(at: root)
+    }
     var failures = 0
     for _ in 0..<8 {
       group.enter()
@@ -232,10 +237,20 @@ final class HostHandleTests: XCTestCase {
   func testRegistryKeyNormalizesSymlinkAncestorsAndNonexistentNestedPaths() throws {
     let base = URL(fileURLWithPath: "/private/tmp/hh-key-\(getpid())-\(UUID().uuidString.prefix(8))")
     let realDir = base.appendingPathComponent("real")
+    let realSubDir = realDir.appendingPathComponent("sub")
     let linkDir = base.appendingPathComponent("link")
+    let linkSubDir = base.appendingPathComponent("link-sub")
+    let chainLink1 = base.appendingPathComponent("chain1")
+    let chainLink2 = base.appendingPathComponent("chain2")
+    let danglingLink = base.appendingPathComponent("dangling")
+    let missingTarget = base.appendingPathComponent("missing/target")
     defer { try? FileManager.default.removeItem(at: base) }
-    try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: realSubDir, withIntermediateDirectories: true)
     try FileManager.default.createSymbolicLink(at: linkDir, withDestinationURL: realDir)
+    try FileManager.default.createSymbolicLink(at: linkSubDir, withDestinationURL: realSubDir)
+    try FileManager.default.createSymbolicLink(at: chainLink1, withDestinationURL: realDir)
+    try FileManager.default.createSymbolicLink(at: chainLink2, withDestinationURL: chainLink1)
+    try FileManager.default.createSymbolicLink(at: danglingLink, withDestinationURL: missingTarget)
 
     let canonicalNested = realDir.appendingPathComponent("nested/deep/rt")
     let symlinkNested = linkDir.appendingPathComponent("nested/deep/rt")
@@ -253,6 +268,36 @@ final class HostHandleTests: XCTestCase {
     XCTAssertEqual(registryKey(symlinkNested), expected)
     XCTAssertEqual(registryKey(messySymlink), expected)
 
+    // P1: `..` after an existing symlink must follow the symlink first (POSIX semantics).
+    let dotDotViaLink = URL(fileURLWithPath: linkSubDir.path + "/../other/rt")
+    let realOtherRt = realDir.appendingPathComponent("other/rt")
+    let wrongLexicalOtherRt = base.appendingPathComponent("other/rt")
+    XCTAssertEqual(registryKey(dotDotViaLink), realOtherRt.path)
+    XCTAssertNotEqual(registryKey(dotDotViaLink), wrongLexicalOtherRt.path)
+
+    // Symlink chain: link2 -> link1 -> real/rt
+    XCTAssertEqual(registryKey(chainLink2.appendingPathComponent("nested/deep/rt")), expected)
+
+    // Dangling symlink stays distinct under its resolved parent and never maps to "/".
+    let danglingKey = registryKey(danglingLink)
+    XCTAssertEqual(danglingKey, base.appendingPathComponent("dangling").path)
+    XCTAssertNotEqual(danglingKey, "/")
+    XCTAssertNotEqual(danglingKey, missingTarget.path)
+
+    // Root and repeated/trailing slashes.
+    XCTAssertEqual(registryKey(URL(fileURLWithPath: "/")), "/")
+    XCTAssertEqual(registryKey(URL(fileURLWithPath: "///")), "/")
+
+    // Empty path must not collapse to "/".
+    XCTAssertEqual(registryKey(URL(string: "http://example.invalid")!), "")
+
+    // Relative non-file URL resolves against current working directory.
+    let relativeURL = URL(string: "relative/rt")!
+    let expectedRelative = registryKey(
+      URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("relative/rt")
+    )
+    XCTAssertEqual(registryKey(relativeURL), expectedRelative)
+
     // Check /tmp -> /private/tmp alias for a non-existent child when /tmp is symlinked.
     let tmpProbe = URL(fileURLWithPath: "/tmp/hh-nonexistent-\(getpid())-\(UUID().uuidString.prefix(8))/rt")
     let privateProbe = URL(fileURLWithPath: "/private" + tmpProbe.path)
@@ -262,7 +307,12 @@ final class HostHandleTests: XCTestCase {
   func testConcurrentStartsViaSymlinkAndCanonicalPathsShareOneChild() throws {
     let bin = try hostBinaryOrSkip()
     let base = try scratchRoot("t10")
-    defer { try? FileManager.default.removeItem(at: base) }
+    var handles: [HostHandle] = []
+    defer {
+      for h in handles { try? h.stop() }
+      handles.removeAll()
+      try? FileManager.default.removeItem(at: base)
+    }
     let realBase = base.appendingPathComponent("r")
     let linkBase = base.appendingPathComponent("l")
     try FileManager.default.createDirectory(at: realBase, withIntermediateDirectories: true)
@@ -283,7 +333,59 @@ final class HostHandleTests: XCTestCase {
     let gate = DispatchSemaphore(value: 0)
     let group = DispatchGroup()
     let lock = NSLock()
+    var failures = 0
+    for i in 0..<8 {
+      let opts = optVariants[i % optVariants.count]
+      group.enter()
+      Thread {
+        gate.wait()
+        do {
+          let h = try HostHandle.start(opts)
+          lock.lock(); handles.append(h); lock.unlock()
+        } catch {
+          lock.lock(); failures += 1; lock.unlock()
+        }
+        group.leave()
+      }.start()
+    }
+    for _ in 0..<8 { gate.signal() }
+    group.wait()
+    XCTAssertEqual(failures, 0)
+    XCTAssertEqual(handles.count, 8)
+    let pids = Set(handles.map { $0.pid })
+    XCTAssertEqual(pids.count, 1, "exactly one child, got \(pids)")
+    XCTAssertTrue(handles.allSatisfy { $0.generation == 1 })
+    XCTAssertTrue(handles.allSatisfy { $0 === handles[0] }, "every start returns the same handle")
+    try handles[0].stop()
+  }
+
+  func testConcurrentStartsViaSymlinkDotDotAndCanonicalPathsShareOneChild() throws {
+    let bin = try hostBinaryOrSkip()
+    let base = try scratchRoot("t11")
     var handles: [HostHandle] = []
+    defer {
+      for h in handles { try? h.stop() }
+      handles.removeAll()
+      try? FileManager.default.removeItem(at: base)
+    }
+    let realBase = base.appendingPathComponent("r")
+    let realSub = realBase.appendingPathComponent("sub")
+    let linkSub = base.appendingPathComponent("ls")
+    try FileManager.default.createDirectory(at: realSub, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: linkSub, withDestinationURL: realSub)
+
+    let canonicalRt = realBase.appendingPathComponent("o/rt")
+    let dotDotViaLinkRt = URL(fileURLWithPath: linkSub.path + "/../o/rt")
+    let optVariants = [
+      HostOptions(hostBinary: bin, runtimeDir: canonicalRt,
+                  extraArguments: ["--synthetic", "--approve", "all", "--grant", "screen.read"]),
+      HostOptions(hostBinary: bin, runtimeDir: dotDotViaLinkRt,
+                  extraArguments: ["--synthetic", "--approve", "all", "--grant", "screen.read"]),
+    ]
+
+    let gate = DispatchSemaphore(value: 0)
+    let group = DispatchGroup()
+    let lock = NSLock()
     var failures = 0
     for i in 0..<8 {
       let opts = optVariants[i % optVariants.count]

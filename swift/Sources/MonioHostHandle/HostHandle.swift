@@ -517,27 +517,54 @@ final class WeakClient: @unchecked Sendable {
 }
 
 func registryKey(_ dir: URL) -> String {
-  // Resolve symlinks on the longest existing ancestor so the key is identical
-  // before and after `runtimeDir` (or nested parents) are created on disk.
-  // Foundation's `resolvingSymlinksInPath()` leaves symlinked ancestors
-  // unresolved when the target path does not yet exist (e.g. `/tmp/.../rt`).
-  let standardized = dir.standardizedFileURL.path
-  var existing = standardized
-  var tail: [String] = []
-  while existing != "/" && !existing.isEmpty {
-    if let resolved = realpathString(existing) {
-      return joinResolved(base: resolved, tail: tail)
-    }
-    let url = URL(fileURLWithPath: existing)
-    let name = url.lastPathComponent
-    if !name.isEmpty && name != "/" {
-      tail.append(name)
-    }
-    let parent = url.deletingLastPathComponent().path
-    if parent == existing { break }
-    existing = parent
+  // Resolve component-by-component left-to-right with POSIX `realpath(3)` before
+  // folding `..`. Avoid `URL.standardizedFileURL`: it collapses `symlink/..`
+  // lexically (mismatching POSIX and risking cross-dir handle aliasing) and
+  // strips `/private` from `/private/tmp/...` on macOS.
+  //
+  // Known nuances:
+  // - Dangling symlinks, `ELOOP`, or `EACCES` cause `realpath(3)` to return nil,
+  //   leaving that component and its descendants as a lexical tail under the
+  //   last resolved ancestor rather than colliding with `/`.
+  // - On default case-insensitive APFS, differing casing on a non-existent
+  //   component yields distinct keys before creation; once created, `realpath(3)`
+  //   returns the on-disk casing for both.
+  let inputPath = dir.path
+  guard !inputPath.isEmpty else { return "" }
+  let rawPath: String
+  if inputPath.hasPrefix("/") {
+    rawPath = inputPath
+  } else {
+    let cwd = FileManager.default.currentDirectoryPath
+    rawPath = (cwd == "/" ? "" : cwd) + "/" + inputPath
   }
-  return joinResolved(base: "/", tail: tail)
+
+  var prefix = "/"
+  var tail: [String] = []
+  for part in rawPath.split(separator: "/", omittingEmptySubsequences: true) {
+    let component = String(part)
+    if component == "." { continue }
+    if tail.isEmpty {
+      if component == ".." {
+        if prefix != "/" {
+          let parent = URL(fileURLWithPath: prefix).deletingLastPathComponent().path
+          prefix = parent.isEmpty ? "/" : parent
+        }
+      } else {
+        let candidate = (prefix == "/" ? "" : prefix) + "/" + component
+        if let resolved = realpathString(candidate) {
+          prefix = resolved
+        } else {
+          tail.append(component)
+        }
+      }
+    } else if component == ".." {
+      tail.removeLast()
+    } else {
+      tail.append(component)
+    }
+  }
+  return joinResolved(base: prefix, tail: tail)
 }
 
 private func realpathString(_ path: String) -> String? {
@@ -549,7 +576,7 @@ private func realpathString(_ path: String) -> String? {
 private func joinResolved(base: String, tail: [String]) -> String {
   guard !tail.isEmpty else { return base }
   let prefix = base == "/" ? "" : base
-  return prefix + "/" + tail.reversed().joined(separator: "/")
+  return prefix + "/" + tail.joined(separator: "/")
 }
 
 // MARK: handle
