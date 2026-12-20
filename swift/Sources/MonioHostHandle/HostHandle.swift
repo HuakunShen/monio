@@ -516,8 +516,40 @@ final class WeakClient: @unchecked Sendable {
   init(_ client: MonioHostClient) { self.client = client }
 }
 
-private func registryKey(_ dir: URL) -> String {
-  dir.standardizedFileURL.resolvingSymlinksInPath().path
+func registryKey(_ dir: URL) -> String {
+  // Resolve symlinks on the longest existing ancestor so the key is identical
+  // before and after `runtimeDir` (or nested parents) are created on disk.
+  // Foundation's `resolvingSymlinksInPath()` leaves symlinked ancestors
+  // unresolved when the target path does not yet exist (e.g. `/tmp/.../rt`).
+  let standardized = dir.standardizedFileURL.path
+  var existing = standardized
+  var tail: [String] = []
+  while existing != "/" && !existing.isEmpty {
+    if let resolved = realpathString(existing) {
+      return joinResolved(base: resolved, tail: tail)
+    }
+    let url = URL(fileURLWithPath: existing)
+    let name = url.lastPathComponent
+    if !name.isEmpty && name != "/" {
+      tail.append(name)
+    }
+    let parent = url.deletingLastPathComponent().path
+    if parent == existing { break }
+    existing = parent
+  }
+  return joinResolved(base: "/", tail: tail)
+}
+
+private func realpathString(_ path: String) -> String? {
+  guard let ptr = realpath(path, nil) else { return nil }
+  defer { free(ptr) }
+  return String(cString: ptr)
+}
+
+private func joinResolved(base: String, tail: [String]) -> String {
+  guard !tail.isEmpty else { return base }
+  let prefix = base == "/" ? "" : base
+  return prefix + "/" + tail.reversed().joined(separator: "/")
 }
 
 // MARK: handle

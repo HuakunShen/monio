@@ -228,4 +228,85 @@ final class HostHandleTests: XCTestCase {
     let command = String(decoding: data, as: UTF8.self)
     XCTAssertTrue(command.contains("--target-approval-cmd \(approver.path)"), "child command line: \(command)")
   }
+
+  func testRegistryKeyNormalizesSymlinkAncestorsAndNonexistentNestedPaths() throws {
+    let base = URL(fileURLWithPath: "/private/tmp/hh-key-\(getpid())-\(UUID().uuidString.prefix(8))")
+    let realDir = base.appendingPathComponent("real")
+    let linkDir = base.appendingPathComponent("link")
+    defer { try? FileManager.default.removeItem(at: base) }
+    try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: linkDir, withDestinationURL: realDir)
+
+    let canonicalNested = realDir.appendingPathComponent("nested/deep/rt")
+    let symlinkNested = linkDir.appendingPathComponent("nested/deep/rt")
+    let messySymlink = URL(fileURLWithPath: linkDir.path + "/./skip/../nested/deep/rt/")
+    let expected = canonicalNested.path
+
+    // Before the nested runtimeDir exists on disk, all forms must match.
+    XCTAssertEqual(registryKey(canonicalNested), expected)
+    XCTAssertEqual(registryKey(symlinkNested), expected)
+    XCTAssertEqual(registryKey(messySymlink), expected)
+
+    // After creation on disk, the key must stay identical.
+    try FileManager.default.createDirectory(at: canonicalNested, withIntermediateDirectories: true)
+    XCTAssertEqual(registryKey(canonicalNested), expected)
+    XCTAssertEqual(registryKey(symlinkNested), expected)
+    XCTAssertEqual(registryKey(messySymlink), expected)
+
+    // Check /tmp -> /private/tmp alias for a non-existent child when /tmp is symlinked.
+    let tmpProbe = URL(fileURLWithPath: "/tmp/hh-nonexistent-\(getpid())-\(UUID().uuidString.prefix(8))/rt")
+    let privateProbe = URL(fileURLWithPath: "/private" + tmpProbe.path)
+    XCTAssertEqual(registryKey(tmpProbe), registryKey(privateProbe))
+  }
+
+  func testConcurrentStartsViaSymlinkAndCanonicalPathsShareOneChild() throws {
+    let bin = try hostBinaryOrSkip()
+    let base = try scratchRoot("t10")
+    defer { try? FileManager.default.removeItem(at: base) }
+    let realBase = base.appendingPathComponent("r")
+    let linkBase = base.appendingPathComponent("l")
+    try FileManager.default.createDirectory(at: realBase, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: linkBase, withDestinationURL: realBase)
+
+    let realRt = realBase.appendingPathComponent("rt")
+    let linkRt = linkBase.appendingPathComponent("rt")
+    let messyRt = URL(fileURLWithPath: linkBase.path + "/./a/../rt/")
+    let optVariants = [
+      HostOptions(hostBinary: bin, runtimeDir: realRt,
+                  extraArguments: ["--synthetic", "--approve", "all", "--grant", "screen.read"]),
+      HostOptions(hostBinary: bin, runtimeDir: linkRt,
+                  extraArguments: ["--synthetic", "--approve", "all", "--grant", "screen.read"]),
+      HostOptions(hostBinary: bin, runtimeDir: messyRt,
+                  extraArguments: ["--synthetic", "--approve", "all", "--grant", "screen.read"]),
+    ]
+
+    let gate = DispatchSemaphore(value: 0)
+    let group = DispatchGroup()
+    let lock = NSLock()
+    var handles: [HostHandle] = []
+    var failures = 0
+    for i in 0..<8 {
+      let opts = optVariants[i % optVariants.count]
+      group.enter()
+      Thread {
+        gate.wait()
+        do {
+          let h = try HostHandle.start(opts)
+          lock.lock(); handles.append(h); lock.unlock()
+        } catch {
+          lock.lock(); failures += 1; lock.unlock()
+        }
+        group.leave()
+      }.start()
+    }
+    for _ in 0..<8 { gate.signal() }
+    group.wait()
+    XCTAssertEqual(failures, 0)
+    XCTAssertEqual(handles.count, 8)
+    let pids = Set(handles.map { $0.pid })
+    XCTAssertEqual(pids.count, 1, "exactly one child, got \(pids)")
+    XCTAssertTrue(handles.allSatisfy { $0.generation == 1 })
+    XCTAssertTrue(handles.allSatisfy { $0 === handles[0] }, "every start returns the same handle")
+    try handles[0].stop()
+  }
 }
