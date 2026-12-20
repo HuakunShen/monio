@@ -22,6 +22,22 @@ struct RealRecordingExporter: RecordingExporting {
   }
 }
 
+/// Reading the pointer track, behind a protocol so tests can inject a path.
+protocol PointerLoading {
+  /// nil when the recording has no pointer track or it cannot be read.
+  func load(recFolder: URL, manifest: RecordManifest) -> PointerPath?
+}
+
+struct RealPointerLoader: PointerLoading {
+  func load(recFolder: URL, manifest: RecordManifest) -> PointerPath? {
+    guard let entry = manifest.tracks.first(where: { $0.kind == .pointer }),
+      let data = try? Data(contentsOf: recFolder.appendingPathComponent(entry.file)),
+      let sidecar = try? PointerTrackCodec.decode(data)
+    else { return nil }
+    return try? PointerPath(sidecar: sidecar)
+  }
+}
+
 enum ExportPhase: Equatable {
   case idle
   case exporting(Double)
@@ -62,10 +78,25 @@ final class EditModel: ObservableObject {
   @Published var speedEnd = 1.0
   @Published var speedFactor = 2.0
 
-  private var manifest: RecordManifest?
-  private let exporter: RecordingExporting
+  /// The zoom level of the next generate, of "Add at playhead" and of "set all".
+  @Published var autoZoomScale = 1.9
+  /// Why the last zoom action did nothing.
+  @Published private(set) var zoomNote = ""
 
-  init(exporter: RecordingExporting = RealRecordingExporter()) { self.exporter = exporter }
+  let preview: EditPreviewModel
+  private var manifest: RecordManifest?
+  private var pointerPath: PointerPath?
+  private let exporter: RecordingExporting
+  private let pointers: PointerLoading
+
+  init(
+    exporter: RecordingExporting = RealRecordingExporter(), pointers: PointerLoading = RealPointerLoader(),
+    preview: EditPreviewModel? = nil
+  ) {
+    self.exporter = exporter
+    self.pointers = pointers
+    self.preview = preview ?? EditPreviewModel()
+  }
 
   var sourceDuration: Double { manifest?.durationSec ?? 0 }
   var ops: [EditOp] { session?.project.ops ?? [] }
@@ -86,6 +117,9 @@ final class EditModel: ObservableObject {
       let decoded = try ManifestCodec.decode(Data(contentsOf: manifestURL))
       manifest = decoded
       recFolder = url
+      pointerPath = pointers.load(recFolder: url, manifest: decoded)
+      zoomNote = ""
+      preview.reset()
       summary = RecordedSummary.load(recFolder: url)
       session = EditSession(project: EditProject(recordingId: decoded.recordingId, recordingPath: url.lastPathComponent))
       let end = max(decoded.durationSec, 0.1)
@@ -101,6 +135,9 @@ final class EditModel: ObservableObject {
       return true
     } catch {
       manifest = nil
+      pointerPath = nil
+      zoomNote = ""
+      preview.reset()
       recFolder = nil
       summary = nil
       session = nil
@@ -110,9 +147,11 @@ final class EditModel: ObservableObject {
     }
   }
 
+  /// After every change of the project: validate it and rebuild the preview.
   private func revalidate() {
     guard let session, let manifest else { problems = []; return }
     problems = EditValidator.validate(session.project, manifest: manifest)
+    if let recFolder { preview.projectChanged(recFolder: recFolder, project: session.project) }
   }
 
   private func apply(_ command: EditCommand) {
@@ -144,6 +183,129 @@ final class EditModel: ObservableObject {
     guard var session, session.redo() else { return }
     self.session = session
     revalidate()
+  }
+
+  // MARK: cursor
+
+  var hasPointerTrack: Bool { manifest?.tracks.contains { $0.kind == .pointer } ?? false }
+  /// A missing flag means the cursor is in the pixels.
+  var videoHasCursor: Bool { manifest?.tracks.first { $0.kind == .video }?.cursorInVideo ?? true }
+  var pointerSummary: (samples: Int, visible: Int, clicks: Int)? {
+    pointerPath.map { ($0.sampleCount, $0.visibleSampleCount, $0.clicks.count) }
+  }
+  var cursorLook: CursorLook { session?.project.cursorLook ?? CursorLook() }
+
+  /// Why the whole Cursor card is disabled, or nil.
+  var cursorDisabledReason: String? {
+    videoHasCursor ? "This recording has the cursor in the video itself, so its shape and size cannot be changed." : nil
+  }
+
+  /// What is wrong with the pointer data of a recording whose cursor is not in the video, or nil.
+  var pointerNote: String? {
+    guard session != nil, !videoHasCursor else { return nil }
+    if !hasPointerTrack { return "This recording has no pointer track. Turn Show cursor off to export it." }
+    guard let summary = pointerSummary else { return "The pointer track could not be read. Turn Show cursor off to export." }
+    if summary.visible == 0 {
+      return "The pointer never entered the recorded area (for example it stayed on another display), so there is no cursor to draw."
+    }
+    return nil
+  }
+
+  /// Replaces the last cursor op, or adds one.
+  func setCursor(_ look: CursorLook) {
+    guard look != cursorLook else { return }
+    let last = ops.lastIndex { if case .cursor = $0 { return true } else { return false } }
+    if let last { apply(.replace(index: last, .cursor(look))) } else { apply(.add(.cursor(look))) }
+  }
+
+  // MARK: zoom
+
+  var zoomRegions: [ZoomRegion] { session?.project.zoomRegions ?? [] }
+
+  /// Replaces the automatic regions with new ones from the recorded clicks, as one undo step.
+  func generateAutoZoom() {
+    guard let session else { return }
+    var options = AutoZoomOptions()
+    options.scale = autoZoomScale
+    let regions = AutoZoom.regions(clicks: pointerPath?.clicks ?? [], duration: sourceDuration, options: options)
+    guard !regions.isEmpty else {
+      zoomNote = whyNoZooms()
+      return
+    }
+    zoomNote = ""
+    apply(AutoZoom.replaceAutoCommands(in: session.project, with: regions))
+  }
+
+  private func whyNoZooms() -> String {
+    if !hasPointerTrack { return "No zooms: this recording has no pointer track." }
+    guard let summary = pointerSummary else { return "No zooms: the pointer track could not be read." }
+    if summary.visible == 0 { return "No zooms: the pointer never entered the recorded area." }
+    if summary.clicks == 0 { return "No zooms: no clicks were recorded inside the recorded area." }
+    return "No zooms: every click is too close to the end of the recording."
+  }
+
+  private func regionIndex(id: String) -> Int? {
+    ops.firstIndex { if case .zoomRegion(let r) = $0 { return r.id == id } else { return false } }
+  }
+
+  /// Replaces the region with the same id and marks it manual. Times are kept inside the recording.
+  func updateZoomRegion(_ region: ZoomRegion) {
+    guard let index = regionIndex(id: region.id), case .zoomRegion(let old) = ops[index] else { return }
+    var next = region
+    next.end = min(next.end, sourceDuration)
+    next.start = max(0, next.start)
+    next.source = old.source
+    guard next != old else { return }
+    next.source = "manual"
+    apply(.replace(index: index, .zoomRegion(next)))
+  }
+
+  func removeZoomRegion(id: String) {
+    if let index = regionIndex(id: id) { apply(.remove(index: index)) }
+  }
+
+  func removeZoomRegions(autoOnly: Bool) {
+    // Highest index first, so each removal leaves the earlier indices valid.
+    let commands: [EditCommand] = ops.enumerated().reversed().compactMap { index, op in
+      guard case .zoomRegion(let r) = op, !autoOnly || r.source == "auto" else { return nil }
+      return .remove(index: index)
+    }
+    if !commands.isEmpty { apply(.batch(commands)) }
+  }
+
+  /// Gives every region the chosen zoom level. Sources stay, so a later generate still replaces the automatic ones.
+  func setAllZoomScales() {
+    let commands: [EditCommand] = ops.enumerated().compactMap { index, op in
+      guard case .zoomRegion(var r) = op, r.scale != autoZoomScale else { return nil }
+      r.scale = autoZoomScale
+      return .replace(index: index, .zoomRegion(r))
+    }
+    if !commands.isEmpty { apply(.batch(commands)) }
+  }
+
+  /// A 2 s manual region from `t` (source seconds), aimed at the pointer at that time or at the centre.
+  func addZoomRegion(atSourceTime t: Double) {
+    guard session != nil, sourceDuration > 0 else { return }
+    let start = min(max(0, t), max(0, sourceDuration - 2))
+    let pointer = pointerPath?.state(at: t)
+    zoomNote = ""
+    apply(.add(.zoomRegion(ZoomRegion(
+      start: start, end: min(sourceDuration, start + 2), scale: autoZoomScale,
+      cx: min(max(pointer?.x ?? 0.5, 0), 1), cy: min(max(pointer?.y ?? 0.5, 0), 1), source: "manual"))))
+  }
+
+  // MARK: preview time
+
+  /// "Add at playhead": the preview runs in output time, regions in source time.
+  func addZoomRegionAtPlayhead() {
+    guard let session else { return }
+    addZoomRegion(atSourceTime: session.project.sourceTime(forOutputTime: preview.time, sourceDuration: sourceDuration))
+  }
+
+  /// "Jump to": shows a moment just after the camera has moved in.
+  func jump(to region: ZoomRegion) {
+    guard let session else { return }
+    preview.seek(session.project.outputTime(forSourceTime: region.start + 0.7, sourceDuration: sourceDuration))
   }
 
   /// One-line text for an operation in the list.
@@ -182,5 +344,8 @@ final class EditModel: ObservableObject {
 
 extension Exporter {
   /// Problem codes the exporter normalizes instead of refusing (mirrors `Exporter.nonBlocking`, which is internal).
-  static let nonBlockingCodes: Set<String> = ["unknownOp", "overlappingCuts", "badPath"]
+  static let nonBlockingCodes: Set<String> = [
+    "unknownOp", "overlappingCuts", "badPath",
+    "unknownCursorStyle", "noPointerTrack", "cursorAlreadyInVideo", "zoomPanShadowed",
+  ]
 }
