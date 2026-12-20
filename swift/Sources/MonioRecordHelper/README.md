@@ -33,7 +33,26 @@ display, or a real microphone.**
 `start` spec for `--source screen|window` (extra fields): `target: {kind: "display"|"window", id: <u32>}` (kind must match the helper's
 `--source`; the host approved the target already, the helper only checks that the id exists, else `targetNotFound`), `fps` (30, 1..60),
 `pixelScale` (1.0, 0.25..4; pixels = target size in points x scale, rounded down to even), `showsCursor` (true), `video`, `systemAudio`,
-`mic`. A microphone-only start needs no target and no Screen Recording.
+`mic`, `cursor` (`embedded` default, `separate`, `both`), `pointerHz` (120, 30..125). A microphone-only start needs no target and no
+Screen Recording.
+
+- **Cursor mode.** `cursor: "embedded"` is today's behaviour (the cursor is in the pixels, no pointer track). `separate` sets the SCK
+  stream `showsCursor = false` and writes a pointer track (`pointer.json` + a `.pointer` manifest track); `both` keeps the embedded
+  cursor and still writes the track. When `cursor` is set, `showsCursor` must be absent (`badRequest`); legacy `showsCursor` keeps
+  working when `cursor` is absent. `separate`/`both` need `video: true`. Cursor requests are handled before `start` replies:
+  `separate`/`both` read the pointer and target rect once before anything exists; if either fails the mode falls back to `embedded`
+  before the stream is configured and the reply carries `"cursor":"embedded","cursorFallback":"pointerUnavailable"`. Successful replies
+  carry `"cursor"` with the effective mode and no `cursorFallback`. Embedded recordings keep today's manifest (no `cursorInVideo`, no
+  pointer track).
+- **Pointer sampler** (`PointerSampler.swift`, polling only, no event tap and no keyboard API): a timer on `monio.recordhelper.pointer`
+  polls at `pointerHz`; position is normalized to the captured rect (`captureNormalized`, origin top-left), held-state changes give
+  `down`/`up`, motion gives `move`/`drag`, and cursor kind is read on the main queue at most every 200 ms (only non-arrow kinds are
+  written; `includeKeys` is always `false`). Clicks come from the age of the last left-mouse-down event (`now - age`) into a sorted
+  `clicks` list; one click is accepted only when later than the last by more than half a tick and not before the sampler started, and
+  clicks outside the target are dropped. Idle ticks are skipped and the last skipped sample is written before the next change; leaving
+  the target writes one clamped `visible: false` sample and then nothing until the pointer returns. `stop()` writes the held sample at
+  the stop time. Synthetic source uses a deterministic probe in 320x180 with a click every 2 s and no system API; displays use
+  `CGDisplayBounds`, windows `CGWindowListCopyWindowInfo` bounds (20 ms cache).
 
 - **Permissions, read-only.** `screenRecordingNotGranted` (video or system audio; `CGPreflightScreenCaptureAccess`) and
   `microphoneNotGranted` (`AVCaptureDevice.authorizationStatus` must be `.authorized`) refuse `start` before any directory, session or

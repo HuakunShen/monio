@@ -640,3 +640,263 @@ final class RealCaptureTests: XCTestCase {
     XCTAssertGreaterThan(info.duration, 0.5)
   }
 }
+
+// MARK: cursor mode (embedded / separate / both) and pointer track
+
+private final class ClickingProbe: PointerProbe, @unchecked Sendable {
+  private let lock = NSLock()
+  private var px = 160.0, py = 90.0
+  private var clickHost: UInt64?
+  func move(to x: Double, _ y: Double) { lock.lock(); px = x; py = y; lock.unlock() }
+  func click(at hostNs: UInt64) { lock.lock(); clickHost = hostNs; lock.unlock() }
+  func read() -> PointerReading? {
+    lock.lock(); let x = px, y = py, c = clickHost; lock.unlock()
+    let now = hostNowNs()
+    let age: Double? = c.flatMap { $0 <= now ? Double(now - $0) / 1e9 : nil }
+    return PointerReading(x: x, y: y, leftDown: false, leftDownAgeSec: age)
+  }
+}
+
+final class CursorModeTests: XCTestCase {
+  private func makeCore(source: HelperSource = .screen, box: FactoryBox = FactoryBox(),
+                        probe: FakeProbe = FakeProbe(screen: true, mic: .authorized),
+                        pointerFactory: @escaping PointerProbeFactory)
+    throws -> (core: RecordHelperCore, lines: Lines, dir: URL, box: FactoryBox) {
+    let dir = try makeRecDir()
+    let ls = Lines()
+    let core = RecordHelperCore(source: source, launchDir: dir.path, probe: probe, factory: box.factory,
+                                pointerFactory: pointerFactory, send: { ls.add($0) })
+    return (core, ls, dir, box)
+  }
+
+  @discardableResult
+  private func call(_ core: RecordHelperCore, _ ls: Lines, id: Int, _ cmd: String, spec: [String: Any]? = nil) -> [String: Any] {
+    var o: [String: Any] = ["id": id, "cmd": cmd]
+    if let spec { o["spec"] = spec }
+    core.handle(line: try! JSONSerialization.data(withJSONObject: o))
+    return ls.reply(id) ?? ["error": "noReply"]
+  }
+
+  private func spec(_ dir: URL, id: String = "rec00001", video: Bool = true, extra: [String: Any] = [:]) -> [String: Any] {
+    var s: [String: Any] = ["recordingId": id, "dir": dir.path, "video": video, "systemAudio": false, "mic": false,
+                            "target": ["kind": "display", "id": 1]]
+    for (k, v) in extra { s[k] = v }
+    return s
+  }
+
+  private func scriptFrames(_ box: FactoryBox, count: Int = 90) {
+    box.source.script = { sink in
+      paced(count: count, intervalNs: 33_000_000, stop: { box.source.isStopped }) { i, due in
+        sink.video(makeVideoFrame(i, pts: due, width: 160, height: 90))
+      }
+    }
+  }
+
+  func testParsePlanCursorModes() throws {
+    func plan(_ extra: [String: Any] = [:], video: Bool = true) throws -> SourcePlan {
+      var spec: [String: Any] = ["target": ["kind": "display", "id": 9]]
+      for (k, v) in extra { spec[k] = v }
+      return try RecordHelperCore.parsePlan(spec, source: .screen, video: video, system: false, mic: false)
+    }
+    let def = try plan()
+    XCTAssertEqual(def.cursorMode, .embedded)
+    XCTAssertTrue(def.showsCursor)
+    XCTAssertFalse(def.wantsPointerTrack)
+    XCTAssertEqual(def.pointerHz, 120)
+
+    let sep = try plan(["cursor": "separate"])
+    XCTAssertEqual(sep.cursorMode, .separate)
+    XCTAssertFalse(sep.showsCursor)
+    XCTAssertTrue(sep.wantsPointerTrack)
+
+    let both = try plan(["cursor": "both"])
+    XCTAssertEqual(both.cursorMode, .both)
+    XCTAssertTrue(both.showsCursor)
+    XCTAssertTrue(both.wantsPointerTrack)
+
+    let emb = try plan(["cursor": "embedded"])
+    XCTAssertEqual(emb.cursorMode, .embedded)
+    XCTAssertTrue(emb.showsCursor)
+    XCTAssertFalse(emb.wantsPointerTrack)
+
+    let legacy = try plan(["showsCursor": false])
+    XCTAssertEqual(legacy.cursorMode, .embedded)
+    XCTAssertFalse(legacy.showsCursor)
+    XCTAssertFalse(legacy.wantsPointerTrack)
+
+    XCTAssertEqual(try plan(["cursor": "separate", "pointerHz": 5]).pointerHz, 30)
+    XCTAssertEqual(try plan(["cursor": "separate", "pointerHz": 500]).pointerHz, 125)
+    XCTAssertEqual(try plan(["cursor": "separate", "pointerHz": 60]).pointerHz, 60)
+
+    XCTAssertNoThrow(try plan(["cursor": "embedded"], video: false), "embedded audio-only is allowed")
+    XCTAssertNoThrow(try plan(video: false), "default embedded audio-only is allowed")
+    for spec in [["cursor": "separate"], ["cursor": "both"]] {
+      XCTAssertThrowsError(try plan(spec, video: false)) { e in
+        XCTAssertEqual((e as? HelperError)?.code, "badRequest")
+      }
+    }
+    XCTAssertThrowsError(try plan(["cursor": "hidden"])) { e in
+      XCTAssertEqual((e as? HelperError)?.code, "badRequest")
+      XCTAssertEqual((e as? HelperError)?.msg, "cursor must be embedded, separate, or both")
+    }
+    XCTAssertThrowsError(try plan(["cursor": 3])) { e in
+      XCTAssertEqual((e as? HelperError)?.code, "badRequest")
+      XCTAssertEqual((e as? HelperError)?.msg, "cursor must be embedded, separate, or both")
+    }
+    for cursor in ["embedded", "separate", "both"] {
+      XCTAssertThrowsError(try plan(["cursor": cursor, "showsCursor": true])) { e in
+        XCTAssertEqual((e as? HelperError)?.code, "badRequest", "cursor together with showsCursor (\(cursor))")
+      }
+    }
+  }
+
+  func testSeparateCursorStartsStreamWithoutCursorAndWritesPointerTrack() throws {
+    let box = FactoryBox(); scriptFrames(box)
+    let probe = ClickingProbe()
+    let geometry = FakeGeometryProbe(CGRect(x: 0, y: 0, width: 320, height: 180))
+    let kind = FakeKindProbe("iBeam")
+    let made = CallCounter()
+    let factory: PointerProbeFactory = { _, _ in
+      made.bump()
+      return PointerProbes(pointer: probe, geometry: geometry, kind: kind)
+    }
+    let h = try makeCore(box: box, pointerFactory: factory); defer { try? FileManager.default.removeItem(at: h.dir) }
+    let r = call(h.core, h.lines, id: 1, "start", spec: spec(h.dir, extra: ["cursor": "separate", "pointerHz": 60]))
+    XCTAssertEqual(r["state"] as? String, "recording", "\(r)")
+    XCTAssertEqual(r["cursor"] as? String, "separate", "\(r)")
+    XCTAssertNil(r["cursorFallback"])
+    XCTAssertEqual(made.count, 1)
+    XCTAssertEqual(box.plans[0].cursorMode, .separate)
+    XCTAssertFalse(box.plans[0].showsCursor, "the stream is configured without the embedded cursor")
+    XCTAssertEqual(box.plans[0].pointerHz, 60)
+
+    Thread.sleep(forTimeInterval: 0.4)
+    probe.click(at: hostNowNs())
+    Thread.sleep(forTimeInterval: 0.1)
+    probe.move(to: 240, 90)
+    Thread.sleep(forTimeInterval: 0.25)
+    let stopped = call(h.core, h.lines, id: 2, "stop")
+    XCTAssertEqual(stopped["state"] as? String, "done", "\(stopped)")
+
+    let rec = h.dir.appendingPathComponent("rec00001.rec")
+    let m = try readManifest(rec)
+    let video = try XCTUnwrap(m.tracks.first(where: { $0.kind == .video }))
+    XCTAssertEqual(video.cursorInVideo, false)
+    let pt = try XCTUnwrap(m.tracks.first(where: { $0.kind == .pointer }))
+    XCTAssertEqual(pt.coordinateSpace, PointerTrackSidecar.normalizedSpace)
+    XCTAssertEqual(pt.includeClicks, true)
+    XCTAssertEqual(pt.includeKeys, false)
+    let sidecar = try PointerTrackCodec.decode(Data(contentsOf: rec.appendingPathComponent("pointer.json")))
+    XCTAssertEqual(sidecar.coordinateSpace, "captureNormalized")
+    XCTAssertEqual(sidecar.space, PointerSpace(kind: "display", widthPt: 320, heightPt: 180))
+    XCTAssertEqual(sidecar.sampleHz, 60)
+    XCTAssertEqual(sidecar.clicks?.count, 1)
+    let click = try XCTUnwrap(sidecar.clicks?.first)
+    XCTAssertEqual(click.x, 0.5, accuracy: 1e-9)
+    XCTAssertEqual(click.y, 0.5, accuracy: 1e-9)
+    XCTAssertEqual(click.button, "left")
+    XCTAssertGreaterThan(sidecar.samples.count, 2)
+    XCTAssertEqual(sidecar.samples.first?.kind, "iBeam")
+    XCTAssertEqual(sidecar.samples.last?.x, 0.75)
+    XCTAssertEqual(sidecar.problemCodes, [])
+  }
+
+  func testBothModeKeepsCursorAndWritesPointerTrack() throws {
+    let box = FactoryBox(); scriptFrames(box, count: 45)
+    let pointer = FakePointerProbe(PointerReading(x: 160, y: 90, leftDown: false, leftDownAgeSec: nil))
+    let geometry = FakeGeometryProbe(CGRect(x: 0, y: 0, width: 320, height: 180))
+    let kind = FakeKindProbe(nil)
+    let factory: PointerProbeFactory = { _, _ in PointerProbes(pointer: pointer, geometry: geometry, kind: kind) }
+    let h = try makeCore(box: box, pointerFactory: factory); defer { try? FileManager.default.removeItem(at: h.dir) }
+    let r = call(h.core, h.lines, id: 1, "start", spec: spec(h.dir, extra: ["cursor": "both"]))
+    XCTAssertEqual(r["state"] as? String, "recording", "\(r)")
+    XCTAssertEqual(r["cursor"] as? String, "both", "\(r)")
+    XCTAssertNil(r["cursorFallback"])
+    XCTAssertEqual(box.plans[0].cursorMode, .both)
+    XCTAssertTrue(box.plans[0].showsCursor, "the embedded cursor stays in the stream")
+    Thread.sleep(forTimeInterval: 0.45)
+    XCTAssertEqual(call(h.core, h.lines, id: 2, "stop")["state"] as? String, "done")
+
+    let rec = h.dir.appendingPathComponent("rec00001.rec")
+    let m = try readManifest(rec)
+    let video = try XCTUnwrap(m.tracks.first(where: { $0.kind == .video }))
+    XCTAssertEqual(video.cursorInVideo, true)
+    let sidecar = try PointerTrackCodec.decode(Data(contentsOf: rec.appendingPathComponent("pointer.json")))
+    XCTAssertEqual(sidecar.coordinateSpace, "captureNormalized")
+    XCTAssertEqual(sidecar.space, PointerSpace(kind: "display", widthPt: 320, heightPt: 180))
+    XCTAssertEqual(sidecar.sampleHz, 120)
+    XCTAssertEqual(sidecar.samples.first?.x ?? -1, 0.5, accuracy: 1e-9)
+    XCTAssertEqual(sidecar.samples.first?.y ?? -1, 0.5, accuracy: 1e-9)
+    XCTAssertEqual(sidecar.problemCodes, [])
+  }
+
+  func testPointerUnavailableFallsBackToEmbedded() throws {
+    var p = SourcePlan(targetKind: .display, targetId: 1, video: true, systemAudio: false, mic: false,
+                       fps: 30, pixelScale: 1, showsCursor: false, cursorMode: .separate)
+    let nilReading = RecordHelperCore.resolveCursor(&p, source: .screen, factory: { _, _ in
+      PointerProbes(pointer: FakePointerProbe(nil), geometry: FakeGeometryProbe(CGRect(x: 0, y: 0, width: 10, height: 10)), kind: FakeKindProbe(nil))
+    })
+    XCTAssertNil(nilReading.probes)
+    XCTAssertNil(nilReading.space)
+    XCTAssertEqual(nilReading.fallback, "pointerUnavailable")
+    XCTAssertEqual(p.cursorMode, .embedded)
+    XCTAssertTrue(p.showsCursor)
+
+    // Factory failure: the stream is configured with the cursor embedded (no track was written).
+    let box = FactoryBox(); scriptFrames(box, count: 30)
+    let h = try makeCore(box: box, pointerFactory: { _, _ in nil }); defer { try? FileManager.default.removeItem(at: h.dir) }
+    let r = call(h.core, h.lines, id: 1, "start", spec: spec(h.dir, extra: ["cursor": "separate"]))
+    XCTAssertEqual(r["state"] as? String, "recording", "\(r)")
+    XCTAssertEqual(r["cursor"] as? String, "embedded", "\(r)")
+    XCTAssertEqual(r["cursorFallback"] as? String, "pointerUnavailable", "\(r)")
+    XCTAssertEqual(box.plans[0].cursorMode, .embedded)
+    XCTAssertTrue(box.plans[0].showsCursor)
+    Thread.sleep(forTimeInterval: 0.3)
+    XCTAssertEqual(call(h.core, h.lines, id: 2, "stop")["state"] as? String, "done")
+    let rec = h.dir.appendingPathComponent("rec00001.rec")
+    let m = try readManifest(rec)
+    XCTAssertNil(try XCTUnwrap(m.tracks.first(where: { $0.kind == .video })).cursorInVideo)
+    XCTAssertNil(m.tracks.first(where: { $0.kind == .pointer }))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: rec.appendingPathComponent("pointer.json").path))
+
+    // Geometry unavailable: same fallback before the stream is configured.
+    let box2 = FactoryBox(); scriptFrames(box2, count: 30)
+    let pointer = FakePointerProbe(PointerReading(x: 160, y: 90, leftDown: false, leftDownAgeSec: nil))
+    let geometry = FakeGeometryProbe(nil)
+    let kind = FakeKindProbe(nil)
+    let h2 = try makeCore(box: box2, pointerFactory: { _, _ in PointerProbes(pointer: pointer, geometry: geometry, kind: kind) })
+    defer { try? FileManager.default.removeItem(at: h2.dir) }
+    let r2 = call(h2.core, h2.lines, id: 1, "start", spec: spec(h2.dir, id: "rec00002", extra: ["cursor": "both"]))
+    XCTAssertEqual(r2["state"] as? String, "recording", "\(r2)")
+    XCTAssertEqual(r2["cursor"] as? String, "embedded", "\(r2)")
+    XCTAssertEqual(r2["cursorFallback"] as? String, "pointerUnavailable", "\(r2)")
+    XCTAssertEqual(box2.plans[0].cursorMode, .embedded)
+    XCTAssertTrue(box2.plans[0].showsCursor)
+    XCTAssertEqual(call(h2.core, h2.lines, id: 2, "stop")["state"] as? String, "done")
+  }
+
+  func testEmbeddedDefaultIsUnchanged() throws {
+    let box = FactoryBox(); scriptFrames(box, count: 30)
+    let h = try makeCore(box: box, pointerFactory: { _, _ in
+      XCTFail("embedded must not touch the pointer probes")
+      return nil
+    }); defer { try? FileManager.default.removeItem(at: h.dir) }
+    let r = call(h.core, h.lines, id: 1, "start", spec: spec(h.dir))
+    XCTAssertEqual(r["state"] as? String, "recording", "\(r)")
+    XCTAssertEqual(r["cursor"] as? String, "embedded", "\(r)")
+    XCTAssertNil(r["cursorFallback"])
+    XCTAssertEqual(box.plans[0].cursorMode, .embedded)
+    XCTAssertTrue(box.plans[0].showsCursor)
+    Thread.sleep(forTimeInterval: 0.3)
+    XCTAssertEqual(call(h.core, h.lines, id: 2, "stop")["state"] as? String, "done")
+
+    let rec = h.dir.appendingPathComponent("rec00001.rec")
+    let m = try readManifest(rec)
+    XCTAssertNil(try XCTUnwrap(m.tracks.first(where: { $0.kind == .video })).cursorInVideo)
+    XCTAssertNil(m.tracks.first(where: { $0.kind == .pointer }))
+    let names = try FileManager.default.contentsOfDirectory(atPath: rec.path).sorted()
+    XCTAssertEqual(names, ["manifest.json", "video.mp4"])
+    let raw = try String(contentsOf: rec.appendingPathComponent("manifest.json"), encoding: .utf8)
+    XCTAssertFalse(raw.contains("cursorInVideo"), "embedded recordings keep today's manifest")
+  }
+}

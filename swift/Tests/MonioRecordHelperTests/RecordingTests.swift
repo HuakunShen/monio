@@ -173,4 +173,39 @@ final class RecordingTests: XCTestCase {
     XCTAssertEqual(h.event(state: "done", timeout: 8)?["reason"] as? String, "maxBytes")
     h.closeStdin(); XCTAssertEqual(h.waitExit(), 0)
   }
+
+  func testSyntheticSeparateCursorRecordingHasPointerTrackAndClicks() throws {
+    let d = try makeRecDir(); defer { try? FileManager.default.removeItem(at: d) }
+    let h = try HelperProc(dir: d)
+    defer { h.closeStdin(); XCTAssertEqual(h.waitExit(), 0) }
+    let st = h.call("start", startSpec(d, extra: ["cursor": "separate", "pointerHz": 60]))
+    XCTAssertEqual(st["state"] as? String, "recording", "\(st)")
+    XCTAssertEqual(st["cursor"] as? String, "separate", "\(st)")
+    XCTAssertNil(st["cursorFallback"])
+    Thread.sleep(forTimeInterval: 0.8)
+    let r = h.call("stop")
+    XCTAssertEqual(r["state"] as? String, "done", "\(r)")
+
+    let rec = d.appendingPathComponent("aaaa1111.rec")
+    let m = try manifest(rec)
+    let video = try XCTUnwrap(m.tracks.first(where: { $0.kind == .video }))
+    XCTAssertEqual(video.cursorInVideo, false)
+    let pt = try XCTUnwrap(m.tracks.first(where: { $0.kind == .pointer }))
+    XCTAssertEqual(pt.coordinateSpace, "captureNormalized")
+    XCTAssertEqual(pt.includeClicks, true)
+    XCTAssertEqual(pt.includeKeys, false)
+    let sidecar = try PointerTrackCodec.decode(Data(contentsOf: rec.appendingPathComponent("pointer.json")))
+    XCTAssertEqual(sidecar.coordinateSpace, "captureNormalized")
+    XCTAssertEqual(sidecar.space, PointerSpace(kind: "synthetic", widthPt: 320, heightPt: 180))
+    XCTAssertEqual(sidecar.sampleHz, 60)
+    XCTAssertFalse(sidecar.includeKeys)
+    XCTAssertGreaterThan(sidecar.samples.count, 0)
+    XCTAssertTrue(sidecar.samples.allSatisfy { $0.x >= 0 && $0.x <= 1 && $0.y >= 0 && $0.y <= 1 })
+    XCTAssertTrue(sidecar.samples.allSatisfy { $0.kind == nil }, "synthetic cursor kind is nil")
+    let clicks = try XCTUnwrap(sidecar.clicks)
+    XCTAssertGreaterThanOrEqual(clicks.count, 1, "the synthetic probe clicks every 2 s, first at 0.5 s after its first read")
+    XCTAssertEqual(clicks[0].button, "left")
+    XCTAssertTrue(clicks[0].x >= 0 && clicks[0].x <= 1 && clicks[0].y >= 0 && clicks[0].y <= 1)
+    XCTAssertEqual(sidecar.problemCodes, [])
+  }
 }

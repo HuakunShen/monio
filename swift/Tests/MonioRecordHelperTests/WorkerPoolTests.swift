@@ -6,6 +6,7 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 import Foundation
+import MonioRecordManifest
 import XCTest
 
 @testable import MonioRecordHelper
@@ -156,6 +157,59 @@ final class WorkerPoolTests: XCTestCase {
     let s2 = try rpc(["id": 8, "cmd": "stop", "recordingId": "jobB"])
     XCTAssertEqual(s1["state"] as? String, "done")
     XCTAssertEqual(s2["state"] as? String, "done")
+    worker.shutdown(reason: "requested")
+  }
+
+  func testWorkerJobSeparateCursorWritesPointerTrack() throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("mw3-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let outLock = NSLock()
+    var replies: [[String: Any]] = []
+    let worker = RecordWorkerCore(defaultSource: .synthetic, launchDir: tmp.path, maxConcurrent: 1) { d in
+      if let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+        outLock.lock(); replies.append(o); outLock.unlock()
+      }
+    }
+
+    func rpc(_ obj: [String: Any], waitTimeout: TimeInterval = 5) throws -> [String: Any] {
+      let id = obj["id"] as! Int
+      worker.handle(line: try JSONSerialization.data(withJSONObject: obj))
+      let deadline = Date().addingTimeInterval(waitTimeout)
+      while Date() < deadline {
+        outLock.lock()
+        let found = replies.first(where: { ($0["id"] as? Int) == id })
+        outLock.unlock()
+        if let found { return found }
+        Thread.sleep(forTimeInterval: 0.01)
+      }
+      throw NSError(domain: "WorkerPoolTests", code: 1)
+    }
+
+    let r = try rpc(["id": 1, "cmd": "start", "recordingId": "jobP",
+                     "spec": ["recordingId": "jobP", "dir": tmp.path, "video": true, "cursor": "separate", "pointerHz": 60]])
+    XCTAssertEqual(r["state"] as? String, "recording", "\(r)")
+    XCTAssertEqual(r["cursor"] as? String, "separate", "\(r)")
+    XCTAssertNil(r["cursorFallback"])
+    Thread.sleep(forTimeInterval: 0.8)
+    let s = try rpc(["id": 2, "cmd": "stop", "recordingId": "jobP"])
+    XCTAssertEqual(s["state"] as? String, "done", "\(s)")
+
+    let rec = tmp.appendingPathComponent("jobP.rec")
+    let manifest = try ManifestCodec.decode(Data(contentsOf: rec.appendingPathComponent("manifest.json")))
+    let video = try XCTUnwrap(manifest.tracks.first(where: { $0.kind == .video }))
+    XCTAssertEqual(video.cursorInVideo, false)
+    let pt = try XCTUnwrap(manifest.tracks.first(where: { $0.kind == .pointer }))
+    XCTAssertEqual(pt.coordinateSpace, "captureNormalized")
+    XCTAssertEqual(pt.includeClicks, true)
+    XCTAssertEqual(pt.includeKeys, false)
+    let sidecar = try PointerTrackCodec.decode(Data(contentsOf: rec.appendingPathComponent("pointer.json")))
+    XCTAssertEqual(sidecar.space, PointerSpace(kind: "synthetic", widthPt: 320, heightPt: 180))
+    XCTAssertEqual(sidecar.sampleHz, 60)
+    XCTAssertGreaterThan(sidecar.samples.count, 0)
+    XCTAssertGreaterThanOrEqual(sidecar.clicks?.count ?? 0, 1)
+    XCTAssertEqual(sidecar.problemCodes, [])
     worker.shutdown(reason: "requested")
   }
 }

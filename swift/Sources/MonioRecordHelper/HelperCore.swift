@@ -127,14 +127,18 @@ final class RecordHelperCore: @unchecked Sendable {
   private var stopSource: (() -> Void)?
   private let probe: PermissionProbe
   private let factory: SourceFactory
+  private let pointerFactory: PointerProbeFactory
+  private var pointerSampler: PointerSampler?
   private var limitTimer: DispatchSourceTimer?
   private var outcome: [String: Any]?
   private var maxDurationNs: UInt64 = 0, maxBytes: UInt64 = 0
   private var startedNs: UInt64 = 0, pausedTotalNs: UInt64 = 0, pausedAtNs: UInt64?
 
   init(source: HelperSource, launchDir: String?, probe: PermissionProbe = SystemPermissionProbe(), factory: @escaping SourceFactory = defaultSourceFactory,
+       pointerFactory: @escaping PointerProbeFactory = defaultPointerProbeFactory,
        send: @escaping @Sendable (Data) -> Void) {
     self.source = source; self.launchDir = launchDir; self.send = send; self.probe = probe; self.factory = factory
+    self.pointerFactory = pointerFactory
   }
 
   // MARK: output
@@ -183,14 +187,22 @@ final class RecordHelperCore: @unchecked Sendable {
     guard let rid = spec["recordingId"] as? String, let dir = spec["dir"] as? String else { throw HelperError(code: "badRequest", msg: "spec needs recordingId and dir") }
     let video = spec["video"] as? Bool ?? true, system = spec["systemAudio"] as? Bool ?? false, mic = spec["mic"] as? Bool ?? false
     guard video || system || mic else { throw HelperError(code: "badRequest", msg: "nothing to record") }
-    let plan = try Self.parsePlan(spec, source: source, video: video, system: system, mic: mic)
+    var plan = try Self.parsePlan(spec, source: source, video: video, system: system, mic: mic)
     // Real sources: the permission state is read first; a missing grant refuses the start before anything exists.
     if source != .synthetic { try PermissionGate.check(plan, probe: probe) }
     let dirURL = try PathCheck.validate(dir: dir, launchDir: launchDir, id: rid)
+    let cursor = Self.resolveCursor(&plan, source: source, factory: pointerFactory)
     let synthetic = source == .synthetic
+    var pointerOptions: PointerTrackOptions? = nil
+    if plan.wantsPointerTrack, let space = cursor.space {
+      pointerOptions = PointerTrackOptions(coordinateSpace: PointerTrackSidecar.normalizedSpace, includeClicks: true, includeKeys: false,
+                                           space: space, sampleHz: Double(plan.pointerHz))
+    }
     let opts = RecordOptions(video: video, fps: synthetic ? SyntheticSource.fps : plan.fps,
                              systemAudioSampleRate: system ? (synthetic ? SyntheticSource.rate : SampleIngest.audioRate) : nil,
-                             micSampleRate: mic ? (synthetic ? SyntheticSource.rate : SampleIngest.audioRate) : nil)
+                             micSampleRate: mic ? (synthetic ? SyntheticSource.rate : SampleIngest.audioRate) : nil,
+                             pointerTrack: pointerOptions,
+                             cursorInVideo: plan.wantsPointerTrack ? plan.showsCursor : nil)
     let s = RecordSession(directory: dirURL, recordingId: rid, options: opts)
     s.onEvent = { [weak self] e in
       guard let self, e.state != .done, e.state != .failed else { return }
@@ -227,8 +239,34 @@ final class RecordHelperCore: @unchecked Sendable {
       _ = finalize(reason: "sourceFailed", requireStarted: false)
       throw HelperError(code: "sourceFailed", msg: "no first sample within \(synthetic ? 3 : 5) s")
     }
+    if plan.wantsPointerTrack, let probes = cursor.probes {
+      let sampler = PointerSampler(session: s, probes: probes, hz: plan.pointerHz)
+      lock.lock(); pointerSampler = sampler; lock.unlock()
+      sampler.start()
+    }
     armLimits()
-    reply(id, ["ok": true, "state": s.state.rawValue])
+    var replyObj: [String: Any] = ["ok": true, "state": s.state.rawValue, "cursor": plan.cursorMode.rawValue]
+    if let fb = cursor.fallback { replyObj["cursorFallback"] = fb }
+    reply(id, replyObj)
+  }
+
+  /// Decides the effective cursor mode. Falls back to `.embedded` (`showsCursor = true`) when the pointer or the target
+  /// rect cannot be read once. Never throws: a recording must not fail because of the pointer.
+  static func resolveCursor(_ plan: inout SourcePlan, source: HelperSource, factory: PointerProbeFactory)
+    -> (probes: PointerProbes?, space: PointerSpace?, fallback: String?) {
+    guard plan.wantsPointerTrack else { return (nil, nil, nil) }
+    func fallback() -> (probes: PointerProbes?, space: PointerSpace?, fallback: String?) {
+      plan.cursorMode = .embedded
+      plan.showsCursor = true
+      return (nil, nil, "pointerUnavailable")
+    }
+    guard let probes = factory(plan, source) else { return fallback() }
+    guard let reading = probes.pointer.read(), reading.x.isFinite, reading.y.isFinite else { return fallback() }
+    guard let rect = probes.geometry.rect(), rect.width > 0, rect.height > 0,
+          rect.width.isFinite, rect.height.isFinite else { return fallback() }
+    let kind = source == .synthetic ? "synthetic" : (plan.targetKind?.rawValue ?? "display")
+    let space = PointerSpace(kind: kind, widthPt: Double(rect.width), heightPt: Double(rect.height))
+    return (probes, space, nil)
   }
 
   /// Parses and validates the part of the spec that names the source. Touches no capture API.
@@ -238,6 +276,18 @@ final class RecordHelperCore: @unchecked Sendable {
     var scale = (spec["pixelScale"] as? NSNumber)?.doubleValue ?? 1.0
     guard scale.isFinite, scale > 0 else { throw bad("pixelScale must be a positive number") }
     scale = min(4, max(0.25, scale))
+    var cursorMode: CursorMode = .embedded
+    if let rawCursor = spec["cursor"] {
+      guard let s = rawCursor as? String, let mode = CursorMode(rawValue: s) else {
+        throw bad("cursor must be embedded, separate, or both")
+      }
+      guard spec["showsCursor"] == nil else { throw bad("cursor and showsCursor cannot both be set") }
+      cursorMode = mode
+    }
+    let showsCursor = cursorMode == .separate ? false : (spec["showsCursor"] as? Bool ?? true)
+    if cursorMode != .embedded, !video { throw bad("cursor \(cursorMode.rawValue) requires video") }
+    var pointerHz = 120
+    if let rawHz = spec["pointerHz"] as? NSNumber { pointerHz = min(125, max(30, rawHz.intValue)) }
     var excludedWindowIDs: [UInt32] = []
     if let rawEx = spec["excludedWindowIds"] {
       guard let arr = rawEx as? [Int] else { throw bad("excludedWindowIds must be an array of integers") }
@@ -254,7 +304,7 @@ final class RecordHelperCore: @unchecked Sendable {
       annotationMode = s
     }
     var plan = SourcePlan(targetKind: nil, targetId: nil, video: video, systemAudio: system, mic: mic, fps: fps, pixelScale: scale,
-                          showsCursor: spec["showsCursor"] as? Bool ?? true,
+                          showsCursor: showsCursor, cursorMode: cursorMode, pointerHz: pointerHz,
                           excludedWindowIDs: excludedWindowIDs, annotationMode: annotationMode)
     guard source != .synthetic, plan.needsScreenRecording else { return plan }   // microphone-only needs no target
     guard let t = spec["target"] as? [String: Any], let k = t["kind"] as? String, let kind = SourcePlan.TargetKind(rawValue: k) else {
@@ -327,9 +377,11 @@ final class RecordHelperCore: @unchecked Sendable {
       return requireStarted ? ["error": "wrongState", "msg": "nothing was started"] : nil
     }
     let stopper = stopSource; stopSource = nil; let lt = limitTimer; limitTimer = nil
+    let sampler = pointerSampler; pointerSampler = nil
     lock.unlock()
     lt?.cancel()
     stopper?()
+    sampler?.stop()
     let r = s.stop(reason: reason)
     var o: [String: Any] = ["ok": true]
     if r.state == .done, let rec = r.recURL {

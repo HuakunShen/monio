@@ -264,6 +264,87 @@ final class SessionTests: XCTestCase {
     XCTAssertNotNil(micTrack.lastHostNs)
     XCTAssertGreaterThan(micTrack.lastHostFrame ?? 0, 0)
   }
+
+  func testPointerTrackExtendsDurationPastLastVideoFrame() throws {
+    let opts = RecordOptions(pointerTrack: PointerTrackOptions(coordinateSpace: PointerTrackSidecar.normalizedSpace))
+    let (s, now) = make(options: opts)
+    try s.start()
+    let t0 = now.value
+    drive(s, now: now, seconds: 0.1)   // 3 frames in 0.1 s
+    XCTAssertEqual(s.pointerSampleCount, 0)
+    // With a hidden cursor the pointer keeps moving after the last frame; the take is as long as the track.
+    XCTAssertTrue(s.appendPointer(x: 0.1, y: 0.2, event: .move, hostNs: t0 + 3_000_000_000))
+    XCTAssertTrue(s.appendPointer(x: 0.2, y: 0.3, event: .move, hostNs: t0 + 4_000_000_000))
+    let r = s.stop()
+    XCTAssertEqual(r.state, .done)
+    let m = try XCTUnwrap(r.manifest)
+    XCTAssertEqual(m.durationSec, 4.0, accuracy: 0.001)
+    XCTAssertEqual(m.segments.count, 1)
+    XCTAssertEqual(m.segments[0].mediaStartSec, 0)
+    XCTAssertEqual(m.segments[0].mediaEndSec, 4.0, accuracy: 0.001)
+    XCTAssertEqual(m.durationSec, m.segments[0].mediaEndSec, accuracy: 1e-9)
+    XCTAssertEqual(m.tracks.first(where: { $0.kind == .video })?.framesWritten, 3)
+  }
+
+  func testVideoTrackCarriesCursorInVideo() throws {
+    let (s, now) = make(options: RecordOptions(systemAudioSampleRate: 48_000, cursorInVideo: false))
+    try s.start()
+    drive(s, now: now, seconds: 0.3, system: 48_000)
+    let r = s.stop()
+    XCTAssertEqual(r.state, .done)
+    let rec = try XCTUnwrap(r.recURL)
+    let decoded = try ManifestCodec.decode(Data(contentsOf: rec.appendingPathComponent("manifest.json")))
+    let video = try XCTUnwrap(decoded.tracks.first(where: { $0.kind == .video }))
+    XCTAssertEqual(video.cursorInVideo, false)
+    XCTAssertNil(decoded.tracks.first(where: { $0.kind == .pointer })?.cursorInVideo)
+
+    // Default: the key is absent on the wire and decodes as nil (readers treat missing as true).
+    let (s2, now2) = make(id: "rec2")
+    try s2.start()
+    drive(s2, now: now2, seconds: 0.3)
+    let r2 = s2.stop()
+    XCTAssertEqual(r2.state, .done)
+    XCTAssertNil(try XCTUnwrap(r2.manifest).tracks[0].cursorInVideo)
+    let raw = try String(contentsOf: try XCTUnwrap(r2.recURL).appendingPathComponent("manifest.json"), encoding: .utf8)
+    XCTAssertFalse(raw.contains("cursorInVideo"), "embedded recordings keep today's manifest")
+  }
+
+  func testPointerClickBeforeFirstFrameOrWhilePausedIsDropped() throws {
+    let space = PointerSpace(kind: "synthetic", widthPt: 320, heightPt: 180)
+    let opts = RecordOptions(pointerTrack: PointerTrackOptions(coordinateSpace: PointerTrackSidecar.normalizedSpace,
+                                                               space: space, sampleHz: 120))
+    let (s, now) = make(options: opts)
+    try s.start()
+    // Before the first frame there is no timeline yet.
+    XCTAssertFalse(s.appendPointerClick(x: 0.5, y: 0.5, hostNs: now.value))
+    XCTAssertEqual(s.pointerClickCount, 0)
+    let t0 = now.value
+    drive(s, now: now, seconds: 0.2)
+    XCTAssertTrue(s.appendPointer(x: 0.5, y: 0.5, event: .move, visible: nil, kind: "iBeam"))
+    XCTAssertTrue(s.appendPointerClick(x: 0.25, y: 0.5, hostNs: t0 + 300_000_000))
+    XCTAssertEqual(s.pointerClickCount, 1)
+
+    s.pause()
+    XCTAssertFalse(s.appendPointerClick(x: 0.25, y: 0.5, hostNs: now.value), "a click while paused is dropped")
+    now.advance(sec: 0.5)
+    s.resume()
+    XCTAssertTrue(s.appendPointerClick(x: 0.25, y: 0.5, hostNs: now.value))
+    XCTAssertEqual(s.pointerClickCount, 2)
+
+    let r = s.stop()
+    XCTAssertEqual(r.state, .done)
+    let sidecar = try PointerTrackCodec.decode(Data(contentsOf: try XCTUnwrap(r.recURL).appendingPathComponent("pointer.json")))
+    XCTAssertEqual(sidecar.space, space)
+    XCTAssertEqual(sidecar.sampleHz, 120)
+    XCTAssertEqual(sidecar.samples.first?.kind, "iBeam")
+    let clickNs = (sidecar.clicks ?? []).compactMap { UInt64($0.tNs) }
+    XCTAssertEqual(sidecar.clicks?.count, 2)
+    XCTAssertEqual(clickNs.count, 2)
+    XCTAssertEqual(Double(clickNs[0]) / 1e9, 0.2, accuracy: 1e-6, "the click after the resume maps to 0.2 s of media time")
+    XCTAssertEqual(clickNs[1], 300_000_000)
+    XCTAssertEqual(sidecar.clicks?.map(\.x), [0.25, 0.25])
+    XCTAssertEqual(sidecar.clicks?.map(\.button), ["left", "left"])
+  }
 }
 
 final class WriterFailureTests: XCTestCase {
