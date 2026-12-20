@@ -14,11 +14,14 @@
 //! same names) are compiled in only when those features are on, are off until named, and forward only to the host's
 //! `record.start|stop|state` and `trajectory.start|stop|state` RPCs. They never call `record.release`, `record.discard`,
 //! `trajectory.export` or `trajectory.discard`, and take no path: the embedder owns the files. A host refusal comes back as a
-//! tool error with the host's `code` and `reason`, never its message text. The session only asks for the capabilities of
+//! typed JSON tool error (`tool`, `code`, `reason`, `message`, `retryable`, `nextAction`, `details`) while keeping the
+//! healthy session, lease, grants, and un-expired target refs alive; only transport/protocol failures, `hostRestarted`,
+//! and fatal session-stop/expiry errors clear the cached client. The session only asks for the capabilities of
 //! the selected tools; whatever the host refuses stays refused. The HTTP transport binds 127.0.0.1, requires a random
 //! bearer token (printed once on stderr), rejects any request that carries an `Origin` header (the SDK's origin
 //! validation with an empty allow-list) or a non-loopback `Host`, and caps the body at 1 MiB.
 use crate::{Client, ClientError, host_restarted_error};
+use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_core::protocol::{TargetRef, b64};
 use monio_native_core::registry::GROUPS;
 use rmcp::{
@@ -105,7 +108,107 @@ fn err_result(e: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(e)])
 }
 
-/// Tool-error text of the `hostRestarted` refusal (code and reason only, like `typed_err`).
+/// True when a host RPC error means the session or host itself is gone and the cached client must be dropped.
+/// Ordinary rejections (`consentNeeded`, `notAuthorized`, `badRequest`, `busy`/`consentDialogActive`,
+/// `staleTarget`, `unsupported`, `notFound`, `conflict`, etc.) keep the session, lease, grants, and target refs.
+fn is_fatal_rpc(rpc: &RpcError) -> bool {
+    if rpc.code != ErrorCode::Stopped {
+        return false;
+    }
+    matches!(
+        rpc.reason.as_deref(),
+        None | Some("hostRestarted") | Some("sessionStopped") | Some("hostExit")
+    )
+}
+
+/// Structured MCP tool-error payload returned with `isError: true`.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolErrorPayload {
+    tool: &'static str,
+    code: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<serde_json::Value>,
+}
+
+/// Build the unified structured error string for a tool failure.
+/// Keeps `hostRestarted` as the exact minimal `{"code":"stopped","reason":"hostRestarted"}` shape.
+fn format_tool_err(tool: &'static str, e: ClientError) -> String {
+    if e.is_host_restarted() {
+        return restarted_text();
+    }
+    let payload = match e {
+        ClientError::Rpc(r) => ToolErrorPayload {
+            tool,
+            code: serde_json::json!(r.code),
+            reason: r.reason,
+            message: (!r.message.is_empty()).then_some(r.message),
+            retryable: r.retryable,
+            next_action: r.next_action,
+            details: Some(serde_json::json!({
+                "stage": r.stage,
+                "effect": r.effect,
+                "correlationId": r.correlation_id,
+            })),
+        },
+        ClientError::Io(io_err) => ToolErrorPayload {
+            tool,
+            code: serde_json::json!("internal"),
+            reason: Some("transport".to_string()),
+            message: Some(format!("io: {io_err}")),
+            retryable: false,
+            next_action: None,
+            details: Some(serde_json::json!({
+                "ioKind": format!("{:?}", io_err.kind()),
+            })),
+        },
+        ClientError::Protocol(msg) => ToolErrorPayload {
+            tool,
+            code: serde_json::json!("internal"),
+            reason: Some("protocol".to_string()),
+            message: (!msg.is_empty()).then_some(msg),
+            retryable: false,
+            next_action: None,
+            details: None,
+        },
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|_| {
+        serde_json::json!({"tool": tool, "code": "internal", "reason": "serialization", "retryable": false})
+            .to_string()
+    })
+}
+
+/// Local validation refusal using the same structured payload shape as host RPC errors.
+#[cfg(feature = "display")]
+fn local_err(
+    tool: &'static str,
+    code: ErrorCode,
+    reason: &'static str,
+    message: &'static str,
+) -> CallToolResult {
+    let payload = ToolErrorPayload {
+        tool,
+        code: serde_json::json!(code),
+        reason: Some(reason.to_string()),
+        message: Some(message.to_string()),
+        retryable: false,
+        next_action: None,
+        details: None,
+    };
+    err_result(serde_json::to_string(&payload).unwrap_or_else(|_| {
+        serde_json::json!({"tool": tool, "code": "internal", "reason": "serialization", "retryable": false})
+            .to_string()
+    }))
+}
+
+/// Tool-error text of the `hostRestarted` refusal (exact minimal code + reason shape).
 fn restarted_text() -> String {
     serde_json::json!({"code": "stopped", "reason": "hostRestarted"}).to_string()
 }
@@ -148,33 +251,10 @@ impl Inner {
         }
     }
 
-    fn with_client<T>(
-        &self,
-        f: impl FnOnce(&mut Client) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let mut g = self.client.lock().map_err(|_| "poisoned".to_string())?;
-        if g.is_none() {
-            let c = self.connect_bound().map_err(|e| {
-                if e.is_host_restarted() {
-                    restarted_text()
-                } else {
-                    e.to_string()
-                }
-            })?;
-            *g = Some(c);
-        }
-        let r = f(g.as_mut().unwrap());
-        if r.is_err() {
-            *g = None; // reconnect (and re-check grants) next time
-            if self.probe_restarted() {
-                return Err(restarted_text());
-            }
-        }
-        r
-    }
-
-    /// Record and trajectory calls. Only a broken connection is dropped: a refused call (an RPC error) keeps the
-    /// session, because closing the session ends the owner's recording or trajectory (host lifecycle rule).
+    /// Runs `f` on the single cached session/client. Ordinary host RPC rejections keep the session,
+    /// lease, grants, un-expired target refs, recordings, trajectories, and virtual cursor state intact.
+    /// Only broken connections (`Io` / `Protocol`), `hostRestarted`, and fatal session stop/expiry
+    /// (`ErrorCode::Stopped`) clear the cached client.
     fn with_session<T>(
         &self,
         f: impl FnOnce(&mut Client) -> Result<T, ClientError>,
@@ -187,8 +267,21 @@ impl Inner {
             *g = Some(self.connect_bound()?);
         }
         let r = f(g.as_mut().unwrap());
-        if matches!(r, Err(ClientError::Io(_) | ClientError::Protocol(_))) {
-            *g = None; // the connection is gone: reconnect next time (same host process only)
+        let drop_conn = match &r {
+            Err(ClientError::Io(_) | ClientError::Protocol(_)) => true,
+            Err(ClientError::Rpc(rpc)) => {
+                if rpc.code == ErrorCode::Stopped && rpc.reason.as_deref() == Some("hostRestarted")
+                {
+                    self.restarted.store(true, Ordering::SeqCst);
+                    true
+                } else {
+                    is_fatal_rpc(rpc)
+                }
+            }
+            Ok(_) => false,
+        };
+        if drop_conn {
+            *g = None; // the connection or session is gone: reconnect next time (same host process only)
             if self.probe_restarted() {
                 return Err(host_restarted_error("mcp"));
             }
@@ -265,32 +358,16 @@ impl Server {
         description = "Describe this monio host build: capability groups available or not compiled in, capabilities and served methods."
     )]
     async fn monio_describe(&self) -> Result<CallToolResult, ErrorData> {
-        let inner = self.inner.clone();
-        let r = tokio::task::spawn_blocking(move || {
-            inner.with_client(|c| c.describe().map_err(|e| e.to_string()))
-        })
-        .await
-        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(match r {
-            Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
-            Err(e) => err_result(e),
-        })
+        session_tool(self.inner.clone(), "monio_describe", |c| c.describe()).await
     }
 
     #[tool(description = "List the windows this monio host has approved for reading.")]
     async fn monio_list_targets(&self) -> Result<CallToolResult, ErrorData> {
-        let inner = self.inner.clone();
-        let r = tokio::task::spawn_blocking(move || {
-            inner.with_client(|c| c.targets().map_err(|e| e.to_string()))
+        session_tool(self.inner.clone(), "monio_list_targets", |c| {
+            let t = c.targets()?;
+            serde_json::to_value(t).map_err(|e| ClientError::Protocol(e.to_string()))
         })
         .await
-        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(match r {
-            Ok(t) => CallToolResult::success(vec![ContentBlock::text(
-                serde_json::to_string(&t).unwrap_or_default(),
-            )]),
-            Err(e) => err_result(e),
-        })
     }
 
     #[tool(
@@ -345,11 +422,11 @@ impl Server {
     ) -> Result<CallToolResult, ErrorData> {
         let inner = self.inner.clone();
         let r = tokio::task::spawn_blocking(move || {
-            inner.with_client(|c| {
+            inner.with_session(|c| {
                 let t = TargetRef(a.target);
-                c.pick(&t).map_err(|e| e.to_string())?;
-                let sub = c.subscribe(&t, 5).map_err(|e| e.to_string())?;
-                c.next_frame(&sub, 3000).map_err(|e| e.to_string())
+                c.pick(&t)?;
+                let sub = c.subscribe(&t, 5)?;
+                c.next_frame(&sub, 3000)
             })
         })
         .await
@@ -369,23 +446,9 @@ impl Server {
                     )),
                 ])
             }
-            Err(e) => err_result(e),
+            Err(e) => typed_err("monio_read_frame", e),
         })
     }
-}
-
-/// Run one blocking host call and return its JSON as text (or the host's refusal as a tool error).
-async fn json_tool(
-    inner: Arc<Inner>,
-    f: impl FnOnce(&mut Client) -> Result<serde_json::Value, String> + Send + 'static,
-) -> Result<CallToolResult, ErrorData> {
-    let r = tokio::task::spawn_blocking(move || inner.with_client(f))
-        .await
-        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-    Ok(match r {
-        Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
-        Err(e) => err_result(e),
-    })
 }
 
 #[cfg(feature = "window")]
@@ -434,9 +497,8 @@ impl Server {
         description = "List desktop windows: app, pid, window id, on-screen flag and frame. A window that is also a capture target carries a `target` id; titles appear only for windows approved for this session."
     )]
     async fn monio_list_windows(&self) -> Result<CallToolResult, ErrorData> {
-        json_tool(self.inner.clone(), |c| {
+        session_tool(self.inner.clone(), "monio_list_windows", |c| {
             c.call("window.list", serde_json::json!({}))
-                .map_err(|e| e.to_string())
         })
         .await
     }
@@ -448,10 +510,10 @@ impl Server {
         &self,
         Parameters(a): Parameters<ManageWindowArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        json_tool(self.inner.clone(), move |c| {
+        session_tool(self.inner.clone(), "monio_manage_window", move |c| {
             let mut p = serde_json::json!({ "op": a.op });
             if let Some(t) = a.target {
-                c.pick(&TargetRef(t.clone())).map_err(|e| e.to_string())?;
+                c.pick(&TargetRef(t.clone()))?;
                 p["target"] = t.into();
             }
             if let Some(wid) = a.window_id {
@@ -472,7 +534,7 @@ impl Server {
             if let Some(force) = a.force {
                 p["force"] = force.into();
             }
-            c.call("window.manage", p).map_err(|e| e.to_string())
+            c.call("window.manage", p)
         })
         .await
     }
@@ -501,9 +563,9 @@ impl Server {
         &self,
         Parameters(a): Parameters<WindowStateArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        json_tool(self.inner.clone(), move |c| {
+        session_tool(self.inner.clone(), "monio_get_window_state", move |c| {
             let t = TargetRef(a.target);
-            c.pick(&t).map_err(|e| e.to_string())?;
+            c.pick(&t)?;
             let mut p = serde_json::json!({"target": t.0});
             if let Some(d) = a.max_depth {
                 p["maxDepth"] = d.into();
@@ -511,7 +573,7 @@ impl Server {
             if let Some(n) = a.max_elements {
                 p["maxElements"] = n.into();
             }
-            c.call("ui.snapshot", p).map_err(|e| e.to_string())
+            c.call("ui.snapshot", p)
         })
         .await
     }
@@ -746,17 +808,13 @@ impl Server {
     }
 }
 
-/// A host refusal of a record or trajectory tool: `{tool, code, reason}` from the typed RPC error (wire strings, e.g.
-/// `notAuthorized` + `notGranted`). A transport failure has no host code and is reported as `internal` + `transport`.
-fn typed_err(tool: &str, e: ClientError) -> CallToolResult {
-    let (code, reason) = match e {
-        ClientError::Rpc(r) => (serde_json::json!(r.code), r.reason),
-        _ => (serde_json::json!("internal"), Some("transport".to_string())),
-    };
-    err_result(serde_json::json!({"tool": tool, "code": code, "reason": reason}).to_string())
+/// A structured refusal of any MCP tool: `ToolErrorPayload` from the typed `ClientError`
+/// (with `hostRestarted` kept as the exact minimal `{"code":"stopped","reason":"hostRestarted"}`).
+fn typed_err(tool: &'static str, e: ClientError) -> CallToolResult {
+    err_result(format_tool_err(tool, e))
 }
 
-/// One record or trajectory call on the session: the host's JSON as text, or a typed refusal (see `typed_err`).
+/// One JSON-returning call on the cached session: the host's JSON as text, or a typed refusal (see `typed_err`).
 async fn session_tool(
     inner: Arc<Inner>,
     tool: &'static str,
@@ -769,16 +827,6 @@ async fn session_tool(
         Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
         Err(e) => typed_err(tool, e),
     })
-}
-
-/// A refusal of a display tool as the typed JSON text every group tool uses (code and reason, never the message).
-#[cfg(feature = "display")]
-fn display_err(tool: &str, e: ClientError) -> String {
-    let (code, reason) = match e {
-        ClientError::Rpc(r) => (serde_json::json!(r.code), r.reason),
-        _ => (serde_json::json!("internal"), Some("transport".to_string())),
-    };
-    serde_json::json!({"tool": tool, "code": code, "reason": reason}).to_string()
 }
 
 /// Arguments of `monio_screenshot_display`. Closed set. `region` is in display-local PIXELS, top-left origin.
@@ -846,19 +894,10 @@ impl Server {
         description = "List the displays: id, primary flag, frame in global points, pixel size, scale and whether this session approved the display. Region coordinates of monio_screenshot_display are pixels of these displays, top-left origin."
     )]
     async fn monio_list_displays(&self) -> Result<CallToolResult, ErrorData> {
-        let inner = self.inner.clone();
-        let r = tokio::task::spawn_blocking(move || {
-            inner.with_client(|c| {
-                c.call("display.list", serde_json::json!({}))
-                    .map_err(|e| display_err("monio_list_displays", e))
-            })
+        session_tool(self.inner.clone(), "monio_list_displays", |c| {
+            c.call("display.list", serde_json::json!({}))
         })
         .await
-        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        Ok(match r {
-            Ok(v) => CallToolResult::success(vec![ContentBlock::text(v.to_string())]),
-            Err(e) => err_result(e),
-        })
     }
     #[tool(
         description = "One-shot screenshot of a whole display or a pixel region of it (group display, capability screen.display.read). The host asks its owner to approve the display; nothing is saved by the host. Returns an image. Refusals are tool errors with code and reason (e.g. consentNeeded/screenRecordingNotGranted, badRequest/regionOutsideDisplay, resourceLimit/maxBytesExceeded)."
@@ -869,13 +908,11 @@ impl Server {
     ) -> Result<CallToolResult, ErrorData> {
         let inner = self.inner.clone();
         let r = tokio::task::spawn_blocking(move || {
-            inner.with_client(|c| {
-                const T: &str = "monio_screenshot_display";
+            inner.with_session(|c| {
                 c.call(
                     "display.pick",
                     serde_json::json!({"displayId": a.display_id}),
-                )
-                .map_err(|e| display_err(T, e))?;
+                )?;
                 let mut p = serde_json::json!({"displayId": a.display_id});
                 if let Some(r) = a.region {
                     p["region"] = r;
@@ -886,7 +923,7 @@ impl Server {
                 if let Some(n) = a.max_bytes {
                     p["maxBytes"] = n.into();
                 }
-                c.call("display.capture", p).map_err(|e| display_err(T, e))
+                c.call("display.capture", p)
             })
         })
         .await
@@ -903,7 +940,7 @@ impl Server {
                     ContentBlock::text(v.to_string()),
                 ])
             }
-            Err(e) => err_result(e),
+            Err(e) => typed_err("monio_screenshot_display", e),
         })
     }
 
@@ -918,9 +955,11 @@ impl Server {
         let has_flat = a.x.is_some() || a.y.is_some() || a.w.is_some() || a.h.is_some();
         let region_val = match (a.region, a.x, a.y, a.w, a.h) {
             (Some(_), _, _, _, _) if has_flat => {
-                return Ok(err_result(
-                    serde_json::json!({"tool": T, "code": "badRequest", "reason": "badRegion"})
-                        .to_string(),
+                return Ok(local_err(
+                    T,
+                    ErrorCode::BadRequest,
+                    "badRegion",
+                    "provide either region {x,y,w,h} or flat x,y,w,h",
                 ));
             }
             (Some(r), None, None, None, None) => {
@@ -930,40 +969,38 @@ impl Server {
                 serde_json::json!({"x": x, "y": y, "w": w, "h": h})
             }
             _ => {
-                return Ok(err_result(
-                    serde_json::json!({"tool": T, "code": "badRequest", "reason": "badRegion"})
-                        .to_string(),
+                return Ok(local_err(
+                    T,
+                    ErrorCode::BadRequest,
+                    "badRegion",
+                    "provide either region {x,y,w,h} or flat x,y,w,h",
                 ));
             }
         };
         let inner = self.inner.clone();
         let r = tokio::task::spawn_blocking(move || {
-            inner.with_client(|c| {
+            inner.with_session(|c| {
+                let unknown_display = || {
+                    ClientError::Rpc(
+                        RpcError::new(ErrorCode::NotFound, "display.list", "no display available")
+                            .reason("unknownDisplay"),
+                    )
+                };
                 let display_id = match a.display_id {
                     Some(id) => id,
                     None => {
-                        let list = c
-                            .call("display.list", serde_json::json!({}))
-                            .map_err(|e| display_err(T, e))?;
-                        let displays = list["displays"].as_array().ok_or_else(|| {
-                            serde_json::json!({"tool": T, "code": "notFound", "reason": "unknownDisplay"}).to_string()
-                        })?;
+                        let list = c.call("display.list", serde_json::json!({}))?;
+                        let displays = list["displays"].as_array().ok_or_else(unknown_display)?;
                         let chosen = displays
                             .iter()
                             .find(|d| d["primary"].as_bool() == Some(true))
                             .or_else(|| displays.first())
                             .and_then(|d| d["displayId"].as_str())
-                            .ok_or_else(|| {
-                                serde_json::json!({"tool": T, "code": "notFound", "reason": "unknownDisplay"}).to_string()
-                            })?;
+                            .ok_or_else(unknown_display)?;
                         chosen.to_string()
                     }
                 };
-                c.call(
-                    "display.pick",
-                    serde_json::json!({"displayId": display_id}),
-                )
-                .map_err(|e| display_err(T, e))?;
+                c.call("display.pick", serde_json::json!({"displayId": display_id}))?;
                 let mut p = serde_json::json!({"displayId": display_id, "region": region_val});
                 if let Some(f) = a.format {
                     p["format"] = f.into();
@@ -971,7 +1008,7 @@ impl Server {
                 if let Some(n) = a.max_bytes {
                     p["maxBytes"] = n.into();
                 }
-                c.call("display.capture", p).map_err(|e| display_err(T, e))
+                c.call("display.capture", p)
             })
         })
         .await
@@ -988,7 +1025,7 @@ impl Server {
                     ContentBlock::text(v.to_string()),
                 ])
             }
-            Err(e) => err_result(e),
+            Err(e) => typed_err(T, e),
         })
     }
 }
@@ -1971,5 +2008,348 @@ mod tests {
             ["metadata.list", "target.select"]
         );
         assert!(caps_for(&["monio_read_frame"]).contains(&"screen.read"));
+    }
+
+    #[test]
+    fn format_tool_err_preserves_structured_fields_and_host_restarted_shape() {
+        let rpc = RpcError::new(
+            ErrorCode::Busy,
+            "input.act",
+            "consent dialog is currently open",
+        )
+        .reason("consentDialogActive")
+        .retryable()
+        .next("retryAfterDelay");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&format_tool_err("monio_click", ClientError::Rpc(rpc))).unwrap();
+        assert_eq!(parsed["tool"], "monio_click");
+        assert_eq!(parsed["code"], "busy");
+        assert_eq!(parsed["reason"], "consentDialogActive");
+        assert_eq!(parsed["message"], "consent dialog is currently open");
+        assert_eq!(parsed["retryable"], true);
+        assert_eq!(parsed["nextAction"], "retryAfterDelay");
+        assert_eq!(parsed["details"]["stage"], "input.act");
+        assert_eq!(parsed["details"]["effect"], "none");
+        assert!(parsed["details"]["correlationId"].is_string());
+
+        let io_err = ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "pipe closed",
+        ));
+        let parsed_io: serde_json::Value =
+            serde_json::from_str(&format_tool_err("monio_read_frame", io_err)).unwrap();
+        assert_eq!(parsed_io["tool"], "monio_read_frame");
+        assert_eq!(parsed_io["code"], "internal");
+        assert_eq!(parsed_io["reason"], "transport");
+        assert_eq!(parsed_io["retryable"], false);
+        assert_eq!(parsed_io["details"]["ioKind"], "BrokenPipe");
+
+        let proto_err = ClientError::Protocol("malformed frame".into());
+        let parsed_proto: serde_json::Value =
+            serde_json::from_str(&format_tool_err("monio_describe", proto_err)).unwrap();
+        assert_eq!(parsed_proto["tool"], "monio_describe");
+        assert_eq!(parsed_proto["code"], "internal");
+        assert_eq!(parsed_proto["reason"], "protocol");
+        assert_eq!(parsed_proto["message"], "malformed frame");
+        assert_eq!(parsed_proto["retryable"], false);
+
+        let restarted = host_restarted_error("mcp");
+        let parsed_restarted: serde_json::Value =
+            serde_json::from_str(&format_tool_err("monio_list_targets", restarted)).unwrap();
+        assert_eq!(
+            parsed_restarted,
+            serde_json::json!({"code": "stopped", "reason": "hostRestarted"})
+        );
+    }
+
+    #[test]
+    fn fatal_rpc_only_for_session_or_host_stop() {
+        for (code, reason) in [
+            (ErrorCode::ConsentNeeded, Some("screenRecordingNotGranted")),
+            (ErrorCode::NotAuthorized, Some("notGranted")),
+            (ErrorCode::BadRequest, Some("invalidArgument")),
+            (ErrorCode::Busy, Some("consentDialogActive")),
+            (ErrorCode::StaleTarget, Some("staleElementToken")),
+            (ErrorCode::Unsupported, Some("backendUnavailable")),
+            (ErrorCode::NotFound, Some("unknownTarget")),
+            (ErrorCode::Conflict, Some("wrongState")),
+            (ErrorCode::Stopped, Some("recordingStopped")),
+        ] {
+            let mut r = RpcError::new(code, "test.stage", "refused");
+            if let Some(rsn) = reason {
+                r = r.reason(rsn);
+            }
+            assert!(!is_fatal_rpc(&r), "{code:?}/{reason:?} must keep session");
+        }
+        for reason in [
+            None,
+            Some("hostRestarted"),
+            Some("sessionStopped"),
+            Some("hostExit"),
+        ] {
+            let mut r = RpcError::new(ErrorCode::Stopped, "test.stage", "stopped");
+            if let Some(rsn) = reason {
+                r = r.reason(rsn);
+            }
+            assert!(is_fatal_rpc(&r), "Stopped/{reason:?} must drop session");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_session_retains_connection_on_ordinary_rpcs_and_drops_on_fatal() {
+        use monio_native_core::protocol::{DATA_CONN_KEY_FEATURE, proof, random_hex};
+        use monio_native_core::wire;
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!(
+            "m665-mock-{}-{}",
+            std::process::id(),
+            random_hex(4)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sock = dir.join("host.sock");
+        let token = "0123456789abcdef0123456789abcdef";
+        let token_path = dir.join("host.token");
+        std::fs::write(&token_path, token).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let listener = UnixListener::bind(&sock).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let conns = Arc::new(AtomicUsize::new(0));
+        let conns_bg = conns.clone();
+        let mode = Arc::new(Mutex::new("ok"));
+        let mode_bg = mode.clone();
+        let server = std::thread::spawn(move || {
+            let host_id = "host-mock-1";
+            while let Ok((mut s, _)) = listener.accept() {
+                conns_bg.fetch_add(1, Ordering::SeqCst);
+                let mut sn = String::new();
+                while let Ok(Some(raw)) = wire::read_frame(&mut s) {
+                    let req: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                    let id = req["id"].clone();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let reply = match method {
+                        "host.challenge" => {
+                            sn = "srv-nonce".into();
+                            serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"serverNonce": sn}})
+                        }
+                        "host.hello" => {
+                            let cn = req["params"]["clientNonce"].as_str().unwrap_or("");
+                            let hp = proof(token, "host", &[cn, &sn, host_id]);
+                            serde_json::json!({
+                                "jsonrpc":"2.0",
+                                "id":id,
+                                "result":{
+                                    "major":0,"minor":3,
+                                    "hostEpoch":host_id,"hostId":host_id,
+                                    "hostProof":hp,
+                                    "features":[DATA_CONN_KEY_FEATURE],
+                                    "limits":{"maxFrameBytes":1024,"maxSubscriptionsPerSession":4,"maxInFlightReads":4},
+                                    "protocolVersion":"0.3",
+                                    "minClientVersion":"0.1"
+                                }
+                            })
+                        }
+                        "session.open" => serde_json::json!({
+                            "jsonrpc":"2.0","id":id,
+                            "result":{"session":"mock-s1","generation":1,"granted":[],"denied":[],"hostId":host_id}
+                        }),
+                        "mock.reject" => {
+                            let m = *mode_bg.lock().unwrap();
+                            let err = match m {
+                                "consent" => RpcError::new(
+                                    ErrorCode::ConsentNeeded,
+                                    "mock.reject",
+                                    "need consent",
+                                )
+                                .reason("consentRequired")
+                                .next("grant"),
+                                "auth" => RpcError::new(
+                                    ErrorCode::NotAuthorized,
+                                    "mock.reject",
+                                    "not granted",
+                                )
+                                .reason("notGranted"),
+                                "bad" => RpcError::new(
+                                    ErrorCode::BadRequest,
+                                    "mock.reject",
+                                    "invalid argument",
+                                )
+                                .reason("invalidArgument"),
+                                "dialog" => {
+                                    RpcError::new(ErrorCode::Busy, "mock.reject", "dialog active")
+                                        .reason("consentDialogActive")
+                                        .retryable()
+                                }
+                                "stale" => RpcError::new(
+                                    ErrorCode::StaleTarget,
+                                    "mock.reject",
+                                    "stale target",
+                                )
+                                .reason("staleElementToken"),
+                                "unsupported" => RpcError::new(
+                                    ErrorCode::Unsupported,
+                                    "mock.reject",
+                                    "unsupported op",
+                                )
+                                .reason("backendUnavailable"),
+                                "stopped" => RpcError::new(
+                                    ErrorCode::Stopped,
+                                    "mock.reject",
+                                    "session stopped",
+                                )
+                                .reason("sessionStopped"),
+                                "close" => {
+                                    break;
+                                }
+                                "garbage" => {
+                                    let _ = wire::write_frame(&mut s, b"{not json");
+                                    continue;
+                                }
+                                _ => {
+                                    let resp = serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"ok":true}});
+                                    let _ = wire::write_frame(
+                                        &mut s,
+                                        &serde_json::to_vec(&resp).unwrap(),
+                                    );
+                                    continue;
+                                }
+                            };
+                            serde_json::json!({"jsonrpc":"2.0","id":id,"error":err.to_json()})
+                        }
+                        _ => serde_json::json!({"jsonrpc":"2.0","id":id,"result":{"ok":true}}),
+                    };
+                    if wire::write_frame(&mut s, &serde_json::to_vec(&reply).unwrap()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let inner = Inner {
+            dir: dir.clone(),
+            client: Mutex::new(None),
+            caps: vec!["metadata.list", "target.select"],
+            bound_host: Mutex::new(None),
+            restarted: AtomicBool::new(false),
+        };
+
+        // Initial call opens one connection/session.
+        *mode.lock().unwrap() = "ok";
+        assert_eq!(
+            inner
+                .with_session(|c| c.call("mock.reject", serde_json::json!({})))
+                .unwrap()["ok"],
+            true
+        );
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+
+        // Every ordinary host RPC rejection keeps the SAME connection and session.
+        for (m, want_code, want_reason, want_retryable) in [
+            (
+                "consent",
+                ErrorCode::ConsentNeeded,
+                "consentRequired",
+                false,
+            ),
+            ("auth", ErrorCode::NotAuthorized, "notGranted", false),
+            ("bad", ErrorCode::BadRequest, "invalidArgument", false),
+            ("dialog", ErrorCode::Busy, "consentDialogActive", true),
+            ("stale", ErrorCode::StaleTarget, "staleElementToken", false),
+            (
+                "unsupported",
+                ErrorCode::Unsupported,
+                "backendUnavailable",
+                false,
+            ),
+        ] {
+            *mode.lock().unwrap() = m;
+            let err = inner
+                .with_session(|c| c.call("mock.reject", serde_json::json!({})))
+                .unwrap_err();
+            match err {
+                ClientError::Rpc(rpc) => {
+                    assert_eq!(rpc.code, want_code, "{m}");
+                    assert_eq!(rpc.reason.as_deref(), Some(want_reason), "{m}");
+                    assert_eq!(rpc.retryable, want_retryable, "{m}");
+                }
+                other => panic!("expected Rpc for {m}, got {other:?}"),
+            }
+            assert!(
+                inner.client.lock().unwrap().is_some(),
+                "{m} must retain cached client"
+            );
+            assert_eq!(conns.load(Ordering::SeqCst), 1, "{m} must not reconnect");
+        }
+
+        // Healthy call still uses the original connection.
+        *mode.lock().unwrap() = "ok";
+        assert_eq!(
+            inner
+                .with_session(|c| c.call("mock.reject", serde_json::json!({})))
+                .unwrap()["ok"],
+            true
+        );
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+
+        // Malformed wire response (Protocol error) clears the cached client.
+        *mode.lock().unwrap() = "garbage";
+        let err = inner
+            .with_session(|c| c.call("mock.reject", serde_json::json!({})))
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
+        assert!(inner.client.lock().unwrap().is_none());
+
+        // Host closing socket cleanly (EOF -> Protocol("host closed")) clears the cached client.
+        *mode.lock().unwrap() = "ok";
+        assert!(
+            inner
+                .with_session(|c| c.call("mock.reject", serde_json::json!({})))
+                .is_ok()
+        );
+        assert!(conns.load(Ordering::SeqCst) >= 2);
+        *mode.lock().unwrap() = "close";
+        let err = inner
+            .with_session(|c| c.call("mock.reject", serde_json::json!({})))
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Protocol(_) | ClientError::Io(_)),
+            "{err:?}"
+        );
+        assert!(inner.client.lock().unwrap().is_none());
+
+        // Fatal sessionStopped RPC clears the cached client.
+        *mode.lock().unwrap() = "ok";
+        assert!(
+            inner
+                .with_session(|c| c.call("mock.reject", serde_json::json!({})))
+                .is_ok()
+        );
+        *mode.lock().unwrap() = "stopped";
+        let err = inner
+            .with_session(|c| c.call("mock.reject", serde_json::json!({})))
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Rpc(ref r) if r.code == ErrorCode::Stopped && r.reason.as_deref() == Some("sessionStopped")),
+            "{err:?}"
+        );
+        assert!(inner.client.lock().unwrap().is_none());
+
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(server);
     }
 }
