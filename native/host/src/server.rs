@@ -3441,9 +3441,15 @@ impl crate::trajectory::TurnEnv for TrajEnv<'_> {
 }
 
 /// `input.act`: one background action in ONE window approved for this session. Order of checks: capability, stop,
-/// op, element token (stale/unknown) or target, window approval, live window, secure field, parameters, provider.
-/// The provider refuses (never prompts) without Accessibility; `allowForeground` is honoured only together with the
-/// capability `input.control.foreground`.
+/// op, element token (stale/unknown) or target, window approval, live window, secure field, parameters, cursor
+/// mode, provider. The provider refuses (never prompts) without Accessibility; `allowForeground` is honoured only
+/// together with the capability `input.control.foreground`.
+///
+/// `cursorMode` (optional): `background` (today's behaviour), `virtual` (the action stays in the background and its
+/// location is written into this session's virtual-pointer recording; refused `noVirtualRecording` without one) or
+/// `foreground` (needs `input.control.foreground`; the provider moves the real pointer along an eased path and
+/// checks the window is frontmost before each event). Absent: `virtual` while this session owns a live
+/// virtual-pointer recording, else `background`. Op `move` needs `virtual` or `foreground`.
 #[cfg(feature = "input-control")]
 fn input_act(
     sh: &Arc<Shared>,
@@ -3543,7 +3549,9 @@ fn input_act(
         value: text("value")?,
         foreground_allowed: p.get("allowForeground").and_then(Value::as_bool) == Some(true)
             && s.caps.contains("input.control.foreground"),
+        foreground: false,
     };
+    let mut a = a;
     if !matches!(a.button.as_str(), "left" | "right") || !(1..=2).contains(&a.count) {
         return Err(bad("button left|right, count 1|2"));
     }
@@ -3559,6 +3567,9 @@ fn input_act(
         {
             return Err(bad("key needs a key name"));
         }
+        "move" if a.element.is_none() && a.point.is_none() => {
+            return Err(bad("move needs elementToken or x,y"));
+        }
         _ => {}
     }
     let ip = sh.desktop.input.as_ref().ok_or_else(|| {
@@ -3569,6 +3580,36 @@ fn input_act(
         )
         .reason("backendUnavailable")
     })?;
+    let mode = cursor_mode(sh, &s, p, ip.as_ref())?;
+    match mode {
+        CursorMode::Foreground => a.foreground = true,
+        // Virtual: the action itself stays in the background, never the foreground fallback.
+        CursorMode::Virtual => a.foreground_allowed = false,
+        CursorMode::Background if op == "move" => {
+            return Err(RpcError::new(
+                ErrorCode::BadRequest,
+                "input.act",
+                "move needs cursorMode virtual or foreground",
+            )
+            .reason("moveNeedsCursorMode"));
+        }
+        CursorMode::Background => {}
+    }
+    // Where the action lands in global points, for a virtual-pointer recording (element centre, or the window's
+    // origin plus the window-relative point). Only pointer ops: never text or keys.
+    let frame = window_frame(sh, &d.id);
+    if op == "move"
+        && a.element.is_none()
+        && let (Some([x, y]), Some(f)) = (a.point, frame)
+        && !(x >= 0.0 && y >= 0.0 && x < f[2] && y < f[3])
+    {
+        return Err(monio_native_core::input::outside_window());
+    }
+    #[cfg(feature = "record")]
+    let virtual_action = (mode == CursorMode::Virtual
+        && matches!(op.as_str(), "click" | "drag" | "scroll" | "move"))
+    .then(|| virtual_action(&a, frame))
+    .flatten();
     // Last checks before dispatch: stop wins, and the window must still be the approved one.
     if !s.writable.load(Ordering::SeqCst) {
         return Err(stopped());
@@ -3611,12 +3652,159 @@ fn input_act(
             sh.cursor.auto_show_for_input(&s.id, &op, gx, gy, to_pt);
         }
     }
-    let del = ip.act(&a)?;
-    Ok(
-        json!({"op": op, "target": target.0, "elementToken": p.get("elementToken"),
-        "delivery": {"mode": del.mode, "effect": del.effect},
-        "provider": ip.name(), "simulated": ip.is_simulated()}),
-    )
+    // A virtual move reaches no app: nothing is dispatched, only the recording sees it.
+    let (dmode, deffect) = if mode == CursorMode::Virtual && op == "move" {
+        ("virtual".to_string(), "none".to_string())
+    } else {
+        let del = ip.act(&a)?;
+        (del.mode, del.effect)
+    };
+    let mut out = json!({"op": op, "target": target.0, "elementToken": p.get("elementToken"),
+        "delivery": {"mode": dmode, "effect": deffect},
+        "provider": ip.name(), "simulated": ip.is_simulated()});
+    if p.get("cursorMode").is_some() || mode != CursorMode::Background {
+        out["cursorMode"] = json!(mode.as_str());
+    }
+    // After the action succeeded: written only into recordings this session owns that show this window.
+    #[cfg(feature = "record")]
+    if mode == CursorMode::Virtual && matches!(op.as_str(), "click" | "drag" | "scroll" | "move") {
+        out["track"] = json!(match &virtual_action {
+            None => "noGeometry",
+            Some(va) => sh.record.virtual_pointer(&s.id, &d.id, va),
+        });
+    }
+    Ok(out)
+}
+
+/// `input.act` cursor mode (see `input_act`).
+#[cfg(feature = "input-control")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CursorMode {
+    Background,
+    Virtual,
+    Foreground,
+}
+
+#[cfg(feature = "input-control")]
+impl CursorMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Virtual => "virtual",
+            Self::Foreground => "foreground",
+        }
+    }
+}
+
+/// Resolves `cursorMode` for this call; refusals dispatch nothing.
+#[cfg(feature = "input-control")]
+fn cursor_mode(
+    sh: &Arc<Shared>,
+    s: &Session,
+    p: &Value,
+    ip: &dyn monio_native_core::input::InputProvider,
+) -> Result<CursorMode, RpcError> {
+    #[cfg(feature = "record")]
+    let owns_virtual = || sh.record.owns_virtual(&s.id);
+    #[cfg(not(feature = "record"))]
+    let owns_virtual = || {
+        let _ = (sh, &s.id);
+        false
+    };
+    match p.get("cursorMode") {
+        None | Some(Value::Null) => Ok(if owns_virtual() {
+            CursorMode::Virtual
+        } else {
+            CursorMode::Background
+        }),
+        Some(Value::String(m)) if m == "background" => Ok(CursorMode::Background),
+        Some(Value::String(m)) if m == "virtual" => {
+            if owns_virtual() {
+                Ok(CursorMode::Virtual)
+            } else {
+                Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "input.act",
+                    "cursorMode virtual needs a live recording of this session with pointer virtual",
+                )
+                .reason("noVirtualRecording")
+                .next("record.start"))
+            }
+        }
+        Some(Value::String(m)) if m == "foreground" => {
+            if !s.caps.contains("input.control.foreground") {
+                return Err(RpcError::new(
+                    ErrorCode::NotAuthorized,
+                    "input.act",
+                    "capability input.control.foreground was not granted to this session",
+                )
+                .reason("notGranted")
+                .next("session.open"));
+            }
+            if !ip.supports_foreground_mode() {
+                return Err(RpcError::new(
+                    ErrorCode::Unsupported,
+                    "input.act",
+                    "this input provider has no foreground mode",
+                )
+                .reason("foregroundModeUnsupported"));
+            }
+            Ok(CursorMode::Foreground)
+        }
+        _ => Err(RpcError::new(
+            ErrorCode::BadRequest,
+            "input.act",
+            "cursorMode must be background, virtual or foreground",
+        )
+        .reason("badParams")),
+    }
+}
+
+/// Global frame (x, y, w, h in points) of a native window, from the window provider; None without one.
+#[cfg(feature = "input-control")]
+fn window_frame(sh: &Arc<Shared>, id: &str) -> Option<[f64; 4]> {
+    #[cfg(feature = "window")]
+    if let Some(w) = &sh.desktop.windows
+        && let Ok(ws) = w.windows()
+    {
+        return ws.iter().find(|w| w.id == id).map(|w| w.frame);
+    }
+    let _ = (sh, id);
+    None
+}
+
+/// The location part of an action, in global points: element centre, or window origin plus the window-relative
+/// point (drag end likewise). None when the window frame is unknown for a pixel action.
+#[cfg(all(feature = "input-control", feature = "record"))]
+fn virtual_action(
+    a: &monio_native_core::input::Action,
+    frame: Option<[f64; 4]>,
+) -> Option<monio_native_core::record::VirtualPointerAction> {
+    let g = |[x, y]: [f64; 2]| frame.map(|f| [f[0] + x, f[1] + y]);
+    let at = match (&a.element, a.point) {
+        (Some(e), _) if e.element.frame[2] > 0.0 || e.element.frame[3] > 0.0 => {
+            let f = e.element.frame;
+            Some([f[0] + f[2] / 2.0, f[1] + f[3] / 2.0])
+        }
+        (_, Some(p)) => g(p),
+        _ => None,
+    }?;
+    let to = match a.to {
+        Some(q) => Some(g(q)?),
+        None => None,
+    };
+    Some(monio_native_core::record::VirtualPointerAction {
+        op: match a.op.as_str() {
+            "click" => "click",
+            "drag" => "drag",
+            "scroll" => "scroll",
+            _ => "move",
+        },
+        at,
+        to,
+        button: if a.button == "right" { "right" } else { "left" },
+        count: a.count.clamp(1, 2),
+    })
 }
 
 #[cfg(test)]

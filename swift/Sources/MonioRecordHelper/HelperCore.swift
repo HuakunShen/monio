@@ -9,6 +9,8 @@
 //        "mic":false,"maxDurationS":600,"maxBytes":N}}   <- {"id":1,"ok":true,"state":"recording"}
 //   -> {"id":2,"cmd":"pause"|"resume"|"state"}            <- {"id":2,"ok":true,"state":"paused"|...}
 //   -> {"id":3,"cmd":"stop"}   <- {"id":3,"ok":true,"state":"done"|"failed","reason":..,"durationMs":..,"dir":..}
+//   -> {"id":4,"cmd":"pointer","op":"move|click|drag|scroll","x":gx,"y":gy,"toX":..,"toY":..,"button":"left|right","count":1|2}
+//        (spec "pointer":"virtual" only; global points) <- {"id":4,"ok":true,"written":n}; refusals noVirtualPointer, outsideTarget
 //   <- {"id":N,"error":"badRequest|unknownCommand|wrongState|pathRefused|unsupportedSource|sourceFailed|lineTooLong|
 //        screenRecordingNotGranted|microphoneNotGranted|targetNotFound","msg":".."}
 //   <- unsolicited {"event":"state","state":..,"seq":n,"reason":..}; the terminal one also carries dir and durationMs.
@@ -129,6 +131,7 @@ final class RecordHelperCore: @unchecked Sendable {
   private let factory: SourceFactory
   private let pointerFactory: PointerProbeFactory
   private var pointerSampler: PointerSampler?
+  private var virtualPointer: VirtualPointer?
   private var limitTimer: DispatchSourceTimer?
   private var outcome: [String: Any]?
   private var maxDurationNs: UInt64 = 0, maxBytes: UInt64 = 0
@@ -165,6 +168,9 @@ final class RecordHelperCore: @unchecked Sendable {
       case "resume": try resume(id)
       case "stop": reply(id, finalize(reason: "requested", requireStarted: true) ?? ["ok": false])
       case "state": reply(id, ["ok": true, "state": currentState()])
+      case "pointer":
+        lock.lock(); let vp = virtualPointer; lock.unlock()
+        reply(id, try VirtualPointer.handle(vp, obj))
       default: fail(id, HelperError(code: "unknownCommand", msg: "unknown command"))
       }
     } catch let e as HelperError { fail(id, e) } catch { fail(id, HelperError(code: "sourceFailed", msg: "\(error)")) }
@@ -192,6 +198,7 @@ final class RecordHelperCore: @unchecked Sendable {
     if source != .synthetic { try PermissionGate.check(plan, probe: probe) }
     let dirURL = try PathCheck.validate(dir: dir, launchDir: launchDir, id: rid)
     let cursor = Self.resolveCursor(&plan, source: source, factory: pointerFactory)
+    try Self.refuseVirtualFallback(plan, cursor.fallback)
     let synthetic = source == .synthetic
     var pointerOptions: PointerTrackOptions? = nil
     if plan.wantsPointerTrack, let space = cursor.space {
@@ -240,14 +247,26 @@ final class RecordHelperCore: @unchecked Sendable {
       throw HelperError(code: "sourceFailed", msg: "no first sample within \(synthetic ? 3 : 5) s")
     }
     if plan.wantsPointerTrack, let probes = cursor.probes {
-      let sampler = PointerSampler(session: s, probes: probes, hz: plan.pointerHz)
-      lock.lock(); pointerSampler = sampler; lock.unlock()
-      sampler.start()
+      if plan.pointerSource == .virtual {
+        let vp = VirtualPointer(session: s, geometry: probes.geometry, hz: plan.pointerHz)
+        lock.lock(); virtualPointer = vp; lock.unlock()
+      } else {
+        let sampler = PointerSampler(session: s, probes: probes, hz: plan.pointerHz)
+        lock.lock(); pointerSampler = sampler; lock.unlock()
+        sampler.start()
+      }
     }
     armLimits()
     var replyObj: [String: Any] = ["ok": true, "state": s.state.rawValue, "cursor": plan.cursorMode.rawValue]
+    if plan.pointerSource == .virtual { replyObj["pointer"] = "virtual" }
     if let fb = cursor.fallback { replyObj["cursorFallback"] = fb }
     reply(id, replyObj)
+  }
+
+  /// A virtual-pointer recording never falls back to the embedded (real) cursor: without the target rect it is refused.
+  static func refuseVirtualFallback(_ plan: SourcePlan, _ fallback: String?) throws {
+    guard plan.pointerSource == .virtual, fallback != nil else { return }
+    throw HelperError(code: "pointerUnavailable", msg: "the target rect cannot be read; a virtual pointer needs it")
   }
 
   /// Decides the effective cursor mode. Falls back to `.embedded` (`showsCursor = true`) when the pointer or the target
@@ -261,7 +280,10 @@ final class RecordHelperCore: @unchecked Sendable {
       return (nil, nil, "pointerUnavailable")
     }
     guard let probes = factory(plan, source) else { return fallback() }
-    guard let reading = probes.pointer.read(), reading.x.isFinite, reading.y.isFinite else { return fallback() }
+    // Virtual: the real pointer is never read, not even once; only the target rect matters.
+    if plan.pointerSource != .virtual {
+      guard let reading = probes.pointer.read(), reading.x.isFinite, reading.y.isFinite else { return fallback() }
+    }
     guard let rect = probes.geometry.rect(), rect.width > 0, rect.height > 0,
           rect.width.isFinite, rect.height.isFinite else { return fallback() }
     let kind = source == .synthetic ? "synthetic" : (plan.targetKind?.rawValue ?? "display")
@@ -304,11 +326,20 @@ final class RecordHelperCore: @unchecked Sendable {
       }
       annotationMode = s
     }
+    var pointerSource: PointerSourceKind = .sampled
+    if let rawPointer = spec["pointer"] {
+      guard let s = rawPointer as? String, let p = PointerSourceKind(rawValue: s) else {
+        throw bad("pointer must be sampled or virtual")
+      }
+      pointerSource = p
+    }
+    // Virtual locations replace the real cursor, so only a clean video (cursor `separate`) can take them.
+    if pointerSource == .virtual, cursorMode != .separate { throw bad("pointer virtual needs cursor separate") }
     // A recording kept for editing (separate cursor) is zoomed later, so it defaults to the screen's own pixels (0).
     if !scaleGiven && cursorMode == .separate { scale = 0 }
     var plan = SourcePlan(targetKind: nil, targetId: nil, video: video, systemAudio: system, mic: mic, fps: fps, pixelScale: scale,
                           showsCursor: showsCursor, cursorMode: cursorMode, pointerHz: pointerHz,
-                          excludedWindowIDs: excludedWindowIDs, annotationMode: annotationMode)
+                          excludedWindowIDs: excludedWindowIDs, annotationMode: annotationMode, pointerSource: pointerSource)
     guard source != .synthetic, plan.needsScreenRecording else { return plan }   // microphone-only needs no target
     guard let t = spec["target"] as? [String: Any], let k = t["kind"] as? String, let kind = SourcePlan.TargetKind(rawValue: k) else {
       throw bad("spec needs target {kind: display|window, id}")

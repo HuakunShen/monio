@@ -34,6 +34,12 @@ enum CursorMode: String {
   case embedded, separate, both
 }
 
+/// Where a separate pointer track comes from: the real pointer (`sampled`, default) or the host's forwarded agent
+/// actions (`virtual`: the real pointer is never read; needs cursor `separate`).
+enum PointerSourceKind: String {
+  case sampled, virtual
+}
+
 /// What `start` asked for, after the spec was parsed and validated (no capture API touched yet).
 struct SourcePlan: Equatable {
   enum TargetKind: String { case display, window }
@@ -47,6 +53,7 @@ struct SourcePlan: Equatable {
   var pointerHz: Int = 120
   var excludedWindowIDs: [UInt32] = []
   var annotationMode: String? = nil
+  var pointerSource: PointerSourceKind = .sampled
   var wantsPointerTrack: Bool { cursorMode != .embedded }
   var needsScreenRecording: Bool { video || systemAudio }
 }

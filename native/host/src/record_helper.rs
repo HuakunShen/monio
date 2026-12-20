@@ -16,8 +16,9 @@
 //!
 //! SOURCES in this slice are SYNTHETIC (frames and tone made by the helper). `--source screen|window` is slice R5.
 use monio_native_core::record::{
-    ConcurrentRecordBackend, CursorMode, RecordError, RecordJobHandle, RecordOutcome, RecordReason,
-    RecordSpec, RecordState, RecorderHandle, RecorderProvider, final_dir, partial_dir,
+    ConcurrentRecordBackend, CursorMode, PointerSource, RecordError, RecordJobHandle,
+    RecordOutcome, RecordReason, RecordSpec, RecordState, RecorderHandle, RecorderProvider,
+    VirtualPointerAction, final_dir, partial_dir,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -392,6 +393,8 @@ fn wrong(state: RecordState, event: &'static str) -> RecordError {
 
 fn refusal(code: &str, state: RecordState, event: &'static str) -> RecordError {
     match code {
+        "outsideTarget" => RecordError::OutsideTarget,
+        "noVirtualPointer" => RecordError::NotVirtual,
         "wrongState" => wrong(state, event),
         "unsupportedSource" => RecordError::Unsupported,
         "pathRefused" => RecordError::InsecureDir("pathRefused"),
@@ -440,6 +443,9 @@ impl RecorderProvider for HelperRecorder {
         }
         if spec.cursor != CursorMode::Embedded {
             body["spec"]["cursor"] = json!(spec.cursor.as_str());
+        }
+        if spec.pointer == PointerSource::Virtual {
+            body["spec"]["pointer"] = json!(spec.pointer.as_str());
         }
         match a.call("start", body, self.timeouts.start) {
             Ok(v) => {
@@ -549,6 +555,25 @@ impl RecorderProvider for HelperRecorder {
             Some(a) => a.state(),
             None => RecordState::Idle,
         }
+    }
+
+    fn virtual_pointer(
+        &mut self,
+        h: &RecorderHandle,
+        va: &VirtualPointerAction,
+    ) -> Result<u32, RecordError> {
+        let t = self.timeouts.reply;
+        let a = self.mine(h).ok_or(wrong(RecordState::Idle, "pointer"))?;
+        let st = a.state();
+        if !matches!(st, RecordState::Recording | RecordState::Paused) {
+            return Err(wrong(st, "pointer"));
+        }
+        a.call("pointer", va.to_json(), t)
+            .map(|v| v.get("written").and_then(Value::as_u64).unwrap_or(0) as u32)
+            .map_err(|e| match e {
+                CallFail::Gone => RecordError::SourceFailed,
+                CallFail::Refused(c) => refusal(&c, st, "pointer"),
+            })
     }
 }
 
@@ -887,6 +912,22 @@ impl RecordJobHandle for WorkerJobHandle {
             .map(|e| e.term.map(|t| t.state).unwrap_or(e.state))
             .unwrap_or(RecordState::Idle)
     }
+
+    fn virtual_pointer(&self, va: &VirtualPointerAction) -> Result<u32, RecordError> {
+        let st = self.state();
+        if !matches!(st, RecordState::Recording | RecordState::Paused) {
+            return Err(wrong(st, "pointer"));
+        }
+        let mut body = va.to_json();
+        body["recordingId"] = json!(self.id);
+        self.conn
+            .send_rpc("pointer", body, self.conn.timeouts.reply)
+            .map(|v| v.get("written").and_then(Value::as_u64).unwrap_or(0) as u32)
+            .map_err(|e| match e {
+                CallFail::Gone => RecordError::SourceFailed,
+                CallFail::Refused(c) => refusal(&c, st, "pointer"),
+            })
+    }
 }
 
 /// Reusable multi-job `monio-record-helper --worker-v2` backend (R3-R5).
@@ -1002,6 +1043,9 @@ impl ConcurrentRecordBackend for WorkerRecordBackend {
         if spec.cursor != CursorMode::Embedded {
             body["spec"]["cursor"] = json!(spec.cursor.as_str());
         }
+        if spec.pointer == PointerSource::Virtual {
+            body["spec"]["pointer"] = json!(spec.pointer.as_str());
+        }
         match conn.send_rpc("start", body, conn.timeouts.start) {
             Ok(v) => {
                 if let Some(st) = v
@@ -1099,6 +1143,7 @@ mod tests {
                 system_audio: false,
                 mic: false,
                 cursor: CursorMode::Embedded,
+                pointer: PointerSource::Sampled,
                 limits: RecordLimits::default(),
                 output_dir: dir.to_path_buf(),
             }

@@ -15,6 +15,7 @@ final class WorkerRecordJob: @unchecked Sendable {
   private let finLock = NSLock()
   private var session: RecordSession?
   private var pointerSampler: PointerSampler?
+  private var virtualPointer: VirtualPointer?
   private var stopSource: (@Sendable () -> Void)?
   private var limitTimer: DispatchSourceTimer?
   private var outcome: [String: Any]?
@@ -58,6 +59,7 @@ final class WorkerRecordJob: @unchecked Sendable {
     if source != .synthetic { try PermissionGate.check(plan, probe: probe) }
     let dirURL = try PathCheck.validate(dir: dir, launchDir: launchDir, id: recordingId)
     let cursor = RecordHelperCore.resolveCursor(&plan, source: source, factory: pointerFactory)
+    try RecordHelperCore.refuseVirtualFallback(plan, cursor.fallback)
     let synthetic = source == .synthetic
     var pointerOptions: PointerTrackOptions? = nil
     if plan.wantsPointerTrack, let space = cursor.space {
@@ -124,14 +126,28 @@ final class WorkerRecordJob: @unchecked Sendable {
       throw HelperError(code: "sourceFailed", msg: "no first sample within \(synthetic ? 3 : 5) s")
     }
     if plan.wantsPointerTrack, let probes = cursor.probes {
-      let sampler = PointerSampler(session: s, probes: probes, hz: plan.pointerHz)
-      lock.lock(); pointerSampler = sampler; lock.unlock()
-      sampler.start()
+      if plan.pointerSource == .virtual {
+        let vp = VirtualPointer(session: s, geometry: probes.geometry, hz: plan.pointerHz)
+        lock.lock(); virtualPointer = vp; lock.unlock()
+      } else {
+        let sampler = PointerSampler(session: s, probes: probes, hz: plan.pointerHz)
+        lock.lock(); pointerSampler = sampler; lock.unlock()
+        sampler.start()
+      }
     }
     armLimits()
     var res: [String: Any] = ["ok": true, "recordingId": recordingId, "state": s.state.rawValue, "cursor": plan.cursorMode.rawValue]
+    if plan.pointerSource == .virtual { res["pointer"] = "virtual" }
     if let fb = cursor.fallback { res["cursorFallback"] = fb }
     return res
+  }
+
+  /// `pointer` command (virtual-pointer recordings only).
+  func pointer(_ obj: [String: Any]) throws -> [String: Any] {
+    lock.lock(); let vp = virtualPointer; lock.unlock()
+    var r = try VirtualPointer.handle(vp, obj)
+    r["recordingId"] = recordingId
+    return r
   }
 
   func pause() throws -> [String: Any] {
@@ -288,7 +304,7 @@ final class RecordWorkerCore: @unchecked Sendable {
       ])
     case "pool.stats":
       reply(id, ["ok": true, "activeSources": pool.activeSourceCount])
-    case "start", "pause", "resume", "stop", "state":
+    case "start", "pause", "resume", "stop", "state", "pointer":
       dispatchQueue.async { [self] in
         executeJobCommand(id: id, cmd: cmd, obj: obj)
       }
@@ -349,7 +365,7 @@ final class RecordWorkerCore: @unchecked Sendable {
           throw error
         }
 
-      case "pause", "resume", "stop", "state":
+      case "pause", "resume", "stop", "state", "pointer":
         guard let rid = obj["recordingId"] as? String, !rid.isEmpty else {
           throw HelperError(code: "badRequest", msg: "missing recordingId")
         }
@@ -359,6 +375,7 @@ final class RecordWorkerCore: @unchecked Sendable {
         }
         switch cmd {
         case "pause": reply(id, try job.pause())
+        case "pointer": reply(id, try job.pointer(obj))
         case "resume": reply(id, try job.resume())
         case "stop":
           reply(id, job.finalize(reason: "requested", requireStarted: true) ?? ["ok": false])

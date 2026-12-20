@@ -161,6 +161,9 @@ impl LineHelper {
                 "foregroundRequired" => RpcError::new(ErrorCode::NotAuthorized, self.stage, msg)
                     .reason("foregroundRequired")
                     .next("allowForeground"),
+                "notFrontmost" => {
+                    RpcError::new(ErrorCode::Conflict, self.stage, msg).reason("targetNotFrontmost")
+                }
                 "conflict" => {
                     let mut err = RpcError::new(ErrorCode::Conflict, self.stage, msg);
                     if let Some("wrongState") | None = v.get("reason").and_then(Value::as_str) {
@@ -437,6 +440,9 @@ mod input {
         fn is_simulated(&self) -> bool {
             false
         }
+        fn supports_foreground_mode(&self) -> bool {
+            true
+        }
         fn trusted(&self) -> Option<bool> {
             self.0
                 .call("trusted", json!({}), Duration::from_secs(3))
@@ -453,7 +459,7 @@ mod input {
                 json!({"op": a.op, "window": a.window_id, "element": el, "point": a.point, "to": a.to,
                     "button": a.button, "count": a.count, "text": a.text, "key": a.key,
                     "modifiers": a.modifiers, "delta": a.delta, "value": a.value,
-                    "foregroundAllowed": a.foreground_allowed}),
+                    "foregroundAllowed": a.foreground_allowed, "foreground": a.foreground}),
                 Duration::from_secs(8),
             )?;
             let s = |k: &str, d: &str| v[k].as_str().unwrap_or(d).chars().take(16).collect();

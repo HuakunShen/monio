@@ -419,3 +419,16 @@ Zoom edits: a zoom you change by hand (start, end, scale, focus) becomes `manual
 - Cause: the take was captured at one pixel per point. A `cursor: "separate"` recording now defaults to the screen's own pixels; other modes, or an explicit `pixelScale`, keep what was asked.
 - Confirm: `ffprobe -v error -show_entries stream=width,height -of compact <rec>/video.mp4` and compare with the window or display size in points.
 - Fix: record again with `cursor: "separate"` and no `pixelScale`. An existing take cannot gain detail.
+
+### No cursor in a recording an agent made
+- Symptom: an agent clicked through an app while recording, but the exported video shows no cursor, or the cursor sits still while things change.
+- Cause: the recording was started without `pointer: "virtual"` (the track then follows the REAL mouse, which an agent working in the background never moves), or the agent's calls went to a window other than the recorded one, or the calls came from another MCP session than the one that started the recording.
+- Confirm: while it runs, `monio_record_state {recordingId}` shows `pointer` (`virtual` or `sampled`). Each click or move result the agent got has `track`. `written` means it reached the track; `otherTarget`, `outsideTarget`, `noGeometry` or no `track` key say why not. Then `/usr/bin/python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print("samples:", len(d.get("samples") or []), "clicks:", len(d.get("clicks") or []))' <rec>/pointer.json`.
+- Fix: start the recording from the same MCP server with `monio_record_start {target, cursor: "separate", pointer: "virtual"}` and act on the recorded window. A recording without a virtual track cannot gain one afterwards.
+
+### Foreground cursor mode refused
+- Symptom: a call with `cursorMode: "foreground"` fails with `notAuthorized` + `notGranted`, `unsupported` + `foregroundModeUnsupported`, or stops with `conflict` + `targetNotFrontmost`.
+- Cause: `notGranted`: foreground needs both the host operator's `--grant input.control.foreground` and an MCP server started with `--allow-foreground`. `foregroundModeUnsupported`: the input provider has no foreground mode (only the macOS input helper and the test provider have it). `targetNotFrontmost`: another window (a dialog, a notification, another app) was frontmost under the point or took focus, so the helper stopped before sending a button, wheel or key event.
+- Confirm: read-only, `monio --runtime-dir <runtime-dir> permissions input.control.foreground` shows whether the host grants it; the refusal's `reason` names which case it is.
+- Fix: `notGranted`: ask the user whether the agent may take the real pointer, then add the grant and the flag. Or use `cursorMode: "virtual"` with a `pointer: "virtual"` recording, which never moves the real pointer. `targetNotFrontmost`: close or move the covering window, then retry; never retry in a loop while the user is working.
+- Marker: `[OWNER DECISION]` for granting foreground.

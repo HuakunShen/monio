@@ -3,9 +3,9 @@
 //   {"id":1,"cmd":"trusted"} -> {"id":1,"trusted":true|false}
 //   {"id":2,"cmd":"act","op":"click|drag|scroll|type|key|set_value","window":"<CGWindowID>",
 //    "element":{"index","maxDepth","role","frame"}|null,"point":[x,y]|null,"to":[x,y]|null,"button","count",
-//    "text","key","modifiers":[...],"delta":[dx,dy],"value","foregroundAllowed":bool}
+//    "text","key","modifiers":[...],"delta":[dx,dy],"value","foregroundAllowed":bool,"foreground":bool}
 //     -> {"id":2,"mode":"ax"|"pid-event"|"foreground","effect":"confirmed"|"unverifiable"}
-//     -> {"id":2,"error":"consentNeeded"|"notFound"|"stale"|"secureField"|"outsideWindow"|"foregroundRequired"|
+//     -> {"id":2,"error":"consentNeeded"|"notFound"|"stale"|"secureField"|"outsideWindow"|"foregroundRequired"|"notFrontmost"|
 //         "badRequest"|"unsupported","msg":"..."}
 // Background first: element tokens use AX actions and attributes (AXPress, AXShowMenu, AXValue); pixels and keys are
 // CGEvents posted to the window's process (CGEventPostToPid), which neither raises the window nor moves the real
@@ -14,6 +14,8 @@
 // with foregroundRequired. Never prompts: AXIsProcessTrusted() and CGPreflightPostEventAccess() are the read-only
 // checks, and without both every action is refused with consentNeeded. The host has already checked approval, element ownership and secure flags;
 // this helper re-checks what only the live UI can show (element still the same, secure focus, window bounds).
+// "foreground": true is foreground MODE (Foreground.swift): eased real-pointer travel, frontmost check before each
+// event, the pointer is left in place; ops move|click|drag|scroll|type|key (set_value stays an AX attribute).
 // One product per group: a build without `input-control` does not ship this binary or its action symbols.
 import AppKit
 import ApplicationServices
@@ -150,6 +152,9 @@ func act(_ c: [String: Any]) throws -> [String: Any] {
   func inside(_ g: CGPoint) throws -> CGPoint {
     guard win.bounds.contains(g) else { throw refuse("outsideWindow", "element is outside the visible window") }
     return g
+  }
+  if c["foreground"] as? Bool == true {
+    return try foregroundMode(c, op: op, wid: wid, win: win, element: element, point: pt, global: global, inside: inside)
   }
   // Events: posted to the process while the window is on screen unless foreground fallback was explicitly allowed;
   // when foreground fallback is allowed, activate & raise the window and deliver through the HID tap.
@@ -304,6 +309,61 @@ func act(_ c: [String: Any]) throws -> [String: Any] {
   default:
     throw refuse("badRequest", "unknown op")
   }
+}
+
+/// Foreground mode (see Foreground.swift). The host has checked the capability and the call flag.
+@MainActor
+func foregroundMode(
+  _ c: [String: Any], op: String, wid: CGWindowID, win: WindowInfo, element: AXUIElement?,
+  point pt: (String) -> CGPoint?, global: (CGPoint) throws -> CGPoint, inside: (CGPoint) throws -> CGPoint
+) throws -> [String: Any] {
+  let drv = ForegroundDriver(sys: SystemForeground(), pid: win.pid, wid: wid)
+  func at() throws -> CGPoint {
+    if let e = element { return try inside(centre(e)) }
+    guard let p = pt("point") else { throw refuse("badRequest", "needs an element or a point") }
+    return try global(p)
+  }
+  let done: [String: Any] = ["mode": "foreground", "effect": "unverifiable"]
+  do {
+    switch op {
+    case "move":
+      try drv.move(try at())
+    case "click":
+      try drv.click(try at(), right: (c["button"] as? String) == "right", count: min(max(c["count"] as? Int ?? 1, 1), 2))
+    case "scroll":
+      let d = c["delta"] as? [Double] ?? [0, 0]
+      try drv.scroll(try at(), dx: d.first ?? 0, dy: d.count > 1 ? d[1] : 0)
+    case "drag":
+      guard let p = pt("point"), let q = pt("to") else { throw refuse("badRequest", "drag needs point and to") }
+      try drv.drag(from: try global(p), to: try global(q))
+    case "type":
+      guard let s = c["text"] as? String else { throw refuse("badRequest", "type needs text") }
+      if element == nil, let f = attr(AXUIElementCreateApplication(win.pid), kAXFocusedUIElementAttribute),
+        CFGetTypeID(f) == AXUIElementGetTypeID(), isSecure(f as! AXUIElement)
+      {
+        throw refuse("secureField", "the focused element is a secure text field")
+      }
+      if let e = element { AXUIElementSetAttributeValue(e, kAXFocusedAttribute as CFString, kCFBooleanTrue) }
+      try drv.keys(drv.textEvents(s))
+    case "key":
+      guard let k = (c["key"] as? String)?.lowercased(), let code = keyCodes[k] else {
+        throw refuse("badRequest", "unknown key name")
+      }
+      var flags: CGEventFlags = []
+      for m in c["modifiers"] as? [String] ?? [] {
+        guard let f = modifierFlags[m] else { throw refuse("badRequest", "unknown modifier") }
+        flags.insert(f)
+      }
+      try drv.keys(drv.keyEvents(code: code, flags: flags))
+    case "set_value":
+      throw refuse("badRequest", "set_value is an accessibility attribute; use the background mode")
+    default:
+      throw refuse("badRequest", "unknown op")
+    }
+  } catch let r as ForegroundRefusal {
+    throw refuse(r.code, r.msg)
+  }
+  return done
 }
 
 while let line = readLine() {

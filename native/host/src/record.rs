@@ -11,9 +11,10 @@
 use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_core::record::{
     Clock, ConcurrentRecordBackend, CursorMode, IndicatorDetailHook, IndicatorEvent, IndicatorHook,
-    IndicatorUpdate, RecordError, RecordJobHandle, RecordLimits, RecordOutcome, RecordReason,
-    RecordSpec, RecordState, RecorderHandle, RecorderProvider, SessionLimits, SystemClock,
-    emit_indicator, emit_indicator_detail, final_dir, list_recoverable, secure_dir_check,
+    IndicatorUpdate, PointerSource, RecordError, RecordJobHandle, RecordLimits, RecordOutcome,
+    RecordReason, RecordSpec, RecordState, RecorderHandle, RecorderProvider, SessionLimits,
+    SystemClock, VirtualPointerAction, emit_indicator, emit_indicator_detail, final_dir,
+    list_recoverable, secure_dir_check,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -105,6 +106,14 @@ impl JobHandle {
             Self::Concurrent(j) => j.state(),
         }
     }
+
+    #[cfg_attr(not(feature = "input-control"), allow(dead_code))]
+    fn virtual_pointer(&self, a: &VirtualPointerAction) -> Result<u32, RecordError> {
+        match self {
+            Self::Legacy(p, h) => lock(p).virtual_pointer(h, a),
+            Self::Concurrent(j) => j.virtual_pointer(a),
+        }
+    }
 }
 
 struct JobInner {
@@ -116,6 +125,12 @@ struct JobInner {
     system_audio: bool,
     mic: bool,
     cursor: CursorMode,
+    pointer: PointerSource,
+    /// Native id of the recorded window or display (empty without video) and its kind.
+    #[cfg_attr(not(feature = "input-control"), allow(dead_code))]
+    target_id: String,
+    #[cfg_attr(not(feature = "input-control"), allow(dead_code))]
+    target_kind: &'static str,
     state: RecordState,
     reason: Option<&'static str>,
     seq: u64,
@@ -215,6 +230,7 @@ fn new_host_recording_id() -> Result<String, RpcError> {
     Ok(hex)
 }
 
+#[allow(clippy::too_many_arguments)] // one field per idempotency input
 fn hash_params(
     target_kind: &str,
     target_id: &str,
@@ -222,6 +238,7 @@ fn hash_params(
     system_audio: bool,
     mic: bool,
     cursor: CursorMode,
+    pointer: PointerSource,
     limits: &RecordLimits,
 ) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -245,6 +262,7 @@ fn hash_params(
         u8::from(system_audio),
         u8::from(mic),
         cursor_byte,
+        u8::from(pointer == PointerSource::Virtual),
     ]);
     feed(&limits.max_duration_s.to_le_bytes());
     feed(&limits.max_bytes.to_le_bytes());
@@ -747,6 +765,7 @@ impl RecordHost {
             "state": r.state.as_str(),
             "reason": r.reason,
             "cursor": r.cursor.as_str(),
+            "pointer": r.pointer.as_str(),
             "eventSeq": r.seq,
             "simulated": self.cfg.simulated,
             "limits": {
@@ -759,6 +778,60 @@ impl RecordHost {
             v["durationMs"] = json!(o.duration_ms);
         }
         v
+    }
+
+    /// Whether `session` owns a live recording whose pointer track takes virtual locations (`pointer: virtual`).
+    #[cfg_attr(not(feature = "input-control"), allow(dead_code))]
+    pub(crate) fn owns_virtual(&self, session: &str) -> bool {
+        let slots = lock(&self.table).slots.clone();
+        slots.iter().any(|s| {
+            let g = lock(&s.inner);
+            g.owner == session && g.pointer == PointerSource::Virtual && Self::is_live(g.state)
+        })
+    }
+
+    /// Writes one successful action of `session` into every live virtual-pointer recording that SESSION owns and
+    /// that shows the acted window (a window recording of exactly `window_id`, or a display recording; the recorder
+    /// drops locations outside its display). Another session's recordings are never touched. Returns the outcome
+    /// for the caller: `written`, `paused`, `outsideTarget`, `otherTarget` (no owned recording shows this window)
+    /// or `failed`. Never fails the action itself.
+    #[cfg_attr(not(feature = "input-control"), allow(dead_code))]
+    pub(crate) fn virtual_pointer(
+        &self,
+        session: &str,
+        window_id: &str,
+        a: &VirtualPointerAction,
+    ) -> &'static str {
+        let slots = lock(&self.table).slots.clone();
+        let mut out = "otherTarget";
+        for s in slots {
+            let h = {
+                let g = lock(&s.inner);
+                if g.owner != session
+                    || g.pointer != PointerSource::Virtual
+                    || !Self::is_live(g.state)
+                    || g.finalizing
+                    || (g.target_kind == "window" && g.target_id != window_id)
+                {
+                    continue;
+                }
+                match g.handle.clone() {
+                    Some(h) => h,
+                    None => continue,
+                }
+            };
+            let r = match h.virtual_pointer(a) {
+                Ok(n) if n > 0 => "written",
+                Ok(_) => "paused",
+                Err(RecordError::OutsideTarget) => "outsideTarget",
+                Err(_) => "failed",
+            };
+            // The most useful single word: anything written wins over a refusal.
+            if out != "written" {
+                out = r;
+            }
+        }
+        out
     }
 
     /// `record.start`. The ONLY caller of `RecorderProvider::start` (`lock(&prov).start(spec)`).
@@ -808,6 +881,19 @@ impl RecordHost {
         };
         if !video && cursor != CursorMode::Embedded {
             return Err(bad("badParams", "cursor needs a video track"));
+        }
+        let pointer = match p.get("pointer") {
+            None | Some(Value::Null) => PointerSource::Sampled,
+            Some(Value::String(s)) => PointerSource::parse(s)
+                .ok_or_else(|| bad("badParams", "pointer must be sampled or virtual"))?,
+            Some(_) => return Err(bad("badParams", "pointer must be sampled or virtual")),
+        };
+        // Virtual pointer locations replace the real cursor: only a clean video (cursor `separate`) can take them.
+        if pointer == PointerSource::Virtual && cursor != CursorMode::Separate {
+            return Err(bad(
+                "virtualPointerNeedsSeparateCursor",
+                "pointer virtual needs cursor separate",
+            ));
         }
         if !video && !system_audio && !mic {
             return Err(bad("badParams", "nothing to record"));
@@ -873,6 +959,7 @@ impl RecordHost {
             system_audio,
             mic,
             cursor,
+            pointer,
             &limits,
         );
 
@@ -943,6 +1030,9 @@ impl RecordHost {
                     system_audio,
                     mic,
                     cursor,
+                    pointer,
+                    target_id: target_id.clone(),
+                    target_kind: if video { target_kind } else { "" },
                     state: RecordState::Starting,
                     reason: None,
                     seq: 0,
@@ -1024,6 +1114,7 @@ impl RecordHost {
             system_audio,
             mic,
             cursor,
+            pointer,
             limits,
             output_dir: self.dir.clone(),
         };

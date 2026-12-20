@@ -11,7 +11,7 @@
 //!         Opens that System Settings pane, ONLY when a person runs it in a terminal: refused when stdin is not a
 //!         TTY or MONIO_VIA_MCP / MONIO_VIA_HOST is set. Never requests a permission; not reachable over RPC or MCP.
 //!   monio --runtime-dir DIR targets
-//!   monio --runtime-dir DIR mcp `[--http [PORT]]` `[--tools a,b]`      (native MCP server, read-only; see src/mcp.rs)
+//!   monio --runtime-dir DIR mcp `[--http [PORT]]` `[--tools a,b]` `[--allow-foreground]`  (native MCP server, read-only; see src/mcp.rs)
 //!   monio --runtime-dir DIR batch FILE.json   (G11: one `batch.run`; FILE = {"request": [capabilities to ask for],
 //!                                              "steps": [{"method", "params"}], "stopOnError", "maxSteps"};
 //!                                              exit 1 when any step failed)
@@ -30,7 +30,7 @@ use std::path::PathBuf;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: monio --runtime-dir DIR [--token-env NAME] <mcp [--http [PORT]] [--tools a,b]|status|permissions [capability]|targets|batch FILE.json|script FILE.json|read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]>\n       monio [--runtime-dir DIR] permissions guide [--json] [--simulate SPEC] [--platform macos|windows|linux]\n       monio permissions open <screenRecording|accessibility|inputMonitoring|microphone|camera>"
+        "usage: monio --runtime-dir DIR [--token-env NAME] <mcp [--http [PORT]] [--tools a,b] [--allow-foreground]|status|permissions [capability]|targets|batch FILE.json|script FILE.json|read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]>\n       monio [--runtime-dir DIR] permissions guide [--json] [--simulate SPEC] [--platform macos|windows|linux]\n       monio permissions open <screenRecording|accessibility|inputMonitoring|microphone|camera>"
     );
     std::process::exit(2)
 }
@@ -88,6 +88,11 @@ fn main() {
                 })
                 .unwrap_or_default();
             s = s.select_tools(&names).unwrap_or_else(|e| fail("tools", e));
+        }
+        if rest.iter().any(|x| x == "--allow-foreground") {
+            s = s
+                .allow_foreground()
+                .unwrap_or_else(|e| fail("allow-foreground", e));
         }
         match rest.iter().position(|x| x == "--http") {
             Some(i) => {
