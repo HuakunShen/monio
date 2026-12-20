@@ -26,6 +26,36 @@ struct RecordLimitsInfo: Equatable {
   var minFreeBytes: Int?
 }
 
+/// What a pointer sidecar says about a finished take: how many samples it holds, how many of them are inside the
+/// captured target, and how many clicks were recorded.
+struct RecordedPointerSummary: Equatable {
+  var samples: Int
+  var visibleSamples: Int
+  var clicks: Int
+
+  /// The line shown under the recording's tracks.
+  var line: String { "pointer track: \(countsText)" }
+  /// The counts without the "pointer track:" prefix, for the label/value row.
+  var countsText: String { "\(samples) samples, \(clicks) clicks" }
+
+  /// Why automatic zooms cannot be generated from this track; nil when there is at least one click and one visible sample.
+  /// A take recorded on another display has no visible samples, so it says so instead of leaving the user guessing.
+  var zoomNote: String? {
+    let noVisible = visibleSamples == 0
+    let noClicks = clicks == 0
+    switch (noClicks, noVisible) {
+    case (true, true):
+      return "Zooms cannot be generated: no clicks were recorded and the pointer was never inside the captured window (it may have been on another display)."
+    case (true, false):
+      return "Zooms cannot be generated: no clicks were recorded."
+    case (false, true):
+      return "Zooms cannot be generated: the pointer was never inside the captured window (it may have been on another display)."
+    case (false, false):
+      return nil
+    }
+  }
+}
+
 /// What a finished recording looks like to the user: where it is and what its manifest says.
 struct RecordedSummary: Equatable {
   var path: String
@@ -38,6 +68,10 @@ struct RecordedSummary: Equatable {
   var trackLines: [String]
   /// Set when the manifest could not be read: the path is still real, the summary is not.
   var note: String?
+  /// Present when the manifest lists a pointer track and its sidecar could be read.
+  var pointer: RecordedPointerSummary?
+  /// Set when the manifest lists a pointer track whose sidecar could not be read.
+  var pointerNote: String?
 
   static func load(recFolder: URL, fallbackId: String = "") -> RecordedSummary {
     let manifestURL = recFolder.appendingPathComponent("manifest.json")
@@ -50,14 +84,29 @@ struct RecordedSummary: Equatable {
         if let rate = track.sampleRate { line += ", \(rate) Hz" }
         return line
       }
+      var pointer: RecordedPointerSummary?
+      var pointerNote: String?
+      if let track = manifest.tracks.first(where: { $0.kind == .pointer }) {
+        let sidecarURL = recFolder.appendingPathComponent(track.file)
+        do {
+          let sidecar = try PointerTrackCodec.decode(Data(contentsOf: sidecarURL))
+          pointer = RecordedPointerSummary(
+            samples: sidecar.samples.count,
+            visibleSamples: sidecar.samples.filter { $0.visible != false }.count,
+            clicks: sidecar.clicks?.count ?? 0)
+        } catch {
+          pointerNote = "The pointer track could not be read: \(error)"
+        }
+      }
       return RecordedSummary(
         path: recFolder.path, recordingId: manifest.recordingId, complete: manifest.complete,
         state: manifest.state.rawValue, reason: manifest.reason, durationSec: manifest.durationSec,
-        pausedSec: manifest.pausedSec, trackLines: tracks, note: nil)
+        pausedSec: manifest.pausedSec, trackLines: tracks, note: nil, pointer: pointer, pointerNote: pointerNote)
     } catch {
       return RecordedSummary(
         path: recFolder.path, recordingId: fallbackId, complete: false, state: "unknown", reason: nil,
-        durationSec: 0, pausedSec: 0, trackLines: [], note: "The manifest could not be read: \(error)")
+        durationSec: 0, pausedSec: 0, trackLines: [], note: "The manifest could not be read: \(error)",
+        pointer: nil, pointerNote: nil)
     }
   }
 
@@ -81,6 +130,8 @@ final class RecordController: ObservableObject {
   @Published var selectedTarget: String?
   @Published var includeSystemAudio = false
   @Published var includeMic = false
+  /// On by default: the pointer is recorded separately so the cursor and auto zooms can be edited afterwards.
+  @Published var editableCursor = true
   /// The user's wish for real capture. It only ever yields a real source through `sourcePlan`.
   @Published var wantsRealSource = false
   @Published private(set) var recordingId: String?
@@ -226,6 +277,7 @@ final class RecordController: ObservableObject {
       _ = try await rpc(client, "targets.pick", ["target": target])
       let reply = try await rpc(client, "record.start", [
         "target": target, "video": true, "systemAudio": includeSystemAudio, "mic": includeMic,
+        "cursor": editableCursor ? "separate" : "embedded",
       ])
       accumulated = 0
       runningSince = nil

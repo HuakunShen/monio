@@ -68,7 +68,11 @@ struct RecordPage: View {
               .disabled(record.phase.isLive || !host.grants.isOn("audio.system"))
             Toggle("Microphone", isOn: $record.includeMic)
               .disabled(record.phase.isLive || !host.grants.isOn("audio.mic"))
+            Toggle("Editable cursor and auto zoom", isOn: $record.editableCursor)
+              .disabled(record.phase.isLive)
           }
+          Text("Records the pointer separately so the cursor and zooms can be edited afterwards. The raw video file then has no cursor.")
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
           Divider()
           sourceSelector
           Button {
@@ -175,6 +179,13 @@ struct RecordPage: View {
           KeyValueRow(label: "Complete", value: summary.complete ? "yes" : "no")
           KeyValueRow(label: "State", value: summary.state + (summary.reason.map { " (\($0))" } ?? ""))
           ForEach(summary.trackLines, id: \.self) { KeyValueRow(label: "Track", value: $0) }
+          if let pointer = summary.pointer {
+            KeyValueRow(label: "Pointer track", value: pointer.countsText)
+            if let why = pointer.zoomNote {
+              Text(why).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+          }
+          if let pointerNote = summary.pointerNote { Text(pointerNote).font(.caption).foregroundStyle(.red) }
           if let note = summary.note { Text(note).font(.caption).foregroundStyle(.red) }
           Button("Open in Edit") {
             state.edit.open(recFolder: URL(fileURLWithPath: summary.path))

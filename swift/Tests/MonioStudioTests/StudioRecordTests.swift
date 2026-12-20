@@ -1,4 +1,5 @@
 import MonioHostClient
+import MonioRecordManifest
 import XCTest
 
 @testable import MonioStudio
@@ -70,6 +71,20 @@ final class RecordControllerTests: XCTestCase {
     XCTAssertNil(controller.recordingId, "released: the host forgot it")
   }
 
+  func testStartSendsSeparateCursorByDefault() async throws {
+    XCTAssertTrue(controller.editableCursor, "editable cursor is on by default")
+    await controller.start()
+    XCTAssertEqual(controller.phase, .recording)
+    XCTAssertEqual(client.paramsOf("record.start")?["cursor"] as? String, "separate")
+  }
+
+  func testEditableCursorOffSendsEmbedded() async throws {
+    controller.editableCursor = false
+    await controller.start()
+    XCTAssertEqual(controller.phase, .recording)
+    XCTAssertEqual(client.paramsOf("record.start")?["cursor"] as? String, "embedded")
+  }
+
   func testUnreadableManifestStillShowsTheRealPath() async throws {
     client.recDir = dir.appendingPathComponent("missing.rec").path
     await controller.start()
@@ -78,6 +93,66 @@ final class RecordControllerTests: XCTestCase {
     XCTAssertEqual(summary.path, client.recDir)
     XCTAssertNotNil(summary.note)
     XCTAssertFalse(summary.complete)
+  }
+
+  private func pointerSidecar(samples: Int, visible: Int, clicks: Int) -> PointerTrackSidecar {
+    let sampleList = (0..<samples).map { i in
+      PointerSample(tNs: String(i * 10_000_000), x: 0.5, y: 0.5, event: .move, visible: i < visible ? nil : false)
+    }
+    let clickList = (0..<clicks).map { i in
+      PointerClick(tNs: String((i + 1) * 100_000_000), x: 0.5, y: 0.5, button: "left")
+    }
+    return PointerTrackSidecar(
+      coordinateSpace: PointerTrackSidecar.normalizedSpace, includeClicks: true, includeKeys: false, samples: sampleList,
+      space: PointerSpace(kind: "synthetic", widthPt: 320, heightPt: 180), sampleHz: 120,
+      clicks: clickList.isEmpty ? nil : clickList)
+  }
+
+  func testFinishedSummaryAddsPointerTrackWithSampleAndClickCounts() async throws {
+    client.recDir = writeRecording(in: dir, id: "rec2", pointer: pointerSidecar(samples: 5, visible: 4, clicks: 2)).path
+    await controller.start()
+    await controller.stop()
+    let summary = try XCTUnwrap(controller.summary)
+    let pointer = try XCTUnwrap(summary.pointer)
+    XCTAssertEqual(pointer.samples, 5)
+    XCTAssertEqual(pointer.visibleSamples, 4)
+    XCTAssertEqual(pointer.clicks, 2)
+    XCTAssertEqual(pointer.line, "pointer track: 5 samples, 2 clicks")
+    XCTAssertEqual(pointer.countsText, "5 samples, 2 clicks")
+    XCTAssertNil(pointer.zoomNote)
+    XCTAssertNil(summary.pointerNote)
+    XCTAssertTrue(summary.trackLines.contains { $0.hasPrefix("pointer: pointer.json") })
+  }
+
+  func testSummaryWithoutPointerTrackHasNoPointerLine() async throws {
+    await controller.start()
+    await controller.stop()
+    let summary = try XCTUnwrap(controller.summary)
+    XCTAssertNil(summary.pointer)
+    XCTAssertNil(summary.pointerNote)
+  }
+
+  func testPointerTrackWithoutSidecarIsReportedInTheSummary() async throws {
+    let rec = writeRecording(in: dir, id: "rec3", pointer: pointerSidecar(samples: 3, visible: 3, clicks: 1))
+    try FileManager.default.removeItem(at: rec.appendingPathComponent("pointer.json"))
+    client.recDir = rec.path
+    await controller.start()
+    await controller.stop()
+    let summary = try XCTUnwrap(controller.summary)
+    XCTAssertNil(summary.pointer)
+    XCTAssertNotNil(summary.pointerNote)
+  }
+
+  func testPointerSummarySaysWhyZoomsCannotBeGenerated() {
+    let noClicks = RecordedPointerSummary(samples: 10, visibleSamples: 10, clicks: 0)
+    XCTAssertTrue(noClicks.zoomNote?.contains("no clicks") ?? false)
+    let otherDisplay = RecordedPointerSummary(samples: 10, visibleSamples: 0, clicks: 0)
+    XCTAssertTrue(otherDisplay.zoomNote?.contains("another display") ?? false)
+    XCTAssertTrue(otherDisplay.zoomNote?.contains("inside the captured window") ?? false)
+    let noVisible = RecordedPointerSummary(samples: 10, visibleSamples: 0, clicks: 2)
+    XCTAssertTrue(noVisible.zoomNote?.contains("inside the captured window") ?? false)
+    XCTAssertNil(RecordedPointerSummary(samples: 10, visibleSamples: 1, clicks: 1).zoomNote)
+    XCTAssertEqual(noClicks.line, "pointer track: 10 samples, 0 clicks")
   }
 
   func testElapsedTimeCountsOnlyWhileRecording() async {
