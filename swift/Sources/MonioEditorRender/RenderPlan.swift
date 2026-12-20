@@ -86,8 +86,11 @@ public struct RenderPlan: @unchecked Sendable {
     let look = project.cursorLook ?? CursorLook()
     let pointerEntry = manifest.tracks.first { $0.kind == .pointer }
     var pointerPath: PointerPath?
-    if !videoHasCursor && look.visible {
-      guard let pe = pointerEntry else { throw ExportError.sourceMissing("pointer track") }
+    let drawsCursor = !videoHasCursor && look.visible
+    // The click effect and a following zoom use the track too, but do without it when the take has none.
+    let wantsPointer = (!videoHasCursor && look.clickEffect) || project.zoomRegions.contains(where: \.follow)
+    if drawsCursor && pointerEntry == nil { throw ExportError.sourceMissing("pointer track") }
+    if drawsCursor || wantsPointer, let pe = pointerEntry {
       let url = recFolder.appendingPathComponent(pe.file)
       do {
         let data = try Data(contentsOf: url)
@@ -189,7 +192,7 @@ public struct RenderPlan: @unchecked Sendable {
     var vcomp: AVMutableVideoComposition?
     if visual {
       let renderer = FrameRenderer(source: natural, project: effectiveProject, pointer: pointerPath, cursor: look,
-                                   backdropImage: backdropImage)
+                                   backdropImage: backdropImage, drawsPointer: !videoHasCursor, timeline: timeline)
       let vc = AVMutableVideoComposition(asset: comp, applyingCIFiltersWithHandler: { req in
         let src = timeline.sourceTime(forOutputTime: req.compositionTime.seconds)
         req.finish(with: renderer.render(source: req.sourceImage, sourceTime: src), context: nil)

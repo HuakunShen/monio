@@ -344,14 +344,15 @@ public struct RenderService: Sendable {
       return ["project": l.url.path, "written": false, "added": 0, "reason": pointer == nil ? "noPointerTrack" : "noUsableClicks"]
     }
     var session = EditSession(project: l.project)
-    do { try session.apply(AutoZoom.replaceAutoCommands(in: l.project, with: regions)) } catch {
+    let drawsCursor = rec.manifest.tracks.first { $0.kind == .video }?.cursorInVideo == false
+    do { try session.apply(AutoZoom.replaceAutoCommands(in: l.project, with: regions, polishCursor: drawsCursor)) } catch {
       throw Failure(.invalidProject, "the zoom regions could not be applied")
     }
     try save(session.project, to: l.url)
     let zooms = session.project.zoomRegions
     return [
       "project": l.url.path, "written": true, "added": zooms.filter { $0.source == "auto" }.count,
-      "zoomRegions": zooms.map { ["id": $0.id, "start": $0.start, "end": $0.end, "scale": $0.scale, "cx": $0.cx, "cy": $0.cy, "source": $0.source] as [String: Any] },
+      "zoomRegions": zooms.map { ["id": $0.id, "start": $0.start, "end": $0.end, "scale": $0.scale, "cx": $0.cx, "cy": $0.cy, "source": $0.source, "follow": $0.follow] as [String: Any] },
     ]
   }
 

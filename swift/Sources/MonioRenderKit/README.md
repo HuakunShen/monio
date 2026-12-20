@@ -26,7 +26,8 @@ not on `message`.
 The default project is `<recording name>.edit.json` beside the recording. To change anything, edit that file. `frame`,
 `export`, `validate` and `autozoom` use an empty project when there is no file yet.
 
-`autozoom` replaces the regions whose `source` is `"auto"` and keeps the others. With no usable click it writes nothing
+`autozoom` replaces the regions whose `source` is `"auto"` and keeps the others. New regions have `follow: true`, and for a
+recording with a separate cursor the `cursor` op gets `clickEffect: true` and, if it was 0, `smoothing: 0.5`. With no usable click it writes nothing
 and reports `"written":false`.
 
 Error codes: `usage`, `badArgument`, `notFound`, `pathOutsideRoot`, `wrongFileType`, `insideRecording`,
@@ -50,8 +51,8 @@ A working example for a recording folder `take.rec` of at least 10 s with id `ta
     { "kind": "cut", "start": 3.0, "end": 3.8 },
     { "kind": "speed", "start": 6.0, "end": 8.0, "factor": 2 },
     { "kind": "crop", "x": 0.0, "y": 0.05, "w": 1.0, "h": 0.95 },
-    { "kind": "cursor", "visible": true, "style": "auto", "scale": 2.0 },
-    { "kind": "zoomRegion", "id": "intro", "start": 1.0, "end": 2.8, "scale": 1.8, "cx": 0.3, "cy": 0.4, "source": "manual" },
+    { "kind": "cursor", "visible": true, "style": "auto", "scale": 2.0, "clickEffect": true, "smoothing": 0.5 },
+    { "kind": "zoomRegion", "id": "intro", "start": 1.0, "end": 2.8, "scale": 1.8, "cx": 0.3, "cy": 0.4, "source": "manual", "follow": true },
     { "kind": "annotation", "shape": "rect", "start": 4.0, "end": 5.5, "x": 0.1, "y": 0.1, "w": 0.3, "h": 0.2,
       "color": { "r": 1, "g": 0.8, "b": 0, "a": 1 }, "lineWidth": 0.006, "filled": false },
     { "kind": "annotation", "shape": "arrow", "start": 4.0, "end": 5.5, "x": 0.6, "y": 0.6, "x2": 0.45, "y2": 0.35 },
@@ -80,11 +81,20 @@ and sizes are 0...1 with the origin at the top-left.
 | `cut` | `start`, `end` | remove a range |
 | `speed` | `start`, `end`, `factor` (0.25...8) | the later op wins where ranges overlap |
 | `crop` | `x`, `y`, `w`, `h` | the last one wins |
-| `cursor` | `visible` (true), `style` (`auto`, `arrow`, `hand`, `dot`), `scale` (1.5; 0.25...8) | the last one wins; applies only to recordings made with a separate cursor |
-| `zoomRegion` | `start`, `end`, `scale` (1...16), `cx`, `cy` (focus), `source` (`manual`, `auto`), `id` | the camera moves in at `start` and out after `end` |
+| `cursor` | `visible` (true), `style` (`auto`, `arrow`, `hand`, `dot`), `scale` (1.5; 0.25...8), `clickEffect` (false), `smoothing` (0; 0...1) | the last one wins; applies only to recordings made with a separate cursor |
+| `zoomRegion` | `start`, `end`, `scale` (1...16), `cx`, `cy` (focus), `source` (`manual`, `auto`), `id`, `follow` (false) | the camera moves in at `start` and out after `end` |
 | `zoomPan` | `keyframes`: `[{time, scale, cx, cy, easing}]` | ignored when any `zoomRegion` exists |
 | `annotation` | `shape` (`rect`, `arrow`, `text`), `start`, `end`, `x`, `y`; rect `w`, `h`; arrow `x2`, `y2`; text `text`, `h` (line height); `color` (`{r, g, b, a}`, all four), `lineWidth` (fraction of height), `filled` | relative to the visible (cropped, zoomed) frame |
 | `audio` | `track` (manifest track id), `gain` (0...4), `muted` | |
+
+- `clickEffect`: a short ring (0.45 s of output) grows from each recorded click, under the cursor. Its size follows the
+  drawn cursor, not the zoom. It is drawn even when `visible` is false.
+- `smoothing`: eases jitter and sharp turns out of the pointer path without lagging behind it. The pointer is still at
+  the recorded position at every click and button release.
+- `follow`: the zoomed camera pans with the pointer, keeps still while it moves near the centre, and stays inside the
+  frame; `cx`, `cy` are where it starts. It needs a pointer track (without one the region stays on `cx`, `cy`).
+
+All three are off when absent.
 
 | render field | meaning |
 | --- | --- |

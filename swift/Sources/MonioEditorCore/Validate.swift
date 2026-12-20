@@ -57,6 +57,9 @@ public extension EditOp {
       if !look.scale.isFinite || !CursorLook.scaleRange.contains(look.scale) {
         r.append(p("badCursorScale", "cursor scale \(look.scale) is outside \(CursorLook.scaleRange.lowerBound)...\(CursorLook.scaleRange.upperBound)"))
       }
+      if !look.smoothing.isFinite || !CursorLook.smoothingRange.contains(look.smoothing) {
+        r.append(p("badCursorSmoothing", "cursor smoothing \(look.smoothing) is outside 0...1"))
+      }
       if !CursorLook.knownStyles.contains(look.style) {
         r.append(p("unknownCursorStyle", "cursor style \"\(look.style)\" is not known; drawn as an arrow"))
       }

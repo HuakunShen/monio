@@ -32,6 +32,7 @@ struct EditBackdropCard: View {
   @State private var draft: [String: Double] = [:]
   /// The colour well reports every movement; the edit waits until it rests.
   @State private var draftColor: RGBA?
+  @State private var showingWallpapers = false
 
   var body: some View {
     MonioSection("Backdrop", systemImage: "photo.on.rectangle") {
@@ -47,6 +48,13 @@ struct EditBackdropCard: View {
             Button("Colour") { edit.setBackgroundColor(draftColor ?? edit.render.background) }.buttonStyle(.soft)
             ForEach(BackdropPreset.all) { swatch($0) }
             Button("Image…") { chooseImage() }.buttonStyle(.soft).disabled(StudioLaunch.options.automated)
+            Button("Wallpaper…") { showingWallpapers = true }.buttonStyle(.soft)
+              .popover(isPresented: $showingWallpapers) {
+                WallpaperPicker { url in
+                  showingWallpapers = false
+                  edit.setWallpaper(from: url)
+                }
+              }
           }
           Text(current).font(.caption).foregroundStyle(.secondary)
           if !edit.backdropNote.isEmpty {
@@ -120,5 +128,49 @@ struct EditBackdropCard: View {
     panel.allowedContentTypes = [.image]
     panel.prompt = "Use as background"
     if panel.runModal() == .OK, let url = panel.url { edit.setBackgroundImage(from: url) }
+  }
+}
+
+private struct WallpaperPicker: View {
+  let choose: (URL) -> Void
+  @State private var wallpapers: [Wallpaper]?
+
+  var body: some View {
+    ScrollView {
+      if let wallpapers {
+        if wallpapers.isEmpty { Text("No desktop pictures were found on this Mac.").foregroundStyle(.secondary).padding() }
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: MonioTheme.Spacing.xs)], spacing: MonioTheme.Spacing.xs) {
+          ForEach(wallpapers) { item in
+            Button { choose(item.url) } label: { WallpaperThumbnail(item: item) }
+              .buttonStyle(.plain).help(item.name).accessibilityLabel("Wallpaper \(item.name)")
+          }
+        }
+        .padding(MonioTheme.Spacing.sm)
+      } else {
+        ProgressView().padding()
+      }
+    }
+    .frame(width: 440, height: 360)
+    .task { wallpapers = await Task.detached { WallpaperLibrary.list() }.value }
+  }
+}
+
+private struct WallpaperThumbnail: View {
+  let item: Wallpaper
+  @State private var image: CGImage?
+
+  var body: some View {
+    VStack(spacing: 4) {
+      ZStack {
+        Color.secondary.opacity(0.15)
+        if let image { Image(decorative: image, scale: 1).resizable().scaledToFill() }
+      }
+      .frame(width: 128, height: 80).clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+      Text(item.name).font(.caption).lineLimit(1).frame(width: 128)
+    }
+    .task {
+      let url = item.url
+      image = await Task.detached { WallpaperLibrary.thumbnail(of: url, maxPixels: 256) }.value
+    }
   }
 }

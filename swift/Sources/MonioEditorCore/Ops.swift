@@ -60,18 +60,37 @@ public struct CursorLook: Codable, Equatable, Sendable {
   /// Default 1.5, valid 0.25...8; 1.0 is the cursor's natural size in the recording.
   public var scale: Double
 
+  /// A short expanding ring at each click, under the cursor. Default false.
+  public var clickEffect: Bool
+  /// Smoothing of the pointer path, 0 (off, the default) to 1. Click positions stay exact.
+  public var smoothing: Double
+
   public static let knownStyles: [String] = ["auto", "arrow", "hand", "dot"]
   public static let scaleRange: ClosedRange<Double> = 0.25...8
+  public static let smoothingRange: ClosedRange<Double> = 0...1
+  /// What "Demo look" and generated auto zooms use.
+  public static let demoSmoothing = 0.5
 
-  public init(visible: Bool = true, style: String = "auto", scale: Double = 1.5) {
+  public init(visible: Bool = true, style: String = "auto", scale: Double = 1.5, clickEffect: Bool = false,
+              smoothing: Double = 0) {
     self.visible = visible; self.style = style; self.scale = scale
+    self.clickEffect = clickEffect; self.smoothing = smoothing
   }
-  enum CodingKeys: String, CodingKey { case visible, style, scale }
+  /// This look with the click effect and smoothing turned on.
+  public var polished: CursorLook {
+    var next = self
+    next.clickEffect = true
+    if next.smoothing <= 0 { next.smoothing = Self.demoSmoothing }
+    return next
+  }
+  enum CodingKeys: String, CodingKey { case visible, style, scale, clickEffect, smoothing }
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     visible = try c.decodeIfPresent(Bool.self, forKey: .visible) ?? true
     style = try c.decodeIfPresent(String.self, forKey: .style) ?? "auto"
     scale = try c.decodeIfPresent(Double.self, forKey: .scale) ?? 1.5
+    clickEffect = try c.decodeIfPresent(Bool.self, forKey: .clickEffect) ?? false
+    smoothing = try c.decodeIfPresent(Double.self, forKey: .smoothing) ?? 0
   }
 }
 
@@ -89,16 +108,20 @@ public struct ZoomRegion: Codable, Equatable, Sendable {
   public var cy: Double
   /// "auto" | "manual"; unknown strings are kept.
   public var source: String
+  /// The camera pans with the pointer while this region is zoomed; `cx`, `cy` are where it starts. Default false.
+  public var follow: Bool
 
-  public init(id: String? = nil, start: Double, end: Double, scale: Double, cx: Double, cy: Double, source: String = "manual") {
+  public init(id: String? = nil, start: Double, end: Double, scale: Double, cx: Double, cy: Double, source: String = "manual",
+              follow: Bool = false) {
     self.id = id ?? Self.newId()
     self.start = start; self.end = end; self.scale = scale; self.cx = cx; self.cy = cy; self.source = source
+    self.follow = follow
   }
   /// 8 characters, lowercase hex.
   public static func newId() -> String {
     String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
   }
-  enum CodingKeys: String, CodingKey { case id, start, end, scale, cx, cy, source }
+  enum CodingKeys: String, CodingKey { case id, start, end, scale, cx, cy, source, follow }
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     let decodedId = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
@@ -109,6 +132,7 @@ public struct ZoomRegion: Codable, Equatable, Sendable {
     cx = try c.decodeIfPresent(Double.self, forKey: .cx) ?? 0.5
     cy = try c.decodeIfPresent(Double.self, forKey: .cy) ?? 0.5
     source = try c.decodeIfPresent(String.self, forKey: .source) ?? "manual"
+    follow = try c.decodeIfPresent(Bool.self, forKey: .follow) ?? false
   }
 }
 

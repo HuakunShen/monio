@@ -261,16 +261,44 @@ final class EditModel: ObservableObject {
     changeRender { $0.gradient = gradient; $0.backgroundImage = nil }
   }
 
-  /// Padding, corners and shadow in proportion to the source, and a gradient, as one undo step.
+  /// Padding, corners and shadow in proportion to the source and a gradient; with a pointer track also the click effect,
+  /// cursor smoothing and following zooms. One undo step.
   func applyDemoLook() {
+    guard let project = session?.project else { return }
     let video = manifest?.tracks.first { $0.kind == .video }
     let side = Double(min(video?.width ?? 1920, video?.height ?? 1080))
-    changeRender {
-      $0.padding = (side * 0.08).rounded()
-      $0.cornerRadius = (side * 0.018).rounded()
-      $0.shadow = ShadowSettings(radius: (side * 0.045).rounded(), offsetY: (side * 0.018).rounded(), opacity: 0.45)
-      $0.gradient = BackdropPreset.all[0].gradient
-      $0.backgroundImage = nil
+    var next = project.render
+    next.padding = (side * 0.08).rounded()
+    next.cornerRadius = (side * 0.018).rounded()
+    next.shadow = ShadowSettings(radius: (side * 0.045).rounded(), offsetY: (side * 0.018).rounded(), opacity: 0.45)
+    next.gradient = BackdropPreset.all[0].gradient
+    next.backgroundImage = nil
+    var commands: [EditCommand] = [.setRender(next)]
+    if hasPointerTrack {
+      commands += ops.enumerated().compactMap { index, op in
+        guard case .zoomRegion(var region) = op, !region.follow else { return nil }
+        region.follow = true
+        return .replace(index: index, .zoomRegion(region))
+      }
+      // Last, because it may add an op.
+      if !videoHasCursor { commands.append(AutoZoom.cursorPolishCommand(in: project)) }
+    }
+    backdropNote = ""
+    apply(.batch(commands))
+  }
+
+  /// Copies a downscaled JPEG of a desktop picture next to the recording and uses it.
+  func setWallpaper(from source: URL) {
+    guard session != nil, projectFolder != nil else { return }
+    let temp = FileManager.default.temporaryDirectory.appendingPathComponent("monio-wallpaper-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: temp) }
+    do {
+      try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+      let jpeg = temp.appendingPathComponent("wallpaper.jpg")
+      try WallpaperLibrary.writeJPEG(of: source, to: jpeg)
+      setBackgroundImage(from: jpeg)
+    } catch {
+      backdropNote = "\(source.lastPathComponent) could not be read as a picture."
     }
   }
 
@@ -323,7 +351,7 @@ final class EditModel: ObservableObject {
       return
     }
     zoomNote = ""
-    apply(AutoZoom.replaceAutoCommands(in: session.project, with: regions))
+    apply(AutoZoom.replaceAutoCommands(in: session.project, with: regions, polishCursor: !videoHasCursor))
   }
 
   private func whyNoZooms() -> String {

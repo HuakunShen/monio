@@ -20,6 +20,11 @@ final class FrameRenderer: @unchecked Sendable {
   let settings: RenderSettings
   let pointer: PointerPath?
   let cursor: CursorLook
+  /// False when the cursor is already in the video pixels: nothing is drawn for the pointer, it only steers the camera.
+  private let drawsPointer: Bool
+  private let drawn: SmoothedPointerPath?
+  private let camera: ZoomCamera?
+  private let rings: [(click: PointerClickPoint, duration: Double)]
   private let backdrop: CIImage
   private let mask: CIImage?
   private let space = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -37,7 +42,7 @@ final class FrameRenderer: @unchecked Sendable {
   }
 
   init(source: CGSize, project: EditProject, pointer: PointerPath? = nil, cursor: CursorLook? = nil,
-       backdropImage: CGImage? = nil) {
+       backdropImage: CGImage? = nil, drawsPointer: Bool = true, timeline: ResolvedTimeline? = nil) {
     srcSize = source
     crop = project.crop
     keyframes = project.zoomKeyframes
@@ -45,7 +50,31 @@ final class FrameRenderer: @unchecked Sendable {
     annotations = project.annotations
     settings = project.render
     self.pointer = pointer
-    self.cursor = cursor ?? CursorLook()
+    let look = cursor ?? CursorLook()
+    self.cursor = look
+    self.drawsPointer = drawsPointer
+    let drawn = pointer.map { SmoothedPointerPath(path: $0, smoothing: drawsPointer ? look.smoothing : 0) }
+    self.drawn = drawn
+    let followed = project.zoomRegions
+    if let drawn, followed.contains(where: \.follow) {
+      let crop = project.crop
+      camera = ZoomCamera(regions: followed) { t in
+        guard let p = drawn.state(at: t) else { return nil }
+        let x = (p.x - (crop?.x ?? 0)) / (crop?.w ?? 1), y = (p.y - (crop?.y ?? 0)) / (crop?.h ?? 1)
+        return (min(max(x, 0), 1), min(max(y, 0), 1))
+      }
+    } else { camera = nil }
+    // The ring lasts the same time in the output whatever the speed there; a click that was cut out has none.
+    var rings: [(click: PointerClickPoint, duration: Double)] = []
+    if drawsPointer, look.clickEffect {
+      for c in pointer?.clicks ?? [] {
+        guard let timeline else { rings.append((c, ClickRing.duration)); continue }
+        if let piece = timeline.pieces.first(where: { c.t >= $0.srcStart && c.t <= $0.srcEnd }) {
+          rings.append((c, ClickRing.duration * piece.speed))
+        }
+      }
+    }
+    self.rings = rings
     var cw = source.width, ch = source.height
     if let c = crop { cw = (c.w * source.width).rounded(); ch = (c.h * source.height).rounded() }
     contentSize = CGSize(width: cw, height: ch)
@@ -86,6 +115,7 @@ final class FrameRenderer: @unchecked Sendable {
 
   /// Camera at `sourceTime`: zoom regions when present, otherwise the legacy zoomPan keyframes.
   func zoomState(at sourceTime: Double) -> ZoomState {
+    if let camera { return camera.state(at: sourceTime) }
     if !regions.isEmpty { return ZoomRegions.state(at: sourceTime, regions: regions) }
     return ZoomPan.state(at: sourceTime, keyframes: keyframes)
   }
@@ -131,15 +161,27 @@ final class FrameRenderer: @unchecked Sendable {
     img = img.cropped(to: CGRect(x: 0, y: 0, width: cw, height: ch))
     let fit = contentRect.width / cw
     img = img.transformed(by: CGAffineTransform(scaleX: fit, y: fit)).transformed(by: CGAffineTransform(translationX: contentRect.minX, y: contentRect.minY))
-    // Drawn cursor: top-most content element, in canvas space, sized in output space (no zoom factor), clipped to the content.
-    if let pointer, cursor.visible, let st = pointer.state(at: sourceTime) {
-      let heightPx = pointer.naturalHeightNorm * Double(contentRect.height) * cursor.scale
-      let shape = CursorGlyph.shape(style: cursor.style, recordedKind: st.kind)
-      if let g = glyphCache.glyph(shape, heightPx: heightPx) {
-        let p = canvasPoint(nx: st.x, ny: st.y, sourceTime: sourceTime)
-        let placed = g.image.transformed(by: CGAffineTransform(translationX: p.x - g.hotSpot.x, y: p.y - g.hotSpot.y))
-          .cropped(to: contentRect)
-        img = placed.composited(over: img)
+    // Click rings, then the drawn cursor on top: both in canvas space, sized in output space (no zoom factor), clipped to
+    // the content.
+    if let pointer, drawsPointer {
+      let naturalPx = pointer.naturalHeightNorm * Double(contentRect.height) * cursor.scale
+      for ring in rings {
+        let progress = (sourceTime - ring.click.t) / ring.duration
+        guard progress >= 0, progress < 1, let image = ClickRing.image(progress: progress, cursorHeightPx: naturalPx, space: space)
+        else { continue }
+        let p = canvasPoint(nx: ring.click.x, ny: ring.click.y, sourceTime: sourceTime)
+        let half = Double(image.width) / 2
+        img = CIImage(cgImage: image).transformed(by: CGAffineTransform(translationX: p.x - half, y: p.y - half))
+          .cropped(to: contentRect).composited(over: img)
+      }
+      if cursor.visible, let st = drawn?.state(at: sourceTime) {
+        let shape = CursorGlyph.shape(style: cursor.style, recordedKind: st.kind)
+        if let g = glyphCache.glyph(shape, heightPx: naturalPx) {
+          let p = canvasPoint(nx: st.x, ny: st.y, sourceTime: sourceTime)
+          let placed = g.image.transformed(by: CGAffineTransform(translationX: p.x - g.hotSpot.x, y: p.y - g.hotSpot.y))
+            .cropped(to: contentRect)
+          img = placed.composited(over: img)
+        }
       }
     }
     if let mask {

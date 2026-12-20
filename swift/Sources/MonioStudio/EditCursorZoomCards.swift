@@ -8,6 +8,7 @@ struct EditCursorCard: View {
   @ObservedObject var edit: EditModel
   /// The size while the slider is dragged; one edit (and one undo step) is made on release.
   @State private var draftScale: Double?
+  @State private var draftSmoothing: Double?
 
   private static let styles = [("auto", "Auto"), ("arrow", "Arrow"), ("hand", "Hand"), ("dot", "Dot")]
 
@@ -45,6 +46,20 @@ struct EditCursorCard: View {
           .frame(maxWidth: 280)
           Text(String(format: "%.1fx", scale)).font(.system(.caption, design: .monospaced))
         }
+      }
+      .disabled(!look.visible)
+      Toggle("Click ripple", isOn: Binding(get: { look.clickEffect }, set: { change { $0.clickEffect = $1 }($0) }))
+      HStack(spacing: MonioTheme.Spacing.xs) {
+        Text("Smoothing")
+        Slider(value: Binding(get: { draftSmoothing ?? look.smoothing }, set: { draftSmoothing = $0 }), in: 0...1) { editing in
+          if !editing, let value = draftSmoothing {
+            change { $0.smoothing = $1 }(value)
+            draftSmoothing = nil
+          }
+        }
+        .frame(maxWidth: 280)
+        Text((draftSmoothing ?? look.smoothing) > 0 ? "\(Int(((draftSmoothing ?? look.smoothing) * 100).rounded()))%" : "Off")
+          .font(.system(.caption, design: .monospaced))
       }
       .disabled(!look.visible)
     }
@@ -98,6 +113,14 @@ struct EditZoomCard: View {
       stepper("End", String(format: "%.1f s", region.end), region, \.end, step: 0.1,
         in: (region.start + 0.1)...max(region.start + 0.1, edit.sourceDuration))
       stepper("Scale", String(format: "%.1fx", region.scale), region, \.scale, step: 0.1, in: 1...16)
+      Toggle("Follow", isOn: Binding(
+        get: { region.follow },
+        set: {
+          var next = region
+          next.follow = $0
+          edit.updateZoomRegion(next)
+        }))
+        .disabled(!edit.hasPointerTrack)
       MonioPill(region.source == "auto" ? "Auto" : "Manual", tint: region.source == "auto" ? .blue : .orange)
       Spacer()
       Button("Jump to") { edit.jump(to: region) }.buttonStyle(.soft)

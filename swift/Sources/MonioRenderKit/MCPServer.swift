@@ -98,8 +98,8 @@ public struct MCPServer: Sendable {
     Tool(name: "set_project", description: """
       Replace the whole edit project. It is validated first and written only if valid. Start from get_project. \
       ops: {kind:"trim",in,out} {kind:"cut",start,end} {kind:"speed",start,end,factor:0.25..8} {kind:"crop",x,y,w,h} \
-      {kind:"cursor",visible,style:"auto"|"arrow"|"hand"|"dot",scale:0.25..8} \
-      {kind:"zoomRegion",start,end,scale:1..16,cx,cy,source:"manual"|"auto",id} \
+      {kind:"cursor",visible,style:"auto"|"arrow"|"hand"|"dot",scale:0.25..8,clickEffect,smoothing:0..1} \
+      {kind:"zoomRegion",start,end,scale:1..16,cx,cy,source:"manual"|"auto",id,follow} \
       {kind:"annotation",shape:"rect"|"arrow"|"text",start,end,x,y,w,h,x2,y2,text,color:{r,g,b,a},lineWidth,filled} \
       {kind:"audio",track,gain,muted}. render: {width,height,fps,background:{r,g,b,a},padding,cornerRadius,\
       shadow:{radius,offsetY,opacity},gradient:{colors:[{r,g,b,a},...],angle},backgroundImage}. backgroundImage is an \

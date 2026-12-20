@@ -9,6 +9,7 @@ Native screen recording and the MonioStudio editor (macOS). The `monio` crate AP
 - Editor: `cursor` (shape, size, show or hide) and `zoomRegion` (start, end, scale, focus; `auto` or `manual`) edit operations. Auto zoom is generated from clicks; a generated zoom that overlaps a zoom the user has edited is skipped.
 - Export and preview: the cursor is drawn at export when the video has none. Preview and export share one render plan, so the preview frame is the frame that export writes.
 - MonioStudio: the Record page has an "Editable cursor and auto zoom" option (on by default). The Edit page has Cursor and Zoom cards.
+- Editor: optional click rings and cursor smoothing (`clickEffect`, `smoothing` on `cursor`) and zooms that pan with the pointer (`follow` on `zoomRegion`); "Demo look" and generated auto zooms turn them on, and older projects render as before. The Backdrop card can use an installed desktop picture.
 - Troubleshooting for these features is in `skills/monio/SKILL.md`.
 
 ## 0.3.0

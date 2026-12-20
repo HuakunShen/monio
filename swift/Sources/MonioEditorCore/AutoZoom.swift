@@ -9,6 +9,8 @@ public struct AutoZoomOptions: Equatable, Sendable {
   public var mergeGap = 2.0
   public var mergeDistance = 0.28
   public var ignoreTailSec = 0.5
+  /// Generated regions pan with the pointer.
+  public var follow = true
   public init() {}
 }
 
@@ -56,15 +58,17 @@ public enum AutoZoom {
       let n = Double(g.count)
       let cx = g.reduce(0.0) { $0 + $1.x } / n
       let cy = g.reduce(0.0) { $0 + $1.y } / n
-      out.append(ZoomRegion(start: start, end: end, scale: options.scale, cx: cx, cy: cy, source: "auto"))
+      out.append(ZoomRegion(start: start, end: end, scale: options.scale, cx: cx, cy: cy, source: "auto", follow: options.follow))
     }
     return out
   }
 
   /// The edit commands that replace every `source == "auto"` region with `regions` (manual ones stay).
   /// Always a `.batch`, so applying it is one undo step.
-  public static func replaceAutoCommands(in project: EditProject, with regions: [ZoomRegion]) -> EditCommand {
+  public static func replaceAutoCommands(in project: EditProject, with regions: [ZoomRegion], polishCursor: Bool = false) -> EditCommand {
     var cmds: [EditCommand] = []
+    // First, while the indices of `project` still hold.
+    if polishCursor { cmds.append(cursorPolishCommand(in: project)) }
     // Highest index first, so each removal leaves the earlier indices valid.
     for (i, op) in project.ops.enumerated().reversed() {
       if case .zoomRegion(let r) = op, r.source == "auto" { cmds.append(.remove(index: i)) }
@@ -76,5 +80,14 @@ public enum AutoZoom {
     let manual = project.zoomRegions.filter { $0.source != "auto" }
     for r in ordered where !manual.contains(where: { r.start < $0.end && $0.start < r.end }) { cmds.append(.add(.zoomRegion(r))) }
     return .batch(cmds)
+  }
+
+  /// Turns the click effect and smoothing on in the cursor op that wins, adding one when there is none. For recordings
+  /// whose cursor is drawn at render time.
+  public static func cursorPolishCommand(in project: EditProject) -> EditCommand {
+    let look = (project.cursorLook ?? CursorLook()).polished
+    let last = project.ops.lastIndex { if case .cursor = $0 { return true } else { return false } }
+    if let last { return .replace(index: last, .cursor(look)) }
+    return .add(.cursor(look))
   }
 }
