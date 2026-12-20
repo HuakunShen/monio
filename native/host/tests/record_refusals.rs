@@ -360,6 +360,163 @@ fn malformed_params_are_bad_requests() {
 }
 
 #[test]
+fn bad_cursor_mode_is_bad_params() {
+    let h = host("curbad", Opts::default());
+    let mut c = h.client("curbad");
+    let t = ready(&mut c);
+    for v in [
+        json!("hidden"),
+        json!("Embedded"),
+        json!(""),
+        json!(1),
+        json!(true),
+        json!(["both"]),
+        json!({"mode": "separate"}),
+    ] {
+        let e = rpc_err(c.call("record.start", json!({"target": t, "cursor": v})));
+        assert_eq!(
+            (e.code, e.reason.as_deref()),
+            (ErrorCode::BadRequest, Some("badParams")),
+            "{v}"
+        );
+    }
+    assert!(
+        entries(&h.rec, "partial").is_empty(),
+        "a bad cursor mode never starts a recording"
+    );
+    assert!(
+        c.call("record.list", json!({})).unwrap()["recordings"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // Positive control: every named mode is accepted; null and missing mean embedded.
+    for (cursor, want) in [
+        (json!("embedded"), "embedded"),
+        (json!("separate"), "separate"),
+        (json!("both"), "both"),
+        (json!(null), "embedded"),
+    ] {
+        let r = c
+            .call("record.start", json!({"target": t, "cursor": cursor}))
+            .unwrap();
+        assert_eq!(
+            (r["state"].as_str(), r["cursor"].as_str()),
+            (Some("recording"), Some(want)),
+            "{r}"
+        );
+        let id = r["recordingId"].as_str().unwrap();
+        let s = c.call("record.stop", json!({"recordingId": id})).unwrap();
+        assert_eq!(s["state"], "done", "{s}");
+        assert_eq!(s["cursor"], want, "{s}");
+    }
+}
+
+#[test]
+fn cursor_without_video_is_bad_params() {
+    let h = host("curvid", Opts::default());
+    let mut c = h.client("curvid");
+    let t = ready(&mut c);
+    for mode in ["separate", "both"] {
+        for p in [
+            json!({"video": false, "systemAudio": true, "cursor": mode}),
+            json!({"video": false, "cursor": mode}),
+        ] {
+            let e = rpc_err(c.call("record.start", p.clone()));
+            assert_eq!(
+                (e.code, e.reason.as_deref()),
+                (ErrorCode::BadRequest, Some("badParams")),
+                "{p}"
+            );
+        }
+    }
+    assert!(entries(&h.rec, "partial").is_empty());
+    assert!(
+        c.call("record.list", json!({})).unwrap()["recordings"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // Positive control: audio-only with an embedded cursor is accepted.
+    let r = c
+        .call(
+            "record.start",
+            json!({"video": false, "systemAudio": true, "cursor": "embedded"}),
+        )
+        .unwrap();
+    assert_eq!(
+        (r["state"].as_str(), r["cursor"].as_str()),
+        (Some("recording"), Some("embedded")),
+        "{r}"
+    );
+    let id = r["recordingId"].as_str().unwrap();
+    assert_eq!(
+        c.call("record.stop", json!({"recordingId": id})).unwrap()["state"],
+        "done"
+    );
+    // Positive control: video with a separate pointer track is accepted.
+    let r = c
+        .call(
+            "record.start",
+            json!({"target": t, "video": true, "cursor": "separate"}),
+        )
+        .unwrap();
+    assert_eq!(
+        (r["state"].as_str(), r["cursor"].as_str()),
+        (Some("recording"), Some("separate")),
+        "{r}"
+    );
+    let id = r["recordingId"].as_str().unwrap();
+    assert_eq!(
+        c.call("record.stop", json!({"recordingId": id})).unwrap()["state"],
+        "done"
+    );
+}
+
+#[test]
+fn client_request_id_with_a_different_cursor_is_a_conflict() {
+    let h = host("curcid", Opts::default());
+    let mut c = h.client("curcid");
+    let t = ready(&mut c);
+    let first = c
+        .call(
+            "record.start",
+            json!({"target": t, "clientRequestId": "req-cur"}),
+        )
+        .unwrap();
+    let id = first["recordingId"].as_str().unwrap().to_string();
+    // Same clientRequestId with another cursor mode is a parameter conflict.
+    for cursor in ["separate", "both"] {
+        let e = rpc_err(c.call(
+            "record.start",
+            json!({"target": t, "clientRequestId": "req-cur", "cursor": cursor}),
+        ));
+        assert_eq!(
+            (e.code, e.reason.as_deref()),
+            (ErrorCode::Conflict, Some("wrongState")),
+            "{cursor}"
+        );
+    }
+    // Positive control: the request was refused as a parameter conflict, not by consuming the id or
+    // disturbing the live recording.
+    let st = state(&mut c, &id);
+    assert_eq!(
+        st["state"], "recording",
+        "the live recording survives the conflict: {st}"
+    );
+    assert_eq!(st["recordingId"].as_str(), Some(id.as_str()), "{st}");
+    assert_eq!(
+        entries(&h.rec, "partial").len(),
+        1,
+        "only the first recording has a partial directory"
+    );
+    assert_eq!(
+        c.call("record.stop", json!({"recordingId": id})).unwrap()["state"],
+        "done"
+    );
+}
+
+#[test]
 fn no_session_is_not_authorized() {
     let h = host("nos", Opts::default());
     let mut c = h.client("nos");

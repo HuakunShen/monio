@@ -30,15 +30,19 @@ public struct RecordOptions: Sendable {
   public var pointerTrack: PointerTrackOptions? = nil
   /// Opt-in annotation event sidecar recording (`annotations.jsonl`, A4). Off by default.
   public var annotationTrack: AnnotationTrackOptions? = nil
+  /// Whether the system cursor is burned into the video pixels; written on the video track. `nil` omits the key.
+  public var cursorInVideo: Bool? = nil
   public init(video: Bool = true, fps: Int = 30, systemAudioSampleRate: Int? = nil, micSampleRate: Int? = nil, fragmentInterval: TimeInterval? = 1.0,
               driftCorrection: Bool = false, driftCorrectionConfig: DriftCorrector.Config = .init(),
-              pointerTrack: PointerTrackOptions? = nil, annotationTrack: AnnotationTrackOptions? = nil) {
+              pointerTrack: PointerTrackOptions? = nil, annotationTrack: AnnotationTrackOptions? = nil,
+              cursorInVideo: Bool? = nil) {
     self.video = video; self.fps = fps; self.systemAudioSampleRate = systemAudioSampleRate; self.micSampleRate = micSampleRate
     self.fragmentInterval = fragmentInterval
     self.driftCorrection = driftCorrection
     self.driftCorrectionConfig = driftCorrectionConfig
     self.pointerTrack = pointerTrack
     self.annotationTrack = annotationTrack
+    self.cursorInVideo = cursorInVideo
   }
 }
 
@@ -85,6 +89,7 @@ public final class RecordSession: @unchecked Sendable {
   public var droppedVideo: Int { lock.lock(); defer { lock.unlock() }; return movie?.droppedVideo ?? 0 }
   public var droppedAudio: Int { lock.lock(); defer { lock.unlock() }; return (movie?.droppedAudio ?? 0) + (sysAudioFile?.dropped ?? 0) + (mic?.dropped ?? 0) }
   public var pointerSampleCount: Int { lock.lock(); defer { lock.unlock() }; return pointerWriter?.sampleCount ?? 0 }
+  public var pointerClickCount: Int { lock.lock(); defer { lock.unlock() }; return pointerWriter?.clickCount ?? 0 }
   public var droppedPointerSamples: Int { lock.lock(); defer { lock.unlock() }; return pointerWriter?.droppedSamples ?? 0 }
   public var annotationEventCount: Int { lock.lock(); defer { lock.unlock() }; return annotationWriter?.eventCount ?? 0 }
   public var droppedAnnotationEvents: Int { lock.lock(); defer { lock.unlock() }; return annotationWriter?.droppedEvents ?? 0 }
@@ -176,20 +181,37 @@ public final class RecordSession: @unchecked Sendable {
   }
 
   /// Appends an opt-in pointer event sample when `options.pointerTrack` was configured. Returns false when disabled or paused.
+  /// `visible: false` marks a sample taken while the pointer is outside the capture target; `kind` is the recorded cursor
+  /// kind (omitted for an arrow).
   @discardableResult
-  public func appendPointer(x: Double, y: Double, event: PointerEventKind, button: String? = nil, displayId: String? = nil, hostNs: UInt64? = nil) -> Bool {
+  public func appendPointer(x: Double, y: Double, event: PointerEventKind, button: String? = nil, displayId: String? = nil,
+                            visible: Bool? = nil, kind: String? = nil, hostNs: UInt64? = nil) -> Bool {
     lock.lock()
     let resolvedHost = hostNs ?? now()
     guard _state == .starting || _state == .recording, let pw = pointerWriter, let ms = clockOfferMediaNs(resolvedHost) else {
       lock.unlock(); return false
     }
-    let ok = pw.appendSample(mediaNs: ms, x: x, y: y, event: event, button: button, displayId: displayId)
+    let ok = pw.appendSample(mediaNs: ms, x: x, y: y, event: event, button: button, displayId: displayId,
+                             visible: visible, kind: kind)
     var cbs: [() -> Void] = []
     if ok && !options.video {
       if ms > lastVideoMediaNs { lastVideoMediaNs = ms }
       cbs = firstSampleLocked()
     }
     lock.unlock(); cbs.forEach { $0() }
+    return ok
+  }
+
+  /// Appends one real click (a time in the past) when `options.pointerTrack` was configured. Dropped while paused or
+  /// before the first frame, like any other pointer sample.
+  @discardableResult
+  public func appendPointerClick(x: Double, y: Double, button: String? = "left", hostNs: UInt64) -> Bool {
+    lock.lock()
+    guard _state == .starting || _state == .recording, let pw = pointerWriter, let ms = clockOfferMediaNs(hostNs) else {
+      lock.unlock(); return false
+    }
+    let ok = pw.appendClick(mediaNs: ms, x: x, y: y, button: button)
+    lock.unlock()
     return ok
   }
 
@@ -292,12 +314,15 @@ public final class RecordSession: @unchecked Sendable {
     var frames = 0, dropped = 0
     var ok = true, anyFile = false
     var failureText = ""
+    /// Last pointer sample, when a pointer file was written: with a hidden cursor the tail of the take has no frames.
+    var pointerLastMediaNs: UInt64?
     if let movie {
       frames = movie.framesWritten; dropped = movie.droppedVideo
       if movie.finish() != nil {
         anyFile = true
         tracks.append(ManifestTrack(id: "video", kind: .video, file: "video.mp4", trackIndex: 0, codec: "h264", width: movie.width, height: movie.height,
-                                    fpsNominal: Double(options.fps), framesWritten: frames, framesDropped: dropped))
+                                    fpsNominal: Double(options.fps), framesWritten: frames, framesDropped: dropped,
+                                    cursorInVideo: options.cursorInVideo))
         if let sr = options.systemAudioSampleRate {
           tracks.append(Self.audioTrack(id: "system-audio", file: "video.mp4", trackIndex: 1, sampleRate: sr, channels: 2,
                                         chunksDropped: movie.droppedAudio, drift: sysDriftCorrector))
@@ -307,7 +332,8 @@ public final class RecordSession: @unchecked Sendable {
         ok = false
         failureText = movie.failureDescription ?? "writer failed"
         tracks.append(ManifestTrack(id: "video", kind: .video, file: "video.mp4", trackIndex: 0, codec: "h264", width: movie.width, height: movie.height,
-                                    fpsNominal: Double(options.fps), framesWritten: frames, framesDropped: dropped))
+                                    fpsNominal: Double(options.fps), framesWritten: frames, framesDropped: dropped,
+                                    cursorInVideo: options.cursorInVideo))
       }
     }
     if let f = sysAudioFile, f.finish() != nil, let sr = options.systemAudioSampleRate {
@@ -322,6 +348,7 @@ public final class RecordSession: @unchecked Sendable {
     }
     if let pw = pointerWriter, pw.finish() != nil {
       anyFile = true
+      pointerLastMediaNs = pw.lastSampleMediaNs
       tracks.append(ManifestTrack(id: "pointer", kind: .pointer, file: "pointer.json", sampleCount: pw.sampleCount,
                                   coordinateSpace: pw.coordinateSpace, includeClicks: pw.includeClicks, includeKeys: pw.includeKeys))
     }
@@ -344,7 +371,11 @@ public final class RecordSession: @unchecked Sendable {
       if !anyFile { try? fm.removeItem(at: partialURL) }
       return SessionResult(state: .failed, recURL: nil, manifest: nil)
     }
-    let mediaEnd = Double(lastVideoMediaNs) / 1e9 + (options.video ? 1.0 / Double(max(1, options.fps)) : 0)
+    var mediaEnd = Double(lastVideoMediaNs) / 1e9 + (options.video ? 1.0 / Double(max(1, options.fps)) : 0)
+    // A hidden cursor produces no frames while the pointer moves: the take runs to the last pointer sample.
+    if let lastPointerNs = pointerLastMediaNs, options.video {
+      mediaEnd = max(mediaEnd, Double(lastPointerNs) / 1e9)
+    }
     var segs: [ManifestSegment] = []
     var cursor = 0.0
     for p in clock.pauses {

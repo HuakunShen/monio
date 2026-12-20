@@ -36,6 +36,12 @@ let sendData: @Sendable (Data) -> Void = { d in
   }
 }
 
+/// Runs the main run loop on the real main thread (unlike `dispatchMain()`), because the pointer sampler reads the
+/// cursor shape with AppKit on the main queue. The process ends through `exit` in the reader or signal handlers.
+func runMainLoop() -> Never {
+  while true { CFRunLoopRun() }
+}
+
 if workerV2 {
   let worker = RecordWorkerCore(defaultSource: source, launchDir: launchDir, send: sendData)
   let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
@@ -61,7 +67,7 @@ if workerV2 {
   }
   reader.stackSize = 1 << 20
   reader.start()
-  dispatchMain()
+  runMainLoop()
 }
 
 let core = RecordHelperCore(source: source, launchDir: launchDir, send: sendData)
@@ -90,4 +96,4 @@ let reader = Thread {
 }
 reader.stackSize = 1 << 20
 reader.start()
-dispatchMain()
+runMainLoop()

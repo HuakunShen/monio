@@ -372,6 +372,37 @@ impl RecordLimits {
 
 // ---------------------------------------------------------------- spec, handle, outcome, trait
 
+/// Whether the cursor is burned into the video pixels, sampled as a separate pointer track, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CursorMode {
+    /// Cursor in the video pixels only; no pointer track (default).
+    #[default]
+    Embedded,
+    /// Clean video pixels; the cursor is drawn from the pointer track at export.
+    Separate,
+    /// Cursor stays in the video pixels and a pointer track is also written (drives auto zoom).
+    Both,
+}
+
+impl CursorMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Embedded => "embedded",
+            Self::Separate => "separate",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "embedded" => Some(Self::Embedded),
+            "separate" => Some(Self::Separate),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordSpec {
     pub recording_id: Option<String>,
@@ -381,6 +412,8 @@ pub struct RecordSpec {
     pub video: bool,
     pub system_audio: bool,
     pub mic: bool,
+    /// Cursor handling for this recording; `Embedded` is the default and matches legacy behaviour.
+    pub cursor: CursorMode,
     pub limits: RecordLimits,
     pub output_dir: PathBuf,
 }
@@ -1162,6 +1195,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cursor_mode_names_round_trip_and_default_is_embedded() {
+        assert_eq!(CursorMode::default(), CursorMode::Embedded);
+        for m in [CursorMode::Embedded, CursorMode::Separate, CursorMode::Both] {
+            assert_eq!(CursorMode::parse(m.as_str()), Some(m), "{m:?}");
+        }
+        for s in ["", "Embedded", "hidden", "all"] {
+            assert_eq!(CursorMode::parse(s), None, "{s:?}");
+        }
+    }
+
     // ------------------------------------------------------------ fs helpers
 
     static N: AtomicU64 = AtomicU64::new(0);
@@ -1192,6 +1236,7 @@ mod tests {
             video: true,
             system_audio: true,
             mic: false,
+            cursor: CursorMode::Embedded,
             limits: RecordLimits {
                 max_duration_s: secs,
                 ..Default::default()
