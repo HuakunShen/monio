@@ -72,7 +72,9 @@ public enum AutoZoom {
     let ordered = regions.enumerated().sorted {
       $0.element.start != $1.element.start ? $0.element.start < $1.element.start : $0.offset < $1.offset
     }.map(\.element)
-    for r in ordered { cmds.append(.add(.zoomRegion(r))) }
+    // A generated region never lands on top of one the user owns (typically an automatic one they edited).
+    let manual = project.zoomRegions.filter { $0.source != "auto" }
+    for r in ordered where !manual.contains(where: { r.start < $0.end && $0.start < r.end }) { cmds.append(.add(.zoomRegion(r))) }
     return .batch(cmds)
   }
 }

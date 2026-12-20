@@ -27,6 +27,13 @@ final class CursorRenderTests: XCTestCase {
                          meanColor(b, x: x, y: y, w: min(1 - x, 2 * halfW), h: min(1 - y, 2 * halfH)))
   }
 
+  /// A lossless frame from the same render plan as the export. Pixel-exact checks use it because two H.264 encodes of
+  /// the same picture can differ by hundreds of pixels at the hard wrap edges of the test gradient.
+  private func still(_ rec: URL, _ ops: [EditOp], render: RenderSettings, at t: Double) async throws -> CGImage {
+    let plan = try await RenderPlan.build(recFolder: rec, project: project(rec, ops, render: render))
+    return try await PreviewRenderer(plan: plan).image(atOutputTime: t)
+  }
+
   func testSeparateCursorIsDrawnAtThePointerPosition() async throws {
     // No cursor op: a separate-cursor recording still draws the default cursor.
     let rec = try Fixture.makeCursorRec(id: "sep-\(UUID().uuidString.prefix(6))", seconds: 2)
@@ -97,15 +104,14 @@ final class CursorRenderTests: XCTestCase {
 
   func testHiddenCursorOpExportsWithoutCursor() async throws {
     let rec = try Fixture.makeCursorRec(id: "hid-\(UUID().uuidString.prefix(6))", seconds: 2)
-    let hidden = try await run(rec, [.cursor(CursorLook(visible: false, style: "hand", scale: 4))], render: big)
     // Reference through the same pipeline: a copy of the take whose pointer is never visible, so nothing can be drawn.
     let ref = try Fixture.copy(of: rec)
     let pointerURL = ref.appendingPathComponent("pointer.json")
     var sidecar = try PointerTrackCodec.decode(Data(contentsOf: pointerURL))
     for i in sidecar.samples.indices { sidecar.samples[i].visible = false }
     try PointerTrackCodec.encode(sidecar).write(to: pointerURL)
-    let empty = try await run(ref, [.cursor(CursorLook(visible: true, style: "hand", scale: 4))], render: big)
-    let a = try await frame(hidden, at: 1.0), b = try await frame(empty, at: 1.0)
+    let a = try await still(rec, [.cursor(CursorLook(visible: false, style: "hand", scale: 4))], render: big, at: 1.0)
+    let b = try await still(ref, [.cursor(CursorLook(visible: true, style: "hand", scale: 4))], render: big, at: 1.0)
     XCTAssertLessThan(diffPixelCount(a, b, threshold: 40), 10, "a hidden cursor op draws nothing")
   }
 

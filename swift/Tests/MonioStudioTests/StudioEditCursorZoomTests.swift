@@ -159,7 +159,8 @@ final class EditCursorZoomTests: XCTestCase {
     let manual = try XCTUnwrap(model.zoomRegions.first)
     model.generateAutoZoom()
     model.generateAutoZoom()
-    XCTAssertEqual(model.zoomRegions.count, 3)
+    // The manual region at 4 s covers one click group, so only the other one is generated, once.
+    XCTAssertEqual(model.zoomRegions.map(\.source).sorted(), ["auto", "manual"])
     XCTAssertTrue(model.zoomRegions.contains(manual))
   }
 

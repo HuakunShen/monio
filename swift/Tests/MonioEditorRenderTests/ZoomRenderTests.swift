@@ -23,6 +23,13 @@ final class ZoomRenderTests: XCTestCase {
                          meanColor(b, x: x, y: y, w: min(1 - x, 2 * halfW), h: min(1 - y, 2 * halfH)))
   }
 
+  /// A lossless frame from the same render plan as the export. Pixel-exact checks use it because two H.264 encodes of
+  /// the same picture can differ by hundreds of pixels at the hard wrap edges of the test gradient.
+  private func still(_ rec: URL, _ ops: [EditOp], render: RenderSettings, at t: Double) async throws -> CGImage {
+    let plan = try await RenderPlan.build(recFolder: rec, project: project(rec, ops, render: render))
+    return try await PreviewRenderer(plan: plan).image(atOutputTime: t)
+  }
+
   func testZoomRegionMagnifiesAroundItsFocus() async throws {
     let rec = try Fixture.make(id: "zoom-\(UUID().uuidString.prefix(6))", seconds: 3, width: 320, height: 180)
     let t = 5.0 / 30.0  // exact frame 5: blue offset is small enough that the gradient does not wrap in the sampled range
@@ -64,10 +71,10 @@ final class ZoomRenderTests: XCTestCase {
     let look = CursorLook(visible: true, style: "arrow", scale: 3)
     // At t = 1.0 the pointer is at (0.5, 0.5) and the zoom focus is the same point: only the camera scale changes.
     let region = ZoomRegion(start: 0, end: 2, scale: 3, cx: 0.5, cy: 0.5)
-    let plain = try await frame(try await run(rec, [.cursor(look), .cursor(CursorLook(visible: false))], render: r), at: 1.0)
-    let plainShown = try await frame(try await run(rec, [.cursor(look)], render: r), at: 1.0)
-    let zoomShown = try await frame(try await run(rec, [.cursor(look), .zoomRegion(region)], render: r), at: 1.0)
-    let zoomHidden = try await frame(try await run(rec, [.cursor(CursorLook(visible: false)), .zoomRegion(region)], render: r), at: 1.0)
+    let plain = try await still(rec, [.cursor(look), .cursor(CursorLook(visible: false))], render: r, at: 1.0)
+    let plainShown = try await still(rec, [.cursor(look)], render: r, at: 1.0)
+    let zoomShown = try await still(rec, [.cursor(look), .zoomRegion(region)], render: r, at: 1.0)
+    let zoomHidden = try await still(rec, [.cursor(CursorLook(visible: false)), .zoomRegion(region)], render: r, at: 1.0)
     XCTAssertLessThan(colorDistance(meanColor(plain, x: 0, y: 0, w: 1, h: 1), meanColor(plainShown, x: 0, y: 0, w: 1, h: 1)), 5)
     let b1 = try XCTUnwrap(diffPixelBounds(plainShown, plain, threshold: 40))
     let b2 = try XCTUnwrap(diffPixelBounds(zoomShown, zoomHidden, threshold: 40))
@@ -86,8 +93,8 @@ final class ZoomRenderTests: XCTestCase {
     // Zoom scale 2 focused at (0.4, 0.5). At t = 1.0 the pointer is at (0.5, 0.5): the visible viewport is
     // x 0.15...0.65, so the pointer appears at (0.5 - 0.15) * 2 = 0.7 across, centred vertically.
     let region = ZoomRegion(start: 0, end: 2, scale: 2, cx: 0.4, cy: 0.5)
-    let shown = try await frame(try await run(rec, [.cursor(look), .zoomRegion(region)], render: r), at: 1.0)
-    let hidden = try await frame(try await run(rec, [.cursor(CursorLook(visible: false)), .zoomRegion(region)], render: r), at: 1.0)
+    let shown = try await still(rec, [.cursor(look), .zoomRegion(region)], render: r, at: 1.0)
+    let hidden = try await still(rec, [.cursor(CursorLook(visible: false)), .zoomRegion(region)], render: r, at: 1.0)
     XCTAssertGreaterThan(pointDiff(shown, hidden, nx: 0.7, ny: 0.5), 15, "cursor follows the zoom transform to the focus viewport")
     XCTAssertLessThan(pointDiff(shown, hidden, nx: 0.5, ny: 0.5), 10, "and is no longer at its unzoomed canvas position")
     // Pure check: the same point through FrameRenderer.canvasPoint.

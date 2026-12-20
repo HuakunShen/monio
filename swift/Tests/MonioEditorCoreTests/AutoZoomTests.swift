@@ -185,4 +185,13 @@ final class AutoZoomTests: XCTestCase {
     let cmd = AutoZoom.replaceAutoCommands(in: p, with: AutoZoom.regions(clicks: [], duration: 10))
     XCTAssertEqual(cmd, .batch([.remove(index: 0)]))
   }
+
+  func testRegenerateDoesNotStackOnAnEditedRegion() throws {
+    let edited = ZoomRegion(start: 1, end: 3, scale: 2, cx: 0.5, cy: 0.5, source: "manual")
+    let project = EditProject(recordingId: "r", recordingPath: "r.rec", ops: [.zoomRegion(edited)])
+    let again = [ZoomRegion(start: 1.2, end: 2.8, scale: 1.9, cx: 0.5, cy: 0.5, source: "auto"),
+                 ZoomRegion(start: 5, end: 6, scale: 1.9, cx: 0.5, cy: 0.5, source: "auto")]
+    guard case .batch(let cmds) = AutoZoom.replaceAutoCommands(in: project, with: again) else { return XCTFail("expected a batch") }
+    XCTAssertEqual(cmds.count, 1)
+  }
 }
