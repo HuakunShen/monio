@@ -227,7 +227,9 @@ picks a mode with the optional parameter `cursorMode` (RPC `input.act` and the M
   `targetNotFrontmost` and nothing more is sent, so it never clicks or types into another window. Needs BOTH the host
   operator's `--grant input.control.foreground` AND an MCP server started with `--allow-foreground`; without either it is
   `notAuthorized` + `notGranted` (next `session.open`). A provider without the mode answers `unsupported` +
-  `foregroundModeUnsupported`. This is separate from the older `allowForeground` fallback flag.
+  `foregroundModeUnsupported`. **Release builds disable `input.control.foreground`, `cursorMode: "foreground"`, legacy
+  `allowForeground: true`, and `monio mcp --allow-foreground`** (`unsupported` + `foregroundModeUnsupported` / CLI exit 2)
+  pending `R16-1`/`R16-2` foreground isolation hardening. This is separate from the older `allowForeground` fallback flag.
 
 `record.start` / `monio_record_start` take `pointer: "sampled"` (default, the real pointer as before) or `"virtual"`;
 `virtual` needs `cursor: "separate"` (`badRequest` + `virtualPointerNeedsSeparateCursor`). Input results carry

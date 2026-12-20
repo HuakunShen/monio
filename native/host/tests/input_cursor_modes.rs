@@ -384,6 +384,7 @@ fn background_move_and_bad_modes_are_refused_simulated() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
 fn foreground_mode_needs_the_capability_and_a_frontmost_target_simulated() {
     // Not granted by the host operator: refused even though the call asks for it.
     let r = rig("fg-ng", &["ui.read", "input.control"]);
@@ -455,4 +456,250 @@ fn foreground_mode_needs_the_capability_and_a_frontmost_target_simulated() {
         log.contains("B click foreground-mode travel 445,105 left x1"),
         "{log}"
     );
+}
+
+#[test]
+fn release_foreground_gate_refuses_cap_mode_and_legacy_flag() {
+    let r = rig(
+        "fg-rel",
+        &[
+            "ui.read",
+            "input.control",
+            "input.control.foreground",
+            "screen.record",
+        ],
+    );
+    #[cfg(debug_assertions)]
+    r.host
+        .as_ref()
+        .unwrap()
+        .set_foreground_enabled_for_test(false);
+
+    let mut c = Client::connect(&r.rt, "fg-rel").unwrap();
+    let opened = c.call("session.open", json!({"request": ALL})).unwrap();
+    let granted: Vec<&str> = opened["granted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!granted.contains(&"input.control.foreground"), "{opened}");
+    assert_eq!(
+        opened["deniedReasons"]["input.control.foreground"], "foregroundModeUnsupported",
+        "{opened}"
+    );
+    let t: Vec<String> = c
+        .targets()
+        .unwrap()
+        .into_iter()
+        .map(|x| x.target.0)
+        .collect();
+    c.pick(&TargetRef(t[0].clone())).unwrap();
+    c.pick(&TargetRef(t[1].clone())).unwrap();
+
+    for op in [
+        json!({"op": "move", "target": t[0], "x": 5, "y": 5, "cursorMode": "foreground"}),
+        json!({"op": "click", "target": t[0], "x": 5, "y": 5, "cursorMode": "foreground"}),
+        json!({"op": "click", "target": t[1], "x": 5, "y": 5, "allowForeground": true}),
+    ] {
+        let e = rpc_err(act(&mut c, op.clone()));
+        assert_eq!(e.code, ErrorCode::Unsupported, "{op}");
+        assert_eq!(
+            e.reason.as_deref(),
+            Some("foregroundModeUnsupported"),
+            "{op}"
+        );
+    }
+    assert!(r.input.log().is_empty());
+    assert_eq!(*r.input.pointer.lock().unwrap(), None);
+
+    // Non-foreground background mode continues to work.
+    let v = act(
+        &mut c,
+        json!({"op": "click", "target": t[0], "x": 5, "y": 5}),
+    )
+    .unwrap();
+    assert_eq!(v["delivery"]["mode"], "pid-event");
+    // Unknown op error text includes `move`.
+    let e = rpc_err(act(&mut c, json!({"op": "bogus", "target": t[0]})));
+    assert_eq!(e.code, ErrorCode::BadRequest);
+    assert!(e.message.contains("move"), "{}", e.message);
+}
+
+#[test]
+fn r16_12_cursor_modes_and_move_respect_dialog_gate_and_target_policy() {
+    use std::sync::mpsc;
+
+    let base = scratch("r16-12");
+    let (rt, rec) = (base.join("rt"), base.join("recs"));
+    private_dir(&rec);
+    let clock = FakeClock::default();
+    let synth = Arc::new(Mutex::new(SyntheticRecorder::new(Arc::new(clock.clone()))));
+    let input = Arc::new(SyntheticInput::lab());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let block_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let allow_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let block_next_c = block_next.clone();
+    let allow_flag_c = allow_flag.clone();
+    let release_rx = Mutex::new(release_rx);
+
+    let h = start_with(
+        HostConfig {
+            runtime_dir: rt.clone(),
+            approve: Approve::None,
+            granted_capabilities: vec![
+                "ui.read".into(),
+                "input.control".into(),
+                "input.control.foreground".into(),
+                "screen.record".into(),
+            ],
+            token: None,
+            preauth_ms: 0,
+            lease_ms: 0,
+            session_policy: None,
+            target_policy: Some(Arc::new(move |_req| {
+                if block_next_c.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                }
+                allow_flag_c.load(std::sync::atomic::Ordering::SeqCst)
+            })),
+            require_challenge: false,
+            peer_requirement: None,
+        },
+        SyntheticProvider::lab(Duration::from_millis(5)),
+        DesktopBackends {
+            windows: Some(Arc::new(SyntheticWindows::lab())),
+            ui: Some(Arc::new(SyntheticUiTree::lab())),
+            input: Some(input.clone()),
+            record: Some(RecordConfig {
+                dir: Some(rec.clone()),
+                limits: RecordLimits {
+                    max_duration_s: 600,
+                    max_bytes: 1 << 30,
+                    min_free_bytes: 1,
+                    max_concurrent: 1,
+                },
+                indicator: Some(Arc::new(|_| {})),
+                detailed_indicator: None,
+                provider: Some(synth as SharedRecorder),
+                backend: None,
+                provider_name: "synthetic",
+                simulated: true,
+                clock: Arc::new(clock),
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r = Rig {
+        host: Some(h),
+        base,
+        rt: rt.clone(),
+        rec,
+        input,
+    };
+
+    let mut c = Client::connect(&rt, "r16-12-main").unwrap();
+    c.call("session.open", json!({"request": ALL})).unwrap();
+    let t: Vec<String> = c
+        .targets()
+        .unwrap()
+        .into_iter()
+        .map(|x| x.target.0)
+        .collect();
+
+    // Unapproved target under TargetPolicy: `move` is refused before any dialog.
+    let e = rpc_err(act(
+        &mut c,
+        json!({"op": "move", "target": t[1], "x": 5, "y": 5, "cursorMode": "virtual"}),
+    ));
+    assert_eq!(e.code, ErrorCode::NotAuthorized);
+    assert_eq!(e.next_action.as_deref(), Some("targets.pick"));
+
+    // Approve t[0] while policy allows it, wait out the 1.5 s post-dialog grace.
+    allow_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    c.pick(&TargetRef(t[0].clone())).unwrap();
+    std::thread::sleep(Duration::from_millis(1650));
+
+    let v = c
+        .call(
+            "record.start",
+            json!({"target": t[0], "cursor": "separate", "pointer": "virtual"}),
+        )
+        .unwrap();
+    let rec_id = v["recordingId"].as_str().unwrap().to_string();
+
+    // Open a blocking consent dialog from another session.
+    let mut c_ask = Client::connect(&rt, "r16-12-ask").unwrap();
+    c_ask
+        .open_session_with(&["metadata.list", "target.select"])
+        .unwrap();
+    let t0_ask = c_ask.targets().unwrap()[0].target.0.clone();
+    block_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    let asker = std::thread::spawn(move || {
+        c_ask
+            .call("targets.pick", json!({"target": t0_ask}))
+            .map_err(|e| format!("{e:?}"))
+    });
+    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    // While dialog is open: move/click/foreground MUST fail with Busy/consentDialogActive/retryable
+    // and write nothing to the input provider or virtual-pointer track.
+    for op in [
+        json!({"op": "move", "target": t[0], "x": 10, "y": 10, "cursorMode": "virtual"}),
+        json!({"op": "click", "target": t[0], "x": 10, "y": 10, "cursorMode": "virtual"}),
+        json!({"op": "move", "target": t[0], "x": 10, "y": 10, "cursorMode": "foreground"}),
+    ] {
+        let e = rpc_err(act(&mut c, op.clone()));
+        assert_eq!(e.code, ErrorCode::Busy, "{op}");
+        assert_eq!(e.reason.as_deref(), Some("consentDialogActive"), "{op}");
+        assert!(e.retryable, "{op}");
+    }
+    assert!(r.input.log().is_empty());
+    assert!(forwarded(&r, &rec_id).is_empty());
+
+    // Release dialog and verify the 1.5 s grace window enforces the exact same refusal.
+    release_tx.send(()).unwrap();
+    asker.join().unwrap().unwrap();
+    for op in [
+        json!({"op": "move", "target": t[0], "x": 12, "y": 12, "cursorMode": "virtual"}),
+        json!({"op": "click", "target": t[0], "x": 12, "y": 12, "cursorMode": "virtual"}),
+        json!({"op": "move", "target": t[0], "x": 12, "y": 12, "cursorMode": "foreground"}),
+    ] {
+        let e = rpc_err(act(&mut c, op.clone()));
+        assert_eq!(e.code, ErrorCode::Busy, "{op}");
+        assert_eq!(e.reason.as_deref(), Some("consentDialogActive"), "{op}");
+        assert!(e.retryable, "{op}");
+    }
+    assert!(r.input.log().is_empty());
+    assert!(forwarded(&r, &rec_id).is_empty());
+
+    // After grace window expires: policy denial blocks t[1] (ConsentNeeded), while approved t[0] works.
+    std::thread::sleep(Duration::from_millis(1650));
+    allow_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+    let e = rpc_err(c.call("targets.pick", json!({"target": t[1]})));
+    assert_eq!(e.code, ErrorCode::ConsentNeeded);
+    let e = rpc_err(act(
+        &mut c,
+        json!({"op": "move", "target": t[1], "x": 5, "y": 5, "cursorMode": "virtual"}),
+    ));
+    assert_eq!(e.code, ErrorCode::Busy, "grace window after denied pick");
+    assert_eq!(e.reason.as_deref(), Some("consentDialogActive"));
+    assert!(forwarded(&r, &rec_id).is_empty());
+    std::thread::sleep(Duration::from_millis(1650));
+    let mv = act(
+        &mut c,
+        json!({"op": "move", "target": t[0], "x": 15, "y": 15, "cursorMode": "virtual"}),
+    )
+    .unwrap();
+    assert_eq!(mv["cursorMode"], "virtual");
+    assert_eq!(mv["track"], "written");
+    assert_eq!(forwarded(&r, &rec_id).len(), 1);
+    c.call("record.stop", json!({"recordingId": rec_id}))
+        .unwrap();
 }

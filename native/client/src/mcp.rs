@@ -1716,6 +1716,12 @@ impl Server {
     /// its operator's `--grant input.control.foreground` the capability is denied and every foreground call is
     /// refused `notAuthorized` + `notGranted`. Needs an input-control tool in the selection.
     pub fn allow_foreground(mut self) -> Result<Self, String> {
+        if !cfg!(debug_assertions) {
+            return Err(
+                "--allow-foreground is disabled in release builds pending R16-1/R16-2 foreground isolation hardening"
+                    .into(),
+            );
+        }
         if !self.inner.caps.contains(&"input.control") {
             return Err(
                 "--allow-foreground needs an input tool in --tools (e.g. monio_click,monio_move)"

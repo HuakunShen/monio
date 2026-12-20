@@ -93,6 +93,12 @@ fn main() {
             s = s.select_tools(&names).unwrap_or_else(|e| fail("tools", e));
         }
         if rest.iter().any(|x| x == "--allow-foreground") {
+            if !cfg!(debug_assertions) {
+                eprintln!(
+                    "allow-foreground: foreground input mode is disabled in release builds pending R16-1/R16-2 foreground isolation hardening"
+                );
+                std::process::exit(2);
+            }
             s = s
                 .allow_foreground()
                 .unwrap_or_else(|e| fail("allow-foreground", e));

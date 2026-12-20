@@ -202,7 +202,18 @@ fn group_state(sh: &Shared, id: &str) -> &'static str {
 }
 
 /// Why a capability cannot be granted by this build (None: the build can grant it).
+pub const FOREGROUND_RELEASE_DISABLED_MSG: &str = "foreground input mode is disabled in release builds pending R16-1/R16-2 foreground isolation hardening";
+
+#[cfg(feature = "input-control")]
+fn foreground_enabled(sh: &Shared) -> bool {
+    cfg!(debug_assertions) && sh.foreground_enabled.load(Ordering::SeqCst)
+}
+
 fn missing_reason(sh: &Shared, capability: &str) -> Option<&'static str> {
+    #[cfg(feature = "input-control")]
+    if capability == "input.control.foreground" && !foreground_enabled(sh) {
+        return Some("foregroundModeUnsupported");
+    }
     // G14: policyMissing, indicatorMissing, consentNeeded or `policy` (keys/grab not allowed by the host owner).
     #[cfg(any(feature = "input-hook", feature = "input-inject"))]
     if let Some(r) = sh.hook.missing_reason(capability) {
@@ -432,6 +443,14 @@ impl RunningHost {
         let s = self.shared.sessions.lock().unwrap().get(id).cloned();
         s.map(|s| stop_now(&self.shared, &s)).is_some()
     }
+    /// Debug-only test seam to exercise release-mode foreground disabling without weakening release builds.
+    #[cfg(all(debug_assertions, feature = "input-control"))]
+    #[doc(hidden)]
+    pub fn set_foreground_enabled_for_test(&self, enabled: bool) {
+        self.shared
+            .foreground_enabled
+            .store(enabled, Ordering::SeqCst);
+    }
     /// Host-side global stop: every session's write gate closes and its captures release.
     pub fn stop_all(&self) -> usize {
         let all: Vec<Arc<Session>> = self
@@ -543,6 +562,8 @@ struct Shared {
     token: String,
     approve: Approve,
     host_caps: Vec<String>,
+    #[cfg(feature = "input-control")]
+    foreground_enabled: AtomicBool,
     preauth: Duration,
     /// Pre-auth deadlines watched by ONE thread: (deadline, stream, authed flag).
     deadlines: Mutex<Vec<(std::time::Instant, Stream, Arc<AtomicBool>)>>,
@@ -672,6 +693,8 @@ pub fn start_with_backends_and_options(
         token,
         approve: cfg.approve,
         host_caps: cfg.granted_capabilities.clone(),
+        #[cfg(feature = "input-control")]
+        foreground_enabled: AtomicBool::new(cfg!(debug_assertions)),
         policy: cfg.session_policy,
         target_policy: cfg.target_policy,
         dialog_gate: Arc::new(crate::approval::DialogGate::new()),
@@ -4351,7 +4374,7 @@ fn input_act(
     let bad = |m: &str| RpcError::new(ErrorCode::BadRequest, "input.act", m);
     let op = param(p, "op")?.to_string();
     if !OPS.contains(&op.as_str()) {
-        return Err(bad("op must be click|drag|scroll|type|key|set_value"));
+        return Err(bad("op must be click|drag|scroll|type|key|set_value|move"));
     }
     let element = match p.get("elementToken").and_then(Value::as_str) {
         Some(tok) => Some(sh.snapshots.resolve(&s.id, tok).map_err(|mut e| {
@@ -4458,6 +4481,14 @@ fn input_act(
         .reason("backendUnavailable")
     })?;
     let mode = cursor_mode(sh, &s, p, ip.as_ref())?;
+    if p.get("allowForeground").and_then(Value::as_bool) == Some(true) && !foreground_enabled(sh) {
+        return Err(RpcError::new(
+            ErrorCode::Unsupported,
+            "input.act",
+            FOREGROUND_RELEASE_DISABLED_MSG,
+        )
+        .reason("foregroundModeUnsupported"));
+    }
     match mode {
         CursorMode::Foreground => a.foreground = true,
         // Virtual: the action itself stays in the background, never the foreground fallback.
@@ -4609,6 +4640,14 @@ fn cursor_mode(
             }
         }
         Some(Value::String(m)) if m == "foreground" => {
+            if !foreground_enabled(sh) {
+                return Err(RpcError::new(
+                    ErrorCode::Unsupported,
+                    "input.act",
+                    FOREGROUND_RELEASE_DISABLED_MSG,
+                )
+                .reason("foregroundModeUnsupported"));
+            }
             if !s.caps.contains("input.control.foreground") {
                 return Err(RpcError::new(
                     ErrorCode::NotAuthorized,
@@ -5169,6 +5208,8 @@ mod tests {
             token,
             approve: Approve::All,
             host_caps: vec!["screen.read".into()],
+            #[cfg(feature = "input-control")]
+            foreground_enabled: AtomicBool::new(cfg!(debug_assertions)),
             policy: None,
             target_policy: None,
             dialog_gate: Arc::new(crate::approval::DialogGate::new()),

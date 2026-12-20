@@ -87,6 +87,9 @@ enum RefusalText {
     "snapshotBudgetExceeded": "The host screenshot buffer is full. Try again after reading or releasing a previous snapshot.",
     "peerMismatch": "The connection does not match the client process that opened the session.",
     "peerIdentityUnavailable": "The host could not verify the client process identity for a data channel.",
+    "challengeRequired": "This host requires the challenge-response handshake before opening a session.",
+    "consentDialogActive": "A consent dialog is open (or just closed); wait a moment and try again.",
+    "invalidProof": "The data channel proof was missing or invalid.",
     "staleTarget": "The display layout or target changed; list it again.",
     // other requests
     "badParams": "A parameter was missing or of the wrong type.",

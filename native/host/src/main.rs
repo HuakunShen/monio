@@ -411,7 +411,14 @@ fn main() {
                     .split(',')
                     .filter(|s| !s.is_empty())
                     .map(String::from)
-                    .collect()
+                    .collect();
+                if !cfg!(debug_assertions) && grant.iter().any(|c| c == "input.control.foreground")
+                {
+                    eprintln!(
+                        "--grant input.control.foreground is disabled in release builds pending R16-1/R16-2 foreground isolation hardening"
+                    );
+                    std::process::exit(2);
+                }
             }
             "--help" | "-h" => {
                 println!(
