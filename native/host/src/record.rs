@@ -10,7 +10,7 @@
 
 use monio_native_core::error::{ErrorCode, RpcError};
 use monio_native_core::record::{
-    Clock, ConcurrentRecordBackend, IndicatorDetailHook, IndicatorEvent, IndicatorHook,
+    Clock, ConcurrentRecordBackend, CursorMode, IndicatorDetailHook, IndicatorEvent, IndicatorHook,
     IndicatorUpdate, RecordError, RecordJobHandle, RecordLimits, RecordOutcome, RecordReason,
     RecordSpec, RecordState, RecorderHandle, RecorderProvider, SessionLimits, SystemClock,
     emit_indicator, emit_indicator_detail, final_dir, list_recoverable, secure_dir_check,
@@ -115,6 +115,7 @@ struct JobInner {
     video: bool,
     system_audio: bool,
     mic: bool,
+    cursor: CursorMode,
     state: RecordState,
     reason: Option<&'static str>,
     seq: u64,
@@ -220,6 +221,7 @@ fn hash_params(
     video: bool,
     system_audio: bool,
     mic: bool,
+    cursor: CursorMode,
     limits: &RecordLimits,
 ) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -233,7 +235,17 @@ fn hash_params(
     };
     feed(target_kind.as_bytes());
     feed(target_id.as_bytes());
-    feed(&[u8::from(video), u8::from(system_audio), u8::from(mic)]);
+    let cursor_byte = match cursor {
+        CursorMode::Embedded => 0u8,
+        CursorMode::Separate => 1u8,
+        CursorMode::Both => 2u8,
+    };
+    feed(&[
+        u8::from(video),
+        u8::from(system_audio),
+        u8::from(mic),
+        cursor_byte,
+    ]);
     feed(&limits.max_duration_s.to_le_bytes());
     feed(&limits.max_bytes.to_le_bytes());
     feed(&limits.min_free_bytes.to_le_bytes());
@@ -734,6 +746,7 @@ impl RecordHost {
             "recordingId": r.id,
             "state": r.state.as_str(),
             "reason": r.reason,
+            "cursor": r.cursor.as_str(),
             "eventSeq": r.seq,
             "simulated": self.cfg.simulated,
             "limits": {
@@ -782,6 +795,20 @@ impl RecordHost {
         let video = flag("video", true)?;
         let system_audio = flag("systemAudio", false)?;
         let mic = flag("mic", false)?;
+        let cursor = match p.get("cursor") {
+            None | Some(Value::Null) => CursorMode::Embedded,
+            Some(Value::String(s)) => CursorMode::parse(s)
+                .ok_or_else(|| bad("badParams", "cursor must be embedded, separate, or both"))?,
+            Some(_) => {
+                return Err(bad(
+                    "badParams",
+                    "cursor must be embedded, separate, or both",
+                ));
+            }
+        };
+        if !video && cursor != CursorMode::Embedded {
+            return Err(bad("badParams", "cursor needs a video track"));
+        }
         if !video && !system_audio && !mic {
             return Err(bad("badParams", "nothing to record"));
         }
@@ -839,7 +866,15 @@ impl RecordHost {
             .clamp_request(&req)
             .map_err(|e| rpc(&e, S))?;
 
-        let params_hash = hash_params(target_kind, &target_id, video, system_audio, mic, &limits);
+        let params_hash = hash_params(
+            target_kind,
+            &target_id,
+            video,
+            system_audio,
+            mic,
+            cursor,
+            &limits,
+        );
 
         let now = self.cfg.clock.now_ms();
         let max_concurrent = self.effective_max_concurrent();
@@ -907,6 +942,7 @@ impl RecordHost {
                     video,
                     system_audio,
                     mic,
+                    cursor,
                     state: RecordState::Starting,
                     reason: None,
                     seq: 0,
@@ -987,6 +1023,7 @@ impl RecordHost {
             video,
             system_audio,
             mic,
+            cursor,
             limits,
             output_dir: self.dir.clone(),
         };

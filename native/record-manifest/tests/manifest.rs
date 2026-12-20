@@ -407,7 +407,11 @@ fn pointer_space_clicks_and_kind_round_trip() {
         ]),
         ..PointerTrackSidecar::default()
     };
-    assert!(sidecar.problem_codes().is_empty(), "{:?}", sidecar.problem_codes());
+    assert!(
+        sidecar.problem_codes().is_empty(),
+        "{:?}",
+        sidecar.problem_codes()
+    );
     let encoded = sidecar.to_json_vec();
     let v: Value = serde_json::from_slice(&encoded).unwrap();
     assert_eq!(v["space"]["widthPt"], 1728.0);
@@ -434,5 +438,8 @@ fn pointer_space_clicks_and_kind_round_trip() {
     .unwrap();
     assert_eq!(decoded.samples[0].visible, Some(false));
     assert_eq!(decoded.samples[0].kind.as_deref(), Some("customKind"));
-    assert!(decoded.problem_codes().is_empty(), "unknown kind is kept verbatim");
+    assert!(
+        decoded.problem_codes().is_empty(),
+        "unknown kind is kept verbatim"
+    );
 }

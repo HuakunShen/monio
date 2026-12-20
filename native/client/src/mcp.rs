@@ -940,6 +940,10 @@ struct RecordStartArgs {
     /// microphone: needs the audio.mic grant, which this tool does not request (refused as notGranted)
     #[serde(default)]
     mic: Option<bool>,
+    /// cursor handling: `embedded` (default: cursor in the video pixels only), `separate` (clean video plus a
+    /// pointer track for the editor) or `both` (cursor in the video pixels and a pointer track for auto zoom)
+    #[serde(default)]
+    cursor: Option<String>,
     /// media-time ceiling in seconds; the session may ask lower than the host owner's limit, never higher
     #[serde(default)]
     max_duration_s: Option<u64>,
@@ -990,6 +994,9 @@ impl Server {
         }
         if let Some(v) = a.mic {
             p.insert("mic".into(), v.into());
+        }
+        if let Some(v) = a.cursor {
+            p.insert("cursor".into(), v.into());
         }
         if let Some(v) = a.max_duration_s {
             p.insert("maxDurationS".into(), v.into());
@@ -1770,6 +1777,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "record")]
+    #[test]
+    fn record_start_args_accept_cursor_and_stay_closed() {
+        let v: RecordStartArgs =
+            serde_json::from_value(serde_json::json!({"target": "t", "cursor": "separate"}))
+                .unwrap();
+        assert_eq!(v.target.as_deref(), Some("t"));
+        assert_eq!(v.cursor.as_deref(), Some("separate"));
+        let v: RecordStartArgs =
+            serde_json::from_value(serde_json::json!({"target": "t"})).unwrap();
+        assert_eq!(v.cursor, None, "absent cursor keeps the host default");
+        assert!(
+            serde_json::from_value::<RecordStartArgs>(
+                serde_json::json!({"target": "t", "outputDir": "/elsewhere"})
+            )
+            .is_err(),
+            "unknown fields stay refused"
+        );
     }
 
     #[test]
