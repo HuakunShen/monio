@@ -39,6 +39,46 @@ enum Fixture {
     return url
   }
 
+  /// Known pointer line of a cursor recording: horizontal at y = 0.5, x from 0.2 to 0.8 over `seconds`.
+  static func cursorPoint(at t: Double, seconds: Double) -> (x: Double, y: Double) {
+    let f = seconds > 0 ? min(1, max(0, t / seconds)) : 0
+    return (0.2 + 0.6 * f, 0.5)
+  }
+
+  /// A `.rec` with the cursor NOT in the pixels (`cursorInVideo: false`) and a `captureNormalized` pointer track:
+  /// gradient frames only up to `lastVideoSec`, samples every 1/120 s along `cursorPoint` until `seconds`, and `clicks`.
+  static func makeCursorRec(id: String, seconds: Double, lastVideoSec: Double? = nil, clicks: [(t: Double, x: Double, y: Double)] = [],
+                            kindAt: ((Double) -> String?)? = nil, width: Int = 320, height: Int = 180, fps: Int = 30) throws -> URL {
+    let lastVideo = min(lastVideoSec ?? seconds, seconds)
+    let now = HandClock()
+    let t0 = now.value
+    let pointer = PointerTrackOptions(coordinateSpace: PointerTrackSidecar.normalizedSpace, includeClicks: true, includeKeys: false,
+                                      space: PointerSpace(kind: "display", widthPt: 400, heightPt: 225), sampleHz: 120)
+    let options = RecordOptions(fps: fps, pointerTrack: pointer, cursorInVideo: false)
+    let s = RecordSession(directory: root, recordingId: id, options: options, now: { now.value })
+    try s.start()
+    let frameCount = max(1, Int((lastVideo * Double(fps) + 1e-9).rounded(.down)))
+    for i in 0..<frameCount {
+      if let pb = SyntheticFrames.gradient(width: width, height: height, index: i) {
+        s.appendVideo(pb, hostNs: t0 + UInt64((Double(i) / Double(fps) * 1e9).rounded()))
+      }
+    }
+    let ticks = max(0, Int((seconds * 120 + 1e-9).rounded(.down)))
+    for k in 0...ticks {
+      let t = Double(k) / 120.0
+      let p = cursorPoint(at: t, seconds: seconds)
+      let ns = t0 + UInt64((t * 1e9).rounded())
+      s.appendPointer(x: p.x, y: p.y, event: .move, visible: true, kind: kindAt?(t), hostNs: ns)
+    }
+    for c in clicks {
+      let ns = t0 + UInt64((c.t * 1e9).rounded())
+      s.appendPointerClick(x: c.x, y: c.y, button: "left", hostNs: ns)
+    }
+    let r = s.stop()
+    guard let url = r.recURL, r.state == .done else { throw NSError(domain: "fixture", code: 1) }
+    return url
+  }
+
   static func copy(of rec: URL = Fixture.rec) throws -> URL {
     let dst = root.appendingPathComponent("copy-\(UUID().uuidString.prefix(6)).rec")
     try FileManager.default.copyItem(at: rec, to: dst)
@@ -92,6 +132,59 @@ func meanColor(_ img: CGImage, x: Double, y: Double, w: Double, h: Double) -> (r
 }
 
 func colorDistance(_ a: (r: Double, g: Double, b: Double), _ b: (r: Double, g: Double, b: Double)) -> Double { abs(a.r - b.r) + abs(a.g - b.g) + abs(a.b - b.b) }
+
+/// RGBA bytes in top-left row order, laid out like `meanColor` reads them.
+func rgbaBytes(_ img: CGImage) -> (w: Int, h: Int, data: [UInt8]) {
+  let W = img.width, H = img.height
+  var data = [UInt8](repeating: 0, count: W * H * 4)
+  data.withUnsafeMutableBytes { raw in
+    let ctx = CGContext(data: raw.baseAddress, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W * 4,
+                        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.draw(img, in: CGRect(x: 0, y: 0, width: W, height: H))
+  }
+  return (W, H, data)
+}
+
+/// Number of pixels whose summed RGB difference exceeds `threshold`.
+func diffPixelCount(_ a: CGImage, _ b: CGImage, threshold: Int = 30) -> Int {
+  let A = rgbaBytes(a), B = rgbaBytes(b)
+  guard A.w == B.w, A.h == B.h else { return 0 }
+  var n = 0
+  for i in stride(from: 0, to: A.data.count, by: 4) {
+    let d = abs(Int(A.data[i]) - Int(B.data[i])) + abs(Int(A.data[i + 1]) - Int(B.data[i + 1])) + abs(Int(A.data[i + 2]) - Int(B.data[i + 2]))
+    if d > threshold { n += 1 }
+  }
+  return n
+}
+
+/// Pixel bounding box (top-left origin, x/y min then size) of the pixels that differ by more than `threshold`.
+func diffPixelBounds(_ a: CGImage, _ b: CGImage, threshold: Int = 30) -> CGRect? {
+  let A = rgbaBytes(a), B = rgbaBytes(b)
+  guard A.w == B.w, A.h == B.h else { return nil }
+  var minX = A.w, minY = A.h, maxX = -1, maxY = -1
+  for y in 0..<A.h {
+    for x in 0..<A.w {
+      let i = (y * A.w + x) * 4
+      let d = abs(Int(A.data[i]) - Int(B.data[i])) + abs(Int(A.data[i + 1]) - Int(B.data[i + 1])) + abs(Int(A.data[i + 2]) - Int(B.data[i + 2]))
+      if d > threshold {
+        minX = min(minX, x); minY = min(minY, y); maxX = max(maxX, x); maxY = max(maxY, y)
+      }
+    }
+  }
+  guard maxX >= minX else { return nil }
+  return CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
+}
+
+func videoFrameCount(_ url: URL) async throws -> Int {
+  let a = AVURLAsset(url: url)
+  guard let t = try await a.loadTracks(withMediaType: .video).first else { return 0 }
+  let r = try AVAssetReader(asset: a)
+  let out = AVAssetReaderTrackOutput(track: t, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+  r.add(out); r.startReading()
+  var n = 0
+  while out.copyNextSampleBuffer() != nil { n += 1 }
+  return n
+}
 
 /// Peak absolute sample over all audio tracks of `url`, decoded to float PCM.
 func audioPeak(_ url: URL) async throws -> Float {

@@ -1,7 +1,7 @@
-// Per-frame look: crop, zoom/pan, annotation overlay, then fit into a decorated canvas (padding, rounded corners,
-// shadow, background). CoreImage coordinates are y-up; every normalized value in the edit project is top-left based,
-// so the flip happens here and only here. Design reference: Xross XrossRecordCore/DemoComposition.swift (the idea of a
-// per-frame CoreImage pass); written fresh.
+// Per-frame look: crop, zoom/pan, annotation overlay, fit into a decorated canvas (padding, rounded corners,
+// shadow, background), then the drawn cursor (constant output size) and the mask/backdrop. CoreImage coordinates are
+// y-up; every normalized value in the edit project is top-left based, so the flip happens here and only here.
+// Design reference: Xross XrossRecordCore/DemoComposition.swift (the idea of a per-frame CoreImage pass); written fresh.
 import CoreGraphics
 import CoreImage
 import CoreText
@@ -15,11 +15,15 @@ final class FrameRenderer: @unchecked Sendable {
   let contentRect: CGRect       // where the content sits in the canvas (y-up)
   let crop: NormRect?
   let keyframes: [ZoomKeyframe]
+  let regions: [ZoomRegion]
   let annotations: [Annotation]
   let settings: RenderSettings
+  let pointer: PointerPath?
+  let cursor: CursorLook
   private let backdrop: CIImage
   private let mask: CIImage?
   private let space = CGColorSpace(name: CGColorSpace.sRGB)!
+  private let glyphCache = CursorGlyphCache()
 
   static func even(_ v: Double) -> Int { max(2, Int((v / 2).rounded()) * 2) }
 
@@ -32,12 +36,15 @@ final class FrameRenderer: @unchecked Sendable {
     return CGSize(width: even(cw + 2 * r.padding), height: even(ch + 2 * r.padding))
   }
 
-  init(source: CGSize, project: EditProject) {
+  init(source: CGSize, project: EditProject, pointer: PointerPath? = nil, cursor: CursorLook? = nil) {
     srcSize = source
     crop = project.crop
     keyframes = project.zoomKeyframes
+    regions = project.zoomRegions
     annotations = project.annotations
     settings = project.render
+    self.pointer = pointer
+    self.cursor = cursor ?? CursorLook()
     var cw = source.width, ch = source.height
     if let c = crop { cw = (c.w * source.width).rounded(); ch = (c.h * source.height).rounded() }
     contentSize = CGSize(width: cw, height: ch)
@@ -73,6 +80,31 @@ final class FrameRenderer: @unchecked Sendable {
     } else { mask = nil }
   }
 
+  /// Camera at `sourceTime`: zoom regions when present, otherwise the legacy zoomPan keyframes.
+  func zoomState(at sourceTime: Double) -> ZoomState {
+    if !regions.isEmpty { return ZoomRegions.state(at: sourceTime, regions: regions) }
+    return ZoomPan.state(at: sourceTime, keyframes: keyframes)
+  }
+
+  /// Canvas position (y up) of a source-normalized point, through crop, zoom and fit. Mirrors `render`'s transform.
+  func canvasPoint(nx: Double, ny: Double, sourceTime: Double) -> CGPoint {
+    let cw = contentSize.width, ch = contentSize.height
+    let sx = nx * srcSize.width, sy = ny * srcSize.height
+    let cx = sx - (crop?.x ?? 0) * srcSize.width
+    let cy = sy - (crop?.y ?? 0) * srcSize.height
+    let z = zoomState(at: sourceTime)
+    var zx = cx, zy = cy
+    if z.scale > 1.0001 {
+      let vw = cw / z.scale, vh = ch / z.scale
+      let x0 = min(max(z.cx * cw - vw / 2, 0), cw - vw)
+      let y0 = min(max(z.cy * ch - vh / 2, 0), ch - vh)
+      zx = (cx - x0) * z.scale
+      zy = (cy - y0) * z.scale
+    }
+    let fit = contentRect.width / cw
+    return CGPoint(x: contentRect.minX + zx * fit, y: contentRect.maxY - zy * fit)
+  }
+
   /// `source` is the decoded frame (extent at the origin); `sourceTime` is the recording's time of this frame.
   func render(source: CIImage, sourceTime: Double) -> CIImage {
     var img = source
@@ -81,22 +113,31 @@ final class FrameRenderer: @unchecked Sendable {
       img = img.cropped(to: r).transformed(by: CGAffineTransform(translationX: -r.minX, y: -r.minY))
     }
     let cw = contentSize.width, ch = contentSize.height
-    if !keyframes.isEmpty {
-      let z = ZoomPan.state(at: sourceTime, keyframes: keyframes)
-      if z.scale > 1.0001 {
-        let vw = cw / z.scale, vh = ch / z.scale
-        let x0 = min(max(z.cx * cw - vw / 2, 0), cw - vw)
-        let y0 = min(max((1 - z.cy) * ch - vh / 2, 0), ch - vh)
-        img = img.cropped(to: CGRect(x: x0, y: y0, width: vw, height: vh))
-          .transformed(by: CGAffineTransform(translationX: -x0, y: -y0))
-          .transformed(by: CGAffineTransform(scaleX: z.scale, y: z.scale))
-      }
+    let z = zoomState(at: sourceTime)
+    if z.scale > 1.0001 {
+      let vw = cw / z.scale, vh = ch / z.scale
+      let x0 = min(max(z.cx * cw - vw / 2, 0), cw - vw)
+      let y0 = min(max((1 - z.cy) * ch - vh / 2, 0), ch - vh)
+      img = img.cropped(to: CGRect(x: x0, y: y0, width: vw, height: vh))
+        .transformed(by: CGAffineTransform(translationX: -x0, y: -y0))
+        .transformed(by: CGAffineTransform(scaleX: z.scale, y: z.scale))
     }
     let active = annotations.filter { $0.start <= sourceTime && sourceTime < $0.end }
     if !active.isEmpty, let overlay = overlayImage(active) { img = CIImage(cgImage: overlay).composited(over: img) }
     img = img.cropped(to: CGRect(x: 0, y: 0, width: cw, height: ch))
     let fit = contentRect.width / cw
     img = img.transformed(by: CGAffineTransform(scaleX: fit, y: fit)).transformed(by: CGAffineTransform(translationX: contentRect.minX, y: contentRect.minY))
+    // Drawn cursor: top-most content element, in canvas space, sized in output space (no zoom factor), clipped to the content.
+    if let pointer, cursor.visible, let st = pointer.state(at: sourceTime) {
+      let heightPx = pointer.naturalHeightNorm * Double(contentRect.height) * cursor.scale
+      let shape = CursorGlyph.shape(style: cursor.style, recordedKind: st.kind)
+      if let g = glyphCache.glyph(shape, heightPx: heightPx) {
+        let p = canvasPoint(nx: st.x, ny: st.y, sourceTime: sourceTime)
+        let placed = g.image.transformed(by: CGAffineTransform(translationX: p.x - g.hotSpot.x, y: p.y - g.hotSpot.y))
+          .cropped(to: contentRect)
+        img = placed.composited(over: img)
+      }
+    }
     if let mask {
       img = img.applyingFilter("CIBlendWithAlphaMask", parameters: [kCIInputBackgroundImageKey: backdrop, kCIInputMaskImageKey: mask])
     } else {
