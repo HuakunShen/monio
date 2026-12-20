@@ -155,6 +155,8 @@ final class EditModel: ObservableObject {
     case .speed(let s, let e, let f): return "Speed \(String(format: "%g", f))x from \(t(s)) to \(t(e))"
     case .crop: return "Crop"
     case .zoomPan: return "Zoom and pan"
+    case .cursor: return "Cursor"
+    case .zoomRegion: return "Zoom"
     case .annotation: return "Annotation"
     case .audio(let track, let gain, let muted): return "Audio \(track): " + (muted ? "muted" : "gain \(String(format: "%g", gain))")
     case .unknown(let kind, _): return "Unknown operation \(kind) (kept, not applied)"

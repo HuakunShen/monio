@@ -101,4 +101,107 @@ final class CodecTests: XCTestCase {
     XCTAssertTrue(RenderSettings(cornerRadius: 4).hasDecoration)
     XCTAssertTrue(RenderSettings(shadow: ShadowSettings(radius: 5, opacity: 0.5)).hasDecoration)
   }
+
+  // MARK: cursor and zoom ops
+
+  func testCursorOpRoundTripsAndDefaults() throws {
+    let d = CursorLook()
+    XCTAssertEqual(d.visible, true)
+    XCTAssertEqual(d.style, "auto")
+    XCTAssertEqual(d.scale, 1.5)
+    XCTAssertEqual(CursorLook.knownStyles, ["auto", "arrow", "hand", "dot"])
+    XCTAssertEqual(CursorLook.scaleRange, 0.25...8)
+
+    let p = EditProject(recordingId: "rec1", recordingPath: "rec1.rec", ops: [.cursor(CursorLook(visible: false, style: "hand", scale: 2.25))])
+    XCTAssertEqual(try EditProjectCodec.decode(EditProjectCodec.encode(p)), p)
+    let json = String(decoding: try EditProjectCodec.encode(p), as: UTF8.self)
+    XCTAssertTrue(json.contains("\"kind\" : \"cursor\""))
+
+    // Missing keys take the defaults.
+    let sparse = #"{"schema":"monio.edit","version":1,"recordingId":"rec1","recordingPath":"rec1.rec","ops":[{"kind":"cursor"}]}"#
+    XCTAssertEqual(try EditProjectCodec.decode(Data(sparse.utf8)).cursorLook, CursorLook())
+
+    // The last cursor op wins, like crop.
+    let two = EditProject(recordingId: "rec1", recordingPath: "rec1.rec", ops: [
+      .cursor(CursorLook(style: "hand", scale: 1)),
+      .trim(inSec: 0, outSec: 5),
+      .cursor(CursorLook(style: "dot", scale: 2)),
+    ])
+    XCTAssertEqual(two.cursorLook, CursorLook(style: "dot", scale: 2))
+    XCTAssertEqual(try EditProjectCodec.decode(EditProjectCodec.encode(two)).cursorLook, CursorLook(style: "dot", scale: 2))
+  }
+
+  func testZoomRegionRoundTripsAndKeepsUnknownSource() throws {
+    let r = ZoomRegion(id: "abcd1234", start: 1, end: 2.5, scale: 2.2, cx: 0.3, cy: 0.7, source: "futureSource")
+    let p = EditProject(recordingId: "rec1", recordingPath: "rec1.rec", ops: [.zoomRegion(r)])
+    let back = try EditProjectCodec.decode(EditProjectCodec.encode(p))
+    XCTAssertEqual(back, p)
+    XCTAssertEqual(back.zoomRegions, [r])
+    XCTAssertEqual(back.zoomRegions.first?.source, "futureSource", "an unknown source string is kept verbatim")
+    let json = String(decoding: try EditProjectCodec.encode(p), as: UTF8.self)
+    XCTAssertTrue(json.contains("\"kind\" : \"zoomRegion\""))
+
+    // A generated id is 8 characters and differs between regions.
+    let a = ZoomRegion(start: 0, end: 1, scale: 2, cx: 0.5, cy: 0.5)
+    let b = ZoomRegion(start: 0, end: 1, scale: 2, cx: 0.5, cy: 0.5)
+    XCTAssertEqual(a.id.count, 8)
+    XCTAssertEqual(b.id.count, 8)
+    XCTAssertNotEqual(a.id, b.id)
+    XCTAssertEqual(a.source, "manual")
+
+    // A region loaded without an id gets one; missing optional fields default.
+    let sparse = #"{"schema":"monio.edit","version":1,"recordingId":"rec1","recordingPath":"rec1.rec","ops":[{"kind":"zoomRegion","start":1,"end":2,"scale":2}]}"#
+    let decoded = try EditProjectCodec.decode(Data(sparse.utf8))
+    XCTAssertEqual(decoded.zoomRegions.count, 1)
+    XCTAssertEqual(decoded.zoomRegions[0].id.count, 8)
+    XCTAssertEqual(decoded.zoomRegions[0].cx, 0.5)
+    XCTAssertEqual(decoded.zoomRegions[0].cy, 0.5)
+    XCTAssertEqual(decoded.zoomRegions[0].source, "manual")
+
+    // zoomRegions are all regions, sorted by start.
+    let late = ZoomRegion(id: "late0001", start: 6, end: 7, scale: 1.5, cx: 0.5, cy: 0.5)
+    let early = ZoomRegion(id: "early001", start: 1, end: 2, scale: 2, cx: 0.4, cy: 0.4)
+    var multi = p
+    multi.ops = [.zoomRegion(late), .trim(inSec: 0, outSec: 9), .zoomRegion(early)]
+    XCTAssertEqual(multi.zoomRegions.map(\.id), ["early001", "late0001"])
+    XCTAssertEqual(multi.zoomKeyframes, [])
+  }
+
+  func testMalformedCursorOrZoomOpIsPreservedAsUnknown() throws {
+    let json = #"{"schema":"monio.edit","version":1,"recordingId":"rec1","recordingPath":"rec1.rec","ops":[{"kind":"cursor","scale":"big"},{"kind":"zoomRegion","start":"early","end":2}]}"#
+    let p = try EditProjectCodec.decode(Data(json.utf8))
+    XCTAssertEqual(p.ops.count, 2)
+    guard case .unknown(let k1, let raw1) = p.ops[0] else { return XCTFail("expected an unknown op for a malformed cursor op") }
+    XCTAssertEqual(k1, "cursor")
+    XCTAssertEqual(raw1, .object(["kind": .string("cursor"), "scale": .string("big")]))
+    guard case .unknown(let k2, _) = p.ops[1] else { return XCTFail("expected an unknown op for a malformed zoomRegion op") }
+    XCTAssertEqual(k2, "zoomRegion")
+    XCTAssertNil(p.cursorLook)
+    XCTAssertEqual(p.zoomRegions, [])
+    XCTAssertEqual(try EditProjectCodec.decode(EditProjectCodec.encode(p)).ops, p.ops, "kept verbatim across save and load")
+  }
+
+  func testCursorZoomFixtureDecodes() throws {
+    let p = try EditProjectCodec.decode(fixture("cursor-zoom.edit.json"))
+    XCTAssertEqual(p.recordingId, "rec-cursor")
+    XCTAssertEqual(p.recordingPath, "rec-cursor.rec")
+    XCTAssertEqual(p.ops.count, 3)
+    XCTAssertEqual(p.cursorLook, CursorLook(visible: true, style: "hand", scale: 2))
+    let regions = p.zoomRegions
+    XCTAssertEqual(regions.count, 2)
+    XCTAssertEqual(regions[0], ZoomRegion(id: "z0000001", start: 1.2, end: 3.4, scale: 2.5, cx: 0.25, cy: 0.75, source: "auto"))
+    XCTAssertEqual(regions[1].start, 4)
+    XCTAssertEqual(regions[1].end, 5)
+    XCTAssertEqual(regions[1].scale, 1.6)
+    XCTAssertEqual(regions[1].cx, 0.5)
+    XCTAssertEqual(regions[1].cy, 0.5)
+    XCTAssertEqual(regions[1].id.count, 8, "a region without an id gets one")
+    XCTAssertEqual(regions[1].source, "manual")
+    XCTAssertEqual(p.render, RenderSettings())
+    // Save and load keeps everything that has an id.
+    let again = try EditProjectCodec.decode(EditProjectCodec.encode(p))
+    XCTAssertEqual(again.cursorLook, p.cursorLook)
+    XCTAssertEqual(again.zoomRegions.map(\.id), regions.map(\.id))
+    XCTAssertEqual(again.zoomRegions.map(\.source), ["auto", "manual"])
+  }
 }

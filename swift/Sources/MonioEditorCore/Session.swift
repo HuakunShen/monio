@@ -6,6 +6,8 @@ public enum EditCommand: Equatable, Sendable {
   case remove(index: Int)
   case replace(index: Int, EditOp)
   case setRender(RenderSettings)
+  /// Several commands as one undo step; if any fails, nothing changes.
+  case batch([EditCommand])
 }
 
 public enum EditSessionError: Error, Equatable {
@@ -27,6 +29,15 @@ public struct EditSession: Equatable, Sendable {
   /// Validates the op itself; an invalid command changes nothing (no history entry either).
   public mutating func apply(_ cmd: EditCommand) throws {
     var next = project
+    try Self.apply(cmd, to: &next)
+    if next == project { return }
+    push(&undoStack, project)
+    redoStack.removeAll()
+    project = next
+  }
+
+  /// Applies one command to a project value. A batch works on a copy, so a failure part-way leaves it untouched.
+  private static func apply(_ cmd: EditCommand, to next: inout EditProject) throws {
     switch cmd {
     case .add(let op):
       let p = op.problems(index: next.ops.count)
@@ -41,11 +52,11 @@ public struct EditSession: Equatable, Sendable {
       if !p.isEmpty { throw EditSessionError.invalidOp(p) }
       next.ops[i] = op
     case .setRender(let r): next.render = r
+    case .batch(let cmds):
+      var copy = next
+      for c in cmds { try apply(c, to: &copy) }
+      next = copy
     }
-    if next == project { return }
-    push(&undoStack, project)
-    redoStack.removeAll()
-    project = next
   }
 
   @discardableResult

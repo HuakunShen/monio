@@ -71,4 +71,37 @@ final class SessionTests: XCTestCase {
     s.undo()
     XCTAssertEqual(s.project.render.padding, 0)
   }
+
+  func testBatchIsOneUndoStepAndAtomic() throws {
+    var s = EditSession(project: project([.trim(inSec: 0, outSec: 9)]))
+    let region = ZoomRegion(id: "r1", start: 1, end: 3, scale: 2, cx: 0.5, cy: 0.5)
+    try s.apply(.batch([.add(.cursor(CursorLook(style: "hand"))), .add(.zoomRegion(region))]))
+    XCTAssertEqual(s.project.ops.count, 3)
+    XCTAssertEqual(s.project.cursorLook, CursorLook(style: "hand"))
+    XCTAssertEqual(s.project.zoomRegions, [region])
+    XCTAssertEqual(s.undoStack.count, 1, "a batch is one history entry")
+    XCTAssertTrue(s.undo())
+    XCTAssertEqual(s.project.ops, [.trim(inSec: 0, outSec: 9)])
+    XCTAssertTrue(s.redo())
+    XCTAssertEqual(s.project.ops.count, 3)
+
+    // One invalid command rolls the whole batch back, with no history entry.
+    let bad = ZoomRegion(id: "bad", start: 2, end: 2, scale: 2, cx: 0.5, cy: 0.5)
+    XCTAssertThrowsError(try s.apply(.batch([.remove(index: 0), .add(.cursor(CursorLook(scale: 4))), .add(.zoomRegion(bad))]))) { e in
+      guard case EditSessionError.invalidOp(let ps) = e else { return XCTFail("\(e)") }
+      XCTAssertEqual(ps.map(\.code), ["badZoomRegion"])
+    }
+    XCTAssertEqual(s.project.ops.count, 3, "a failed batch changes nothing")
+    XCTAssertEqual(s.project.cursorLook, CursorLook(style: "hand"))
+    XCTAssertEqual(s.undoStack.count, 1, "a failed batch adds no history entry")
+
+    // An index past the end fails the batch too.
+    XCTAssertThrowsError(try s.apply(.batch([.add(.cursor(CursorLook(style: "dot"))), .remove(index: 99)])))
+
+    // An empty batch, or one that changes nothing, adds no history.
+    try s.apply(.batch([]))
+    try s.apply(.batch([.setRender(s.project.render)]))
+    XCTAssertEqual(s.undoStack.count, 1)
+    XCTAssertEqual(s.project.ops.count, 3)
+  }
 }

@@ -52,6 +52,21 @@ public extension EditOp {
     case .audio(let t, let g, _):
       if t.isEmpty { return [p("badTrack", "audio op needs a track id")] }
       if !finite(g) || g < 0 || g > EditOp.maxGain { return [p("badGain", "gain must be 0...\(EditOp.maxGain)")] }
+    case .cursor(let look):
+      var r: [EditProblem] = []
+      if !look.scale.isFinite || !CursorLook.scaleRange.contains(look.scale) {
+        r.append(p("badCursorScale", "cursor scale \(look.scale) is outside \(CursorLook.scaleRange.lowerBound)...\(CursorLook.scaleRange.upperBound)"))
+      }
+      if !CursorLook.knownStyles.contains(look.style) {
+        r.append(p("unknownCursorStyle", "cursor style \"\(look.style)\" is not known; drawn as an arrow"))
+      }
+      return r
+    case .zoomRegion(let z):
+      if !finite(z.start, z.end, z.scale, z.cx, z.cy) || z.start < 0 || z.end <= z.start {
+        return [p("badZoomRegion", "zoom region needs finite 0 <= start < end")]
+      }
+      if z.scale < 1 || z.scale > 16 { return [p("badZoomRegion", "zoom region scale \(z.scale) is outside 1...16")] }
+      if z.cx < 0 || z.cx > 1 || z.cy < 0 || z.cy > 1 { return [p("badZoomRegion", "zoom region focus must be inside 0...1")] }
     case .unknown(let k, _):
       return [p("unknownOp", "op kind \"\(k)\" is not known to this version; kept but not applied")]
     }
@@ -66,6 +81,7 @@ public extension EditOp {
     case .speed(_, let e, _): return e
     case .annotation(let a): return a.end
     case .zoomPan(let k): return k.map(\.time).max()
+    case .zoomRegion(let z): return z.end
     default: return nil
     }
   }
@@ -108,6 +124,19 @@ public enum EditValidator {
     }
     if project.resolve(sourceDuration: dur).pieces.isEmpty && dur > 0 {
       out.append(EditProblem(code: "emptyOutput", message: "the edits leave nothing to export"))
+    }
+    // project rules against the recording
+    if let look = project.cursorLook, look.visible {
+      let videoHasCursor = manifest.tracks.first { $0.kind == .video }?.cursorInVideo ?? true
+      if videoHasCursor {
+        out.append(EditProblem(code: "cursorAlreadyInVideo", message: "the cursor is in the video pixels; the cursor op is not applied"))
+      } else if !manifest.tracks.contains(where: { $0.kind == .pointer }) {
+        out.append(EditProblem(code: "noPointerTrack", message: "the cursor is not in the video and the recording has no pointer track"))
+      }
+    }
+    if !project.zoomRegions.isEmpty, !project.zoomKeyframes.isEmpty {
+      let firstPan = project.ops.firstIndex { if case .zoomPan = $0 { return true } else { return false } }
+      out.append(EditProblem(code: "zoomPanShadowed", message: "zoom regions drive the camera; zoomPan keyframes are ignored", opIndex: firstPan))
     }
     return out
   }
