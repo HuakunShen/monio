@@ -20,6 +20,7 @@ struct EditPage: View {
       if let summary = edit.summary {
         if edit.session != nil {
           EditPreviewCard(preview: edit.preview)
+          EditBackdropCard(edit: edit)
           EditCursorCard(edit: edit)
           EditZoomCard(edit: edit)
         }

@@ -48,7 +48,17 @@ public struct RenderPlan: @unchecked Sendable {
     return HoldPlan(insertStart: insertStart, insertEnd: insertEnd, holdOut: holdOut, extraOut: extraOut)
   }
 
-  public static func build(recFolder: URL, project: EditProject) async throws -> RenderPlan {
+  /// The folder `edit.json` lives in when the caller does not say: `recordingPath` steps above the recording.
+  public static func projectFolder(recFolder: URL, project: EditProject) -> URL {
+    let steps = RenderSettings.isSafeImagePath(project.recordingPath)
+      ? project.recordingPath.split(separator: "/").filter { $0 != "." }.count : 1
+    var url = recFolder
+    for _ in 0..<max(1, steps) { url.deleteLastPathComponent() }
+    return url
+  }
+
+  /// `projectFolder` is where `render.backgroundImage` is relative to; nil derives it from `recordingPath`.
+  public static func build(recFolder: URL, project: EditProject, projectFolder: URL? = nil) async throws -> RenderPlan {
     let fm = FileManager.default
     guard fm.fileExists(atPath: recFolder.appendingPathComponent("manifest.json").path) else { throw ExportError.sourceMissing("manifest.json") }
     let manifest: RecordManifest
@@ -169,10 +179,17 @@ public struct RenderPlan: @unchecked Sendable {
     let visual = effectiveProject.crop != nil || !effectiveProject.zoomKeyframes.isEmpty || !effectiveProject.annotations.isEmpty
       || r.hasDecoration || r.width != nil || fixedTiming
     let canvas = FrameRenderer.canvasSize(source: natural, project: effectiveProject)
+    // Loaded even when the backdrop turns out to be hidden, so a bad image never passes silently.
+    var backdropImage: CGImage?
+    if let path = r.backgroundImage {
+      let folder = projectFolder ?? Self.projectFolder(recFolder: recFolder, project: project)
+      backdropImage = try BackdropImage.load(folder.appendingPathComponent(path), name: path, covering: canvas)
+    }
     let frameRate: Double
     var vcomp: AVMutableVideoComposition?
     if visual {
-      let renderer = FrameRenderer(source: natural, project: effectiveProject, pointer: pointerPath, cursor: look)
+      let renderer = FrameRenderer(source: natural, project: effectiveProject, pointer: pointerPath, cursor: look,
+                                   backdropImage: backdropImage)
       let vc = AVMutableVideoComposition(asset: comp, applyingCIFiltersWithHandler: { req in
         let src = timeline.sourceTime(forOutputTime: req.compositionTime.seconds)
         req.finish(with: renderer.render(source: req.sourceImage, sourceTime: src), context: nil)

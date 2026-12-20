@@ -10,6 +10,9 @@ if listed) and writes one mp4/mov.
 - crop, zoom/pan, zoom regions, annotations, padding, rounded corners, shadow, background: CoreImage per frame.
   Annotation and zoom times are source seconds; annotation coordinates are relative to the visible (cropped, zoomed)
   frame, top-left origin.
+- backdrop (`Backdrop.swift`): colour, gradient or aspect-filled image, drawn once per render plan. An unreadable or
+  oversized image is `ExportError.backgroundImageUnreadable` / `backgroundImageTooLarge`. `projectFolder` (where the
+  image path starts) defaults to `recordingPath` steps above the recording.
 - render order per frame: crop, zoom, annotations, fit into the canvas, cursor, rounded mask and backdrop.
 - cursor: when the manifest video track says `cursorInVideo: false`, the pointer track (`pointer.json`) is read and the
   cursor is drawn at export time (`CursorLook`: show/hide, style `auto`/`arrow`/`hand`/`dot`, scale). Styles are original

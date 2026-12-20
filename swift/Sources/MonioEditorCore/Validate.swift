@@ -125,6 +125,7 @@ public enum EditValidator {
     if project.resolve(sourceDuration: dur).pieces.isEmpty && dur > 0 {
       out.append(EditProblem(code: "emptyOutput", message: "the edits leave nothing to export"))
     }
+    out += project.render.backdropProblems
     // project rules against the recording
     if let look = project.cursorLook, look.visible {
       let videoHasCursor = manifest.tracks.first { $0.kind == .video }?.cursorInVideo ?? true

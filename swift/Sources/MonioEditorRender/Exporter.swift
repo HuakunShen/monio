@@ -18,6 +18,10 @@ public enum ExportError: Error, Equatable {
   case emptyOutput
   case cancelled
   case exportFailed(String)
+  /// The background image is missing, not a regular file, or not a readable image. The value is the project's path.
+  case backgroundImageUnreadable(String)
+  /// The background image is over `BackdropImage.maxFileBytes` or `BackdropImage.maxSide`.
+  case backgroundImageTooLarge(String)
 }
 
 public enum Exporter {
@@ -38,9 +42,10 @@ public enum Exporter {
   }
 
   /// Exports `recFolder` + `project` to `settings.destination`. `progress` receives 0...1 (approximately every 0.1 s).
+  /// `projectFolder` is the folder of `edit.json` (see `RenderPlan.build`).
   /// Cancelling the calling Task cancels the export and removes any partial file.
   @discardableResult
-  public static func export(recFolder: URL, project: EditProject, settings: ExportSettings,
+  public static func export(recFolder: URL, project: EditProject, settings: ExportSettings, projectFolder: URL? = nil,
                             progress: (@Sendable (Double) -> Void)? = nil) async throws -> URL {
     let fm = FileManager.default
     let dest = settings.destination
@@ -53,7 +58,7 @@ public enum Exporter {
     let blocking = EditValidator.validate(project, manifest: manifest).filter { !nonBlocking.contains($0.code) }
     if !blocking.isEmpty { throw ExportError.invalidProject(blocking) }
 
-    let plan = try await RenderPlan.build(recFolder: recFolder, project: project)
+    let plan = try await RenderPlan.build(recFolder: recFolder, project: project, projectFolder: projectFolder)
     let comp = plan.composition
 
     // export through a temp file beside the destination

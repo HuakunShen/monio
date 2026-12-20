@@ -17,6 +17,9 @@ Design reference for the three-way settings split: Xross `XrossRecordCore/Render
   every region sorted by `start`. When a project has regions they drive the camera and `zoomPan` is ignored (warning
   `zoomPanShadowed`). Both ops are additive: `monio.edit` stays at version 1, and an older reader keeps them as
   `.unknown`.
+- `RenderSettings` backdrop: `background` colour, optional `gradient` (`BackdropGradient`: 2...16 colours, `angle`) and
+  optional `backgroundImage` (relative to the folder of `edit.json`, no `..`). Image wins over gradient over colour.
+  Both are additive: omitted when unset.
 - All times are source seconds; rects and points are normalized 0...1, origin top-left.
 - `op.problems()` per-op validity; `EditValidator.validate(project, manifest:) -> [EditProblem]` (codes: badRange,
   speedOutOfRange, badRect, badKeyframe, badCursorScale, unknownCursorStyle, badZoomRegion, opBeyondDuration,

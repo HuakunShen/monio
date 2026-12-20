@@ -57,6 +57,9 @@ enum ExportMessage {
     case .emptyOutput: return "The edits leave nothing to export."
     case .cancelled: return "Export cancelled. No file was written."
     case .exportFailed(let why): return "Export failed: \(why)"
+    case .backgroundImageUnreadable(let path): return "The background picture \(path) is missing or not a readable image."
+    case .backgroundImageTooLarge(let path):
+      return "The background picture \(path) is too large (32 MB and 8192 pixels a side at most)."
     }
   }
 }
@@ -82,6 +85,8 @@ final class EditModel: ObservableObject {
   @Published var autoZoomScale = 1.9
   /// Why the last zoom action did nothing.
   @Published private(set) var zoomNote = ""
+  /// Why the last backdrop picture was not used.
+  @Published private(set) var backdropNote = ""
 
   let preview: EditPreviewModel
   private var manifest: RecordManifest?
@@ -119,6 +124,7 @@ final class EditModel: ObservableObject {
       recFolder = url
       pointerPath = pointers.load(recFolder: url, manifest: decoded)
       zoomNote = ""
+      backdropNote = ""
       preview.reset()
       summary = RecordedSummary.load(recFolder: url)
       session = EditSession(project: EditProject(recordingId: decoded.recordingId, recordingPath: url.lastPathComponent))
@@ -216,6 +222,90 @@ final class EditModel: ObservableObject {
     guard look != cursorLook else { return }
     let last = ops.lastIndex { if case .cursor = $0 { return true } else { return false } }
     if let last { apply(.replace(index: last, .cursor(look))) } else { apply(.add(.cursor(look))) }
+  }
+
+  // MARK: backdrop
+
+  var render: RenderSettings { session?.project.render ?? RenderSettings() }
+  /// Where `render.backgroundImage` is relative to: the folder that holds the recording (and its `edit.json`).
+  var projectFolder: URL? { recFolder?.deletingLastPathComponent() }
+
+  private func changeRender(_ change: (inout RenderSettings) -> Void) {
+    guard session != nil else { return }
+    var next = render
+    change(&next)
+    backdropNote = ""
+    if next != render { apply(.setRender(next)) }
+  }
+
+  func setPadding(_ value: Double) { changeRender { $0.padding = max(0, value.rounded()) } }
+  func setCornerRadius(_ value: Double) { changeRender { $0.cornerRadius = max(0, value.rounded()) } }
+
+  /// The slider sets the blur; a shadow that had no strength or drop yet gets a soft one.
+  func setShadowRadius(_ value: Double) {
+    changeRender {
+      let radius = max(0, value.rounded())
+      if radius > 0, $0.shadow.opacity == 0 {
+        $0.shadow = ShadowSettings(radius: radius, offsetY: (radius * 0.45).rounded(), opacity: 0.45)
+      } else {
+        $0.shadow.radius = radius
+      }
+    }
+  }
+
+  func setBackgroundColor(_ color: RGBA) {
+    changeRender { $0.background = color; $0.gradient = nil; $0.backgroundImage = nil }
+  }
+
+  func setGradient(_ gradient: BackdropGradient) {
+    changeRender { $0.gradient = gradient; $0.backgroundImage = nil }
+  }
+
+  /// Padding, corners and shadow in proportion to the source, and a gradient, as one undo step.
+  func applyDemoLook() {
+    let video = manifest?.tracks.first { $0.kind == .video }
+    let side = Double(min(video?.width ?? 1920, video?.height ?? 1080))
+    changeRender {
+      $0.padding = (side * 0.08).rounded()
+      $0.cornerRadius = (side * 0.018).rounded()
+      $0.shadow = ShadowSettings(radius: (side * 0.045).rounded(), offsetY: (side * 0.018).rounded(), opacity: 0.45)
+      $0.gradient = BackdropPreset.all[0].gradient
+      $0.backgroundImage = nil
+    }
+  }
+
+  /// Copies the picture next to the recording and uses the copy. Nothing there is ever overwritten, so undo keeps
+  /// pointing at the picture it had.
+  func setBackgroundImage(from source: URL) {
+    guard session != nil, let folder = projectFolder, let recFolder else { return }
+    do {
+      // Refuse what the export would refuse, before anything is copied.
+      _ = try BackdropImage.load(source, name: source.lastPathComponent, covering: CGSize(width: 16, height: 16))
+      let name = try Self.copy(
+        source.resolvingSymlinksInPath(), into: folder, stem: recFolder.deletingPathExtension().lastPathComponent + "-backdrop",
+        ext: source.pathExtension.lowercased())
+      changeRender { $0.backgroundImage = name }
+    } catch let error as ExportError {
+      backdropNote = ExportMessage.text(error)
+    } catch {
+      backdropNote = "The picture could not be copied next to the recording: \(error.localizedDescription)"
+    }
+  }
+
+  private static func copy(_ source: URL, into folder: URL, stem: String, ext: String) throws -> String {
+    let fm = FileManager.default
+    var number = 1
+    while true {
+      let name = stem + (number == 1 ? "" : "-\(number)") + (ext.isEmpty ? "" : ".\(ext)")
+      let target = folder.appendingPathComponent(name)
+      // attributesOfItem does not follow links, so a dangling one also counts as taken.
+      guard let type = (try? fm.attributesOfItem(atPath: target.path))?[.type] as? FileAttributeType else {
+        try fm.copyItem(at: source, to: target)
+        return name
+      }
+      if type == .typeRegular, fm.contentsEqual(atPath: source.path, andPath: target.path) { return name }
+      number += 1
+    }
   }
 
   // MARK: zoom

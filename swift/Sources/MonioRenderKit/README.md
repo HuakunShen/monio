@@ -31,8 +31,8 @@ and reports `"written":false`.
 
 Error codes: `usage`, `badArgument`, `notFound`, `pathOutsideRoot`, `wrongFileType`, `insideRecording`,
 `destinationExists`, `tooLarge`, `notARecording`, `sourceIncomplete`, `sourceMissing`, `sourceUnreadable`,
-`notAProject`, `unsupportedVersion`, `badRecordingPath`, `invalidProject`, `emptyOutput`, `cancelled`, `exportFailed`,
-`writeFailed`, `internalError`.
+`notAProject`, `unsupportedVersion`, `badRecordingPath`, `invalidProject`, `backgroundImageUnreadable`,
+`backgroundImageTooLarge`, `emptyOutput`, `cancelled`, `exportFailed`, `writeFailed`, `internalError`.
 
 ## edit.json (`monio.edit` version 1)
 
@@ -94,7 +94,24 @@ and sizes are 0...1 with the origin at the top-left.
 | `padding`, `cornerRadius` | output pixels, 0...2048 |
 | `shadow` | `radius` (0...500), `offsetY`, `opacity` (0...1); all three are required when `shadow` is given |
 
-The background is a solid colour. Image backgrounds are not supported.
+| `gradient` | optional `{colors: [{r, g, b, a}, ...], angle}`: 2...16 evenly spaced colours across the whole canvas; `angle` in degrees, 0 left to right, 90 (default) top to bottom |
+| `backgroundImage` | optional image file, a path relative to the folder of `edit.json`, drawn aspect-fill (centred, edges cropped) |
+
+The backdrop is the image if there is one, else the gradient, else the colour; transparent parts show the colour. It is
+visible only around the content, so it needs `padding` (or an output size with another aspect ratio, or `cornerRadius`).
+
+```json
+"render": {
+  "padding": 80,
+  "gradient": { "angle": 45, "colors": [ { "r": 0.35, "g": 0.2, "b": 0.8, "a": 1 }, { "r": 0.95, "g": 0.45, "b": 0.5, "a": 1 } ] },
+  "backgroundImage": "wallpapers/desk.jpg"
+}
+```
+
+`backgroundImage` may not be absolute or contain `..` (`invalidProject`, problem `badBackgroundImage`; a bad gradient is
+`badGradient`). Under `mcp --root` it must also resolve, symlinks followed, inside the root (`pathOutsideRoot`). A file
+that is missing or not an image gives `backgroundImageUnreadable`; over 32 MiB or 8192 pixels on a side gives
+`backgroundImageTooLarge`. Both are reported by `frame` and `export`, when the image is read.
 
 `validate` and `set_project` report a field that this version does not read as the warning `ignoredField`, and an op of
 an unknown kind as `unknownOp`. A known op with a missing or wrongly typed field is the error `malformedOp`.

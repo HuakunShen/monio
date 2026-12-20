@@ -36,7 +36,8 @@ final class FrameRenderer: @unchecked Sendable {
     return CGSize(width: even(cw + 2 * r.padding), height: even(ch + 2 * r.padding))
   }
 
-  init(source: CGSize, project: EditProject, pointer: PointerPath? = nil, cursor: CursorLook? = nil) {
+  init(source: CGSize, project: EditProject, pointer: PointerPath? = nil, cursor: CursorLook? = nil,
+       backdropImage: CGImage? = nil) {
     srcSize = source
     crop = project.crop
     keyframes = project.zoomKeyframes
@@ -64,6 +65,9 @@ final class FrameRenderer: @unchecked Sendable {
     if let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: info) {
       ctx.setFillColor(bgc)
       ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+      // Image wins over gradient; both sit on the solid colour, which shows through their transparent parts.
+      if let backdropImage { BackdropImage.drawAspectFill(backdropImage, in: ctx, size: canvas) }
+      else if let gradient = settings.gradient { BackdropImage.draw(gradient, in: ctx, size: canvas, space: space) }
       if settings.shadow.isVisible {
         ctx.setShadow(offset: CGSize(width: 0, height: -settings.shadow.offsetY), blur: settings.shadow.radius,
                       color: CGColor(colorSpace: space, components: [0, 0, 0, settings.shadow.opacity])!)

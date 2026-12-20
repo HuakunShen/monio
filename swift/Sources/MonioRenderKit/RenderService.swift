@@ -107,6 +107,13 @@ public struct RenderService: Sendable {
     }
   }
 
+  /// The background image, after symlinks, must stay inside the root. A path that is wrong by its spelling is left to
+  /// the validator, which reports it.
+  private func checkBackgroundImage(_ p: EditProject, projectAt url: URL) throws {
+    guard let image = p.render.backgroundImage, RenderSettings.isSafeImagePath(image) else { return }
+    _ = try paths.resolve(url.deletingLastPathComponent().path + "/" + image)
+  }
+
   private func decodeProject(_ data: Data) throws -> EditProject {
     do { return try EditProjectCodec.decode(data) } catch EditProjectError.unsupportedVersion(let v) {
       throw Failure(.unsupportedVersion, "edit project version \(v) is newer than this tool")
@@ -147,6 +154,7 @@ public struct RenderService: Sendable {
     let data = try read(url, limit: Self.maxDocumentBytes)
     let project = try decodeProject(data)
     try checkRecordingPath(project, rec, projectAt: url)
+    try checkBackgroundImage(project, projectAt: url)
     return Loaded(project: project, url: url, exists: true, ignored: try ignoredKeys(data, project))
   }
 
@@ -300,6 +308,7 @@ public struct RenderService: Sendable {
     let url = try projectURL(rec, project)
     let p = try decodeProject(data)
     try checkRecordingPath(p, rec, projectAt: url)
+    try checkBackgroundImage(p, projectAt: url)
     let all = problems(p, rec, ignored: try ignoredKeys(data, p))
     let bad = blocking(all)
     if !bad.isEmpty { throw Failure(.invalidProject, "nothing was written", problems: bad) }
@@ -354,7 +363,8 @@ public struct RenderService: Sendable {
     if let d = maxDimension, !(16...7680).contains(d) { throw Failure(.badArgument, "maxDimension must be 16...7680") }
     let rec = try recording(path)
     let (l, _) = try renderable(rec, project)
-    let plan = try await RenderPlan.build(recFolder: rec.folder, project: l.project)
+    let plan = try await RenderPlan.build(recFolder: rec.folder, project: l.project,
+                                          projectFolder: l.url.deletingLastPathComponent())
     let renderer = PreviewRenderer(plan: plan, maxDimension: maxDimension ?? Int(max(plan.canvas.width, plan.canvas.height)))
     let image: CGImage
     do { image = try await renderer.image(atOutputTime: at) } catch { throw Failure(.sourceUnreadable, "no frame could be rendered") }
@@ -393,7 +403,8 @@ public struct RenderService: Sendable {
     let target = exists
       ? url.deletingLastPathComponent().appendingPathComponent(".new-\(UUID().uuidString.prefix(8)).\(url.pathExtension)")
       : url
-    try await Exporter.export(recFolder: rec.folder, project: l.project, settings: ExportSettings(destination: target, container: container))
+    try await Exporter.export(recFolder: rec.folder, project: l.project, settings: ExportSettings(destination: target, container: container),
+                              projectFolder: l.url.deletingLastPathComponent())
     if target != url, rename(target.path, url.path) != 0 {
       try? FileManager.default.removeItem(at: target)
       throw Failure(.writeFailed, "could not replace \(url.lastPathComponent)")

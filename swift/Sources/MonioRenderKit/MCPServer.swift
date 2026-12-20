@@ -102,7 +102,8 @@ public struct MCPServer: Sendable {
       {kind:"zoomRegion",start,end,scale:1..16,cx,cy,source:"manual"|"auto",id} \
       {kind:"annotation",shape:"rect"|"arrow"|"text",start,end,x,y,w,h,x2,y2,text,color:{r,g,b,a},lineWidth,filled} \
       {kind:"audio",track,gain,muted}. render: {width,height,fps,background:{r,g,b,a},padding,cornerRadius,\
-      shadow:{radius,offsetY,opacity}}. All of r,g,b,a and of radius,offsetY,opacity are required. Times are source seconds; positions are 0..1 from the top-left.
+      shadow:{radius,offsetY,opacity},gradient:{colors:[{r,g,b,a},...],angle},backgroundImage}. backgroundImage is an \
+      image path relative to the folder of the project and wins over gradient, which wins over background. All of r,g,b,a and of radius,offsetY,opacity are required. Times are source seconds; positions are 0..1 from the top-left.
       """, params: [recording, project, Param(name: "edit", kind: .object, required: true, description: "the complete monio.edit document")]),
     Tool(name: "validate", description: "Check the edit project against the recording; returns warnings and the output duration.", params: [recording, project]),
     Tool(name: "autozoom", description: "Replace the automatic zoom regions with ones built from the clicks. Manual regions stay.", params: [

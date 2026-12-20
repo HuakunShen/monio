@@ -8,6 +8,7 @@ public enum FailureCode: String, Sendable {
   case notFound, pathOutsideRoot, wrongFileType, insideRecording, destinationExists, tooLarge
   case notARecording, sourceIncomplete, sourceMissing, sourceUnreadable
   case notAProject, unsupportedVersion, badRecordingPath, invalidProject
+  case backgroundImageUnreadable, backgroundImageTooLarge
   case emptyOutput, cancelled, exportFailed, writeFailed, internalError
 }
 
@@ -39,6 +40,10 @@ public struct Failure: Error {
       case .emptyOutput: return Failure(.emptyOutput, "the edits leave nothing to export")
       case .cancelled: return Failure(.cancelled, "cancelled")
       case .exportFailed(let why): return Failure(.exportFailed, why)
+      case .backgroundImageUnreadable(let path):
+        return Failure(.backgroundImageUnreadable, "the background image \(path) is missing or not a readable image")
+      case .backgroundImageTooLarge(let path):
+        return Failure(.backgroundImageTooLarge, "the background image \(path) is too large")
       }
     default: return Failure(.internalError, "\(error)")
     }
