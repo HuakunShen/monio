@@ -141,6 +141,9 @@ pub struct Track {
     /// Free-form source description (`{"type":"window","app":"Safari"}`); never a window title.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<Value>,
+    /// Whether the cursor is burned into the video pixels. Missing means treated as `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor_in_video: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -450,6 +453,24 @@ impl Default for PointerEventKind {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+pub struct PointerSpace {
+    pub kind: String,
+    pub width_pt: f64,
+    pub height_pt: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PointerClick {
+    pub t_ns: String,
+    pub x: f64,
+    pub y: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub button: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PointerSample {
     pub t_ns: String,
     pub x: f64,
@@ -459,6 +480,10 @@ pub struct PointerSample {
     pub button: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -470,6 +495,12 @@ pub struct PointerTrackSidecar {
     pub include_clicks: bool,
     pub include_keys: bool,
     pub samples: Vec<PointerSample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<PointerSpace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_hz: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clicks: Option<Vec<PointerClick>>,
 }
 
 impl Default for PointerTrackSidecar {
@@ -481,6 +512,9 @@ impl Default for PointerTrackSidecar {
             include_clicks: false,
             include_keys: false,
             samples: vec![],
+            space: None,
+            sample_hz: None,
+            clicks: None,
         }
     }
 }
@@ -547,6 +581,17 @@ impl PointerTrackSidecar {
         if self.coordinate_space.is_empty() {
             add("coordinate_space_empty", "coordinateSpace is empty".into());
         }
+        if let Some(space) = &self.space
+            && !(space.width_pt.is_finite()
+                && space.width_pt > 0.0
+                && space.height_pt.is_finite()
+                && space.height_pt > 0.0)
+        {
+            add(
+                "space_invalid",
+                "space must have finite positive widthPt and heightPt".into(),
+            );
+        }
         for (i, s) in self.samples.iter().enumerate() {
             if !is_ns(&s.t_ns) {
                 add(
@@ -565,6 +610,22 @@ impl PointerTrackSidecar {
                     "sample_event_unknown",
                     format!("samples[{i}].event {:?} unknown", s.event.as_str()),
                 );
+            }
+        }
+        if let Some(clicks) = &self.clicks {
+            for (i, c) in clicks.iter().enumerate() {
+                if !is_ns(&c.t_ns) {
+                    add(
+                        "click_ns_invalid",
+                        format!("clicks[{i}].tNs is not a decimal string"),
+                    );
+                }
+                if !c.x.is_finite() || !c.y.is_finite() {
+                    add(
+                        "click_coord_invalid",
+                        format!("clicks[{i}] has non-finite coordinates"),
+                    );
+                }
             }
         }
         p

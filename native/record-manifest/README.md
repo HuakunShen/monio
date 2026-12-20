@@ -36,7 +36,10 @@ Rules shared by both languages:
   `version_unsupported`, `recording_id_empty`, `recording_id_invalid`, `created_at_empty`,
   `duration_invalid`, `paused_invalid`, `state_unknown`, `complete_and_recovered`,
   `complete_state_not_done`, `segment_range`, `segment_ns_invalid`, `track_id_empty`, `track_id_duplicate`,
-  `track_kind_unknown`, `track_file_invalid`, `track_ns_invalid`, `clock_ns_invalid`.
+  `track_kind_unknown`, `track_file_invalid`, `track_ns_invalid`, `clock_ns_invalid`. Pointer sidecars also
+  report `schema_mismatch`, `version_unsupported`, `coordinate_space_empty`, `space_invalid`,
+  `sample_ns_invalid`, `sample_coord_invalid`, `sample_event_unknown`, `click_ns_invalid`,
+  `click_coord_invalid`.
 - The `.rec` directory name is the real completeness signal; a manifest inside `.partial` is never trusted.
 - Window titles are never written; `source` carries an app name only.
 
@@ -44,10 +47,25 @@ Keys (top level): `schema` ("monio.recording"), `version`, `recordingId`, `compl
 `state` (idle|starting|recording|paused|finalizing|done|failed), `reason`, `createdAt`,
 `clock{base,hostEpoch,t0HostNs,helperOffsetNs}`, `durationSec`, `pausedSec`,
 `segments[{mediaStartSec,mediaEndSec,hostStartNs,hostEndNs}]`,
-`tracks[{id,kind(video|audio),file,trackIndex,codec,width,height,fpsNominal,framesWritten,framesDropped,
-sampleRate,channels,chunksDropped,firstHostNs,lastHostNs,lastHostFrame,driftPpm,source}]`,
+`tracks[{id,kind(video|audio|pointer|annotation),file,trackIndex,codec,width,height,fpsNominal,framesWritten,
+framesDropped,sampleRate,channels,chunksDropped,firstHostNs,lastHostNs,lastHostFrame,driftPpm,
+driftCorrectedFrames,driftCorrectionApplied,sampleCount,coordinateSpace,includeClicks,includeKeys,
+annotationCompositing,source,cursorInVideo}]`,
 `limits{maxDurationSec,maxBytes}`, `producer{monio,helper,os}`, `driftWarning`, `nonMonotonic`,
 `releasedAt`, `extensions{}`.
+
+`cursorInVideo` is optional on a track; missing means the cursor is in the video pixels (`true`).
+`false` means the pixels have no cursor and a pointer sidecar is expected.
+
+Pointer sidecar (`pointer.json`, schema `monio.pointer`, version 1): `schema`, `version`,
+`coordinateSpace` (`"captureNormalized"` is normalized 0...1 with a top-left origin; legacy `"display"` and
+`"window"` point spaces stay decodable), `includeClicks`, `includeKeys`, `space{kind,widthPt,heightPt}`,
+`sampleHz`, `clicks[{tNs,x,y,button}]`, `samples[{tNs,x,y,event,button,displayId,visible,kind}]`.
+`space`, `sampleHz`, `clicks`, per-sample `visible` and `kind` are optional and omitted when `None`.
+`kind` is one of `arrow, iBeam, hand, resizeHorizontal, resizeVertical, other`; an unknown value is kept
+verbatim and is not a validation problem. `space_invalid` fires only when `space` is present with a
+non-finite or non-positive size; `click_ns_invalid` / `click_coord_invalid` follow the sample ns and
+coordinate rules.
 
 Not in the v1 schema (design 2.7 has none of them): `completeness`, `pauses`, top-level `droppedFrames`,
 track `durationSec`. Older drafts wrote them; decoders ignore them. Pauses are carried by `segments`, and

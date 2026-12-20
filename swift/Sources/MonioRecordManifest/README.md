@@ -13,3 +13,11 @@ no AVFoundation. The Rust reference is the crate `native/record-manifest` (`moni
 - `pauses` and `droppedFrames` are derived views (gaps between segments; the video track's `framesDropped`),
   not stored and not written. `RecordManifest.init(... completeness:, pauses:, droppedFrames:)` accepts the
   older arguments so the recorder compiles; the arguments that are not stored are ignored.
+- Additive cursor and pointer fields stay at version 1: a video track's `cursorInVideo` (`Bool?`, missing
+  reads as `true`), and on `pointer.json` `space` (`PointerSpace{kind,widthPt,heightPt}`), `sampleHz`,
+  `clicks` (`PointerClick{tNs,x,y,button}`) plus per-sample `visible: Bool?` and `kind: String?`. `nil`
+  optionals are not written. `PointerSample.cursorKinds` lists the recorded kind vocabulary
+  (`arrow, iBeam, hand, resizeHorizontal, resizeVertical, other`); an unknown `kind` is kept verbatim and
+  is not a validation problem. `PointerTrackSidecar.normalizedSpace` is `"captureNormalized"`.
+- `PointerTrackSidecar.problems()` also reports `space_invalid` (space present with a non-finite or
+  non-positive width/height), `click_ns_invalid` and `click_coord_invalid` (same rules as the Rust crate).
