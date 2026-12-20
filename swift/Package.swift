@@ -84,6 +84,8 @@ let package = Package(
     // Optional editor (R9/R10): pure edit-decision-list model and the AVFoundation export. Runs in the embedding app; nothing here depends on it.
     .library(name: "MonioEditorCore", targets: ["MonioEditorCore"]),
     .library(name: "MonioEditorRender", targets: ["MonioEditorRender"]),
+    // Headless editing and export of a recording for scripts and agents: a CLI and a stdio MCP server over the editor.
+    .executable(name: "monio-render", targets: ["MonioRender"]),
   ],
   targets: [
     .target(name: "MonioInput"),
@@ -156,5 +158,8 @@ let package = Package(
     .target(name: "MonioEditorRender", dependencies: ["MonioEditorCore", "MonioRecordManifest"], exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioEditorCoreTests", dependencies: ["MonioEditorCore", "MonioRecordManifest"], resources: [.copy("Fixtures")]),
     .testTarget(name: "MonioEditorRenderTests", dependencies: ["MonioEditorRender", "MonioEditorCore", "MonioRecordManifest", "MonioRecorder"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .target(name: "MonioRenderKit", dependencies: ["MonioEditorCore", "MonioEditorRender", "MonioRecordManifest"], exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .executableTarget(name: "MonioRender", dependencies: ["MonioRenderKit"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .testTarget(name: "MonioRenderKitTests", dependencies: ["MonioRenderKit", "MonioEditorCore", "MonioRecordManifest", "MonioRecorder"], swiftSettings: [.swiftLanguageMode(.v5)]),
   ]
 )

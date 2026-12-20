@@ -46,7 +46,8 @@ final class BoundaryTests: XCTestCase {
   func testNothingDependsOnTheEditor() throws {
     let targets = try packageTargets()
     XCTAssertTrue(targets.contains { $0.name == "MonioEditorCore" }, "parser found the editor targets")
-    let allowedUsers: Set<String> = ["MonioEditorCore", "MonioEditorRender", "MonioEditorCoreTests", "MonioEditorRenderTests"]
+    let allowedUsers: Set<String> = ["MonioEditorCore", "MonioEditorRender", "MonioEditorCoreTests", "MonioEditorRenderTests",
+                                    "MonioRenderKit", "MonioRender", "MonioRenderKitTests"]
     for t in targets where !allowedUsers.contains(t.name) {
       XCTAssertFalse(t.deps.contains("MonioEditorCore") || t.deps.contains("MonioEditorRender"), "\(t.name) depends on the editor")
     }
