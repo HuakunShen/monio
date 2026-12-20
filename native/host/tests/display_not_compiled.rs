@@ -59,6 +59,33 @@ fn forged_grant_does_not_compile_the_group_in() {
         .unwrap();
     assert_eq!(o["granted"], json!([]), "{o}");
     assert_eq!(o["deniedReasons"]["screen.display.read"], "notCompiledIn");
+    let perm = c
+        .call(
+            "permissions.check",
+            json!({"capability": "screen.display.read"}),
+        )
+        .unwrap();
+    assert_eq!(perm["supported"], json!(false));
+    assert_eq!(perm["state"], json!("unsupported"));
+    assert_eq!(perm["evidence"], json!("inferred"));
+    assert_eq!(perm["canRequest"], json!(false));
+    if cfg!(target_os = "macos") {
+        let report = c.call("permissions.check", json!({})).unwrap();
+        let dg = report["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["group"] == "display")
+            .unwrap();
+        assert_eq!(dg["status"], json!("unsupported"));
+        assert_eq!(dg["needs"][0]["evidence"], json!("inferred"));
+        assert!(
+            dg["needs"][0]["source"]
+                .as_str()
+                .unwrap()
+                .contains("notCompiledIn")
+        );
+    }
     for m in ["display.list", "display.pick", "display.capture"] {
         match c.call(m, json!({"displayId": "1"})) {
             Err(ClientError::Rpc(e)) => {

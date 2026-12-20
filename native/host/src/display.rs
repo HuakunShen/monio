@@ -7,6 +7,8 @@ use monio_native_core::display::{
     SnapshotBuffer, SnapshotEncoding, parse_region, resolve_region,
 };
 use monio_native_core::error::{ErrorCode, RpcError};
+use monio_native_core::permissions::{Evidence, State, Status};
+use monio_native_core::permissions_guide::{GrantState, Reading};
 use monio_native_core::protocol::{b64, sha256_hex};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -127,6 +129,95 @@ impl DisplayHost {
 
     pub fn available(&self) -> bool {
         self.provider.is_some()
+    }
+
+    /// Read-only permission status for `screen.display.read` derived from the actual backend.
+    /// Returns `None` when the backend is simulated so the caller can defer to the configured
+    /// `PermissionProbe` (preserving `Evidence::Simulated` in tests/labs).
+    /// Never prompts, never alters TCC, and never fabricates `granted`.
+    pub fn permission_status(&self) -> Option<Status> {
+        let Some(prov) = &self.provider else {
+            return Some(Status {
+                capability: CAPABILITY.into(),
+                supported: false,
+                state: State::Unsupported,
+                evidence: Evidence::Inferred,
+                owner: None,
+                can_request: false,
+                next_actions: vec![],
+            });
+        };
+        if prov.is_simulated() {
+            return None;
+        }
+        Some(match prov.screen_recording() {
+            Some(true) => Status {
+                capability: CAPABILITY.into(),
+                supported: true,
+                state: State::Granted,
+                evidence: Evidence::OsQuery,
+                owner: None,
+                can_request: false,
+                next_actions: vec![],
+            },
+            Some(false) => Status {
+                capability: CAPABILITY.into(),
+                supported: true,
+                // Boolean preflight (CGPreflightScreenCaptureAccess) cannot distinguish denied
+                // from never-asked; keep Status.state honest as `unknown` with `evidence: osQuery`.
+                state: State::Unknown,
+                evidence: Evidence::OsQuery,
+                owner: None,
+                can_request: false,
+                next_actions: vec!["openSettings".into()],
+            },
+            None => Status {
+                capability: CAPABILITY.into(),
+                supported: true,
+                state: State::Unknown,
+                evidence: Evidence::Unknown,
+                owner: None,
+                can_request: false,
+                next_actions: vec![],
+            },
+        })
+    }
+
+    /// Read-only `permissions_guide::Reading` for the `display` group.
+    /// Uses `GrantState::NotGranted` when a boolean OS preflight returns `false`
+    /// (since `CGPreflightScreenCaptureAccess` cannot distinguish denied from notDetermined).
+    pub fn permission_reading(&self) -> Option<Reading> {
+        let Some(prov) = &self.provider else {
+            return Some(Reading {
+                state: GrantState::Unsupported,
+                evidence: Evidence::Inferred,
+                source: "monio-host display backendUnavailable".into(),
+            });
+        };
+        if prov.is_simulated() {
+            return None;
+        }
+        let source = format!(
+            "monio-host permissions.check({CAPABILITY}) [{}]",
+            prov.name()
+        );
+        Some(match prov.screen_recording() {
+            Some(true) => Reading {
+                state: GrantState::Granted,
+                evidence: Evidence::OsQuery,
+                source,
+            },
+            Some(false) => Reading {
+                state: GrantState::NotGranted,
+                evidence: Evidence::OsQuery,
+                source,
+            },
+            None => Reading {
+                state: GrantState::Unknown,
+                evidence: Evidence::Unknown,
+                source,
+            },
+        })
     }
 
     pub fn forget_session(&self, id: &str) {
@@ -630,5 +721,335 @@ fn str_param<'a>(p: &'a Value, k: &str, stage: &str) -> Result<&'a str, RpcError
     })
 }
 
+/// Maximum number of displays accepted from a helper `displays` reply.
+const MAX_HELPER_DISPLAYS: usize = 32;
+
+/// Strict parser for the `monio-display-helper` `displays` JSON reply:
+/// `{"displays": [{"id", "x", "y", "w", "h", "pixelWidth", "pixelHeight", "scale", "primary"}]}`.
+///
+/// Mirrors `swift/Sources/MonioDisplayHelper/DisplayCore.swift` `json(_:)`.
+/// Negative global `x` / `y` origins are valid for multi-display layouts;
+/// missing, non-finite, or non-positive sizes/scales fail explicitly instead of
+/// silently defaulting to `0.0` or `1.0`.
+pub fn parse_helper_displays(v: &Value) -> Result<Vec<DisplayInfo>, RpcError> {
+    let bad = |msg: String| {
+        RpcError::new(
+            ErrorCode::Internal,
+            "display.list",
+            format!("helper returned invalid display list: {msg}"),
+        )
+        .reason("backendUnavailable")
+    };
+    let arr = v
+        .get("displays")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad("missing `displays` array".into()))?;
+    let mut out = Vec::with_capacity(arr.len().min(MAX_HELPER_DISPLAYS));
+    for (idx, d) in arr.iter().take(MAX_HELPER_DISPLAYS).enumerate() {
+        let obj = d
+            .as_object()
+            .ok_or_else(|| bad(format!("displays[{idx}] is not an object")))?;
+        let raw_id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad(format!("displays[{idx}] missing string `id`")))?;
+        if raw_id.is_empty() || raw_id.chars().count() > 32 {
+            return Err(bad(format!(
+                "displays[{idx}] `id` must be 1..=32 characters"
+            )));
+        }
+        let finite_f64 = |k: &str| -> Result<f64, RpcError> {
+            let n = obj
+                .get(k)
+                .and_then(Value::as_f64)
+                .ok_or_else(|| bad(format!("displays[{idx}] missing finite number `{k}`")))?;
+            if !n.is_finite() {
+                return Err(bad(format!("displays[{idx}] `{k}` is not finite")));
+            }
+            Ok(n)
+        };
+        let x = finite_f64("x")?;
+        let y = finite_f64("y")?;
+        let w = finite_f64("w")?;
+        let h = finite_f64("h")?;
+        if w <= 0.0 || h <= 0.0 {
+            return Err(bad(format!(
+                "displays[{idx}] dimensions must be positive (got w={w}, h={h})"
+            )));
+        }
+        let pixel_dim = |k: &str| -> Result<u32, RpcError> {
+            let n = obj
+                .get(k)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| bad(format!("displays[{idx}] missing integer `{k}`")))?;
+            if n == 0 || n > u32::MAX as u64 {
+                return Err(bad(format!(
+                    "displays[{idx}] `{k}` must be in 1..={} (got {n})",
+                    u32::MAX
+                )));
+            }
+            Ok(n as u32)
+        };
+        let pixel_width = pixel_dim("pixelWidth")?;
+        let pixel_height = pixel_dim("pixelHeight")?;
+        let scale = finite_f64("scale")?;
+        if scale <= 0.0 {
+            return Err(bad(format!(
+                "displays[{idx}] `scale` must be positive (got {scale})"
+            )));
+        }
+        let primary = obj
+            .get("primary")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| bad(format!("displays[{idx}] missing boolean `primary`")))?;
+        out.push(DisplayInfo {
+            id: raw_id.to_string(),
+            frame: [x, y, w, h],
+            pixel_size: [pixel_width, pixel_height],
+            scale,
+            primary,
+        });
+    }
+    Ok(out)
+}
+
 /// The capability every display method needs (re-exported so the server does not repeat the string).
 pub const NEEDS: &str = CAPABILITY;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monio_native_core::display::{Format, Shot, SyntheticDisplays};
+
+    struct MockDisplayProvider {
+        simulated: bool,
+        screen_recording: Option<bool>,
+    }
+
+    impl DisplayProvider for MockDisplayProvider {
+        fn name(&self) -> &'static str {
+            if self.simulated {
+                "synthetic"
+            } else {
+                "mock-sck"
+            }
+        }
+        fn is_simulated(&self) -> bool {
+            self.simulated
+        }
+        fn displays(&self) -> Result<Vec<DisplayInfo>, RpcError> {
+            Ok(vec![])
+        }
+        fn capture(
+            &self,
+            _display: &DisplayInfo,
+            _region: Region,
+            _format: Format,
+            _max_bytes: u64,
+        ) -> Result<Shot, RpcError> {
+            unreachable!()
+        }
+        fn screen_recording(&self) -> Option<bool> {
+            self.screen_recording
+        }
+    }
+
+    #[test]
+    fn parse_helper_displays_matches_swift_display_core_output() {
+        // Exact wire shape from Item 666 run2/display-helper-raw.txt
+        let raw = json!({
+            "id": 1,
+            "displays": [
+                {"id": "1", "x": 0, "y": 0, "w": 1024, "h": 768, "pixelWidth": 2048, "pixelHeight": 1536, "scale": 2, "primary": true}
+            ]
+        });
+        let ds = parse_helper_displays(&raw).unwrap();
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ds[0].id, "1");
+        assert_eq!(ds[0].frame, [0.0, 0.0, 1024.0, 768.0]);
+        assert_eq!(ds[0].pixel_size, [2048, 1536]);
+        assert_eq!(ds[0].scale, 2.0);
+        assert!(ds[0].primary);
+    }
+
+    #[test]
+    fn parse_helper_displays_supports_fractional_scale_and_negative_origin() {
+        let raw = json!({
+            "id": 2,
+            "displays": [
+                {"id": "1", "x": 0, "y": 0, "w": 1440, "h": 900, "pixelWidth": 2880, "pixelHeight": 1800, "scale": 2.0, "primary": true},
+                {"id": "2", "x": -1920, "y": -120, "w": 1920, "h": 1080, "pixelWidth": 2880, "pixelHeight": 1620, "scale": 1.5, "primary": false},
+                {"id": "3", "x": 1440.5, "y": -60.25, "w": 100.0, "h": 60.0, "pixelWidth": 150, "pixelHeight": 90, "scale": 1.5, "primary": false}
+            ]
+        });
+        let ds = parse_helper_displays(&raw).unwrap();
+        assert_eq!(ds.len(), 3);
+        assert_eq!(ds[1].frame, [-1920.0, -120.0, 1920.0, 1080.0]);
+        assert_eq!(ds[1].pixel_size, [2880, 1620]);
+        assert_eq!(ds[1].scale, 1.5);
+        assert!(!ds[1].primary);
+        assert_eq!(ds[2].frame, [1440.5, -60.25, 100.0, 60.0]);
+        assert_eq!(ds[2].scale, 1.5);
+    }
+
+    #[test]
+    fn parse_helper_displays_rejects_missing_or_invalid_geometry_without_zeroing() {
+        let cases = [
+            ("missing displays", json!({"id": 1})),
+            ("displays not array", json!({"displays": {}})),
+            ("entry not object", json!({"displays": ["1"]})),
+            (
+                "nested frame without flat coords",
+                json!({"displays": [{"id": "1", "frame": {"x": 0, "y": 0, "w": 1024, "h": 768}, "pixelWidth": 2048, "pixelHeight": 1536, "scale": 2, "primary": true}]}),
+            ),
+            (
+                "missing x",
+                json!({"displays": [{"id": "1", "y": 0, "w": 1024, "h": 768, "pixelWidth": 2048, "pixelHeight": 1536, "scale": 2, "primary": true}]}),
+            ),
+            (
+                "missing y",
+                json!({"displays": [{"id": "1", "x": 0, "w": 1024, "h": 768, "pixelWidth": 2048, "pixelHeight": 1536, "scale": 2, "primary": true}]}),
+            ),
+            (
+                "missing w",
+                json!({"displays": [{"id": "1", "x": 0, "y": 0, "h": 768, "pixelWidth": 2048, "pixelHeight": 1536, "scale": 2, "primary": true}]}),
+            ),
+            (
+                "missing h",
+                json!({"displays": [{"id": "1", "x": 0, "y": 0, "w": 1024, "pixelWidth": 2048, "pixelHeight": 1536, "scale": 2, "primary": true}]}),
+            ),
+            (
+                "zero w",
+                json!({"displays": [{"id": "1", "x": 0, "y": 0, "w": 0, "h": 768, "pixelWidth": 2048, "pixelHeight": 1536, "scale": 2, "primary": true}]}),
+            ),
+            (
+                "negative h",
+                json!({"displays": [{"id": "1", "x": 0, "y": 0, "w": 1024, "h": -1, "pixelWidth": 2048, "pixelHeight": 1536, "scale": 2, "primary": true}]}),
+            ),
+            (
+                "zero pixelWidth",
+                json!({"displays": [{"id": "1", "x": 0, "y": 0, "w": 1024, "h": 768, "pixelWidth": 0, "pixelHeight": 1536, "scale": 2, "primary": true}]}),
+            ),
+            (
+                "zero pixelHeight",
+                json!({"displays": [{"id": "1", "x": 0, "y": 0, "w": 1024, "h": 768, "pixelWidth": 2048, "pixelHeight": 0, "scale": 2, "primary": true}]}),
+            ),
+            (
+                "zero scale",
+                json!({"displays": [{"id": "1", "x": 0, "y": 0, "w": 1024, "h": 768, "pixelWidth": 2048, "pixelHeight": 1536, "scale": 0, "primary": true}]}),
+            ),
+            (
+                "negative scale",
+                json!({"displays": [{"id": "1", "x": 0, "y": 0, "w": 1024, "h": 768, "pixelWidth": 2048, "pixelHeight": 1536, "scale": -2.0, "primary": true}]}),
+            ),
+            (
+                "missing scale",
+                json!({"displays": [{"id": "1", "x": 0, "y": 0, "w": 1024, "h": 768, "pixelWidth": 2048, "pixelHeight": 1536, "primary": true}]}),
+            ),
+            (
+                "missing primary",
+                json!({"displays": [{"id": "1", "x": 0, "y": 0, "w": 1024, "h": 768, "pixelWidth": 2048, "pixelHeight": 1536, "scale": 2}]}),
+            ),
+            (
+                "empty id",
+                json!({"displays": [{"id": "", "x": 0, "y": 0, "w": 1024, "h": 768, "pixelWidth": 2048, "pixelHeight": 1536, "scale": 2, "primary": true}]}),
+            ),
+            (
+                "pixelWidth overflow u32",
+                json!({"displays": [{"id": "1", "x": 0, "y": 0, "w": 1024, "h": 768, "pixelWidth": 4294967296u64, "pixelHeight": 1536, "scale": 2, "primary": true}]}),
+            ),
+            (
+                "valid then invalid entry",
+                json!({"displays": [
+                    {"id": "1", "x": 0, "y": 0, "w": 1024, "h": 768, "pixelWidth": 2048, "pixelHeight": 1536, "scale": 2, "primary": true},
+                    {"id": "2", "x": 1024, "y": 0, "w": 0, "h": 768, "pixelWidth": 1024, "pixelHeight": 768, "scale": 1, "primary": false}
+                ]}),
+            ),
+        ];
+        for (name, val) in cases {
+            let err = parse_helper_displays(&val)
+                .unwrap_err_or_else(|| panic!("expected parse error for case: {name}"));
+            assert_eq!(err.code, ErrorCode::Internal, "{name}");
+            assert_eq!(err.reason.as_deref(), Some("backendUnavailable"), "{name}");
+        }
+    }
+
+    #[test]
+    fn permission_status_and_reading_cover_all_backend_branches() {
+        // No backend at runtime -> unsupported / inferred.
+        let none_host = DisplayHost::new(None);
+        let st = none_host.permission_status().unwrap();
+        assert!(!st.supported);
+        assert_eq!(st.state, State::Unsupported);
+        assert_eq!(st.evidence, Evidence::Inferred);
+        assert!(!st.can_request);
+        let rd = none_host.permission_reading().unwrap();
+        assert_eq!(rd.state, GrantState::Unsupported);
+        assert_eq!(rd.evidence, Evidence::Inferred);
+
+        // Simulated backend -> defers to caller probe (None).
+        let sim_host = DisplayHost::new(Some(Arc::new(SyntheticDisplays::lab())));
+        assert!(sim_host.permission_status().is_none());
+        assert!(sim_host.permission_reading().is_none());
+
+        // Real backend, OS preflight true -> granted / osQuery.
+        let granted_host = DisplayHost::new(Some(Arc::new(MockDisplayProvider {
+            simulated: false,
+            screen_recording: Some(true),
+        })));
+        let st = granted_host.permission_status().unwrap();
+        assert!(st.supported);
+        assert_eq!(st.state, State::Granted);
+        assert_eq!(st.evidence, Evidence::OsQuery);
+        assert!(st.owner.is_none());
+        assert!(!st.can_request);
+        assert!(st.next_actions.is_empty());
+        let rd = granted_host.permission_reading().unwrap();
+        assert_eq!(rd.state, GrantState::Granted);
+        assert_eq!(rd.evidence, Evidence::OsQuery);
+
+        // Real backend, OS preflight false -> unknown / osQuery (status) & notGranted / osQuery (reading).
+        let denied_host = DisplayHost::new(Some(Arc::new(MockDisplayProvider {
+            simulated: false,
+            screen_recording: Some(false),
+        })));
+        let st = denied_host.permission_status().unwrap();
+        assert!(st.supported);
+        assert_eq!(st.state, State::Unknown);
+        assert_eq!(st.evidence, Evidence::OsQuery);
+        assert!(!st.can_request);
+        assert_eq!(st.next_actions, vec!["openSettings"]);
+        let rd = denied_host.permission_reading().unwrap();
+        assert_eq!(rd.state, GrantState::NotGranted);
+        assert_eq!(rd.evidence, Evidence::OsQuery);
+
+        // Real backend, OS query unavailable (None) -> unknown / unknown.
+        let unknown_host = DisplayHost::new(Some(Arc::new(MockDisplayProvider {
+            simulated: false,
+            screen_recording: None,
+        })));
+        let st = unknown_host.permission_status().unwrap();
+        assert!(st.supported);
+        assert_eq!(st.state, State::Unknown);
+        assert_eq!(st.evidence, Evidence::Unknown);
+        assert!(st.next_actions.is_empty());
+        let rd = unknown_host.permission_reading().unwrap();
+        assert_eq!(rd.state, GrantState::Unknown);
+        assert_eq!(rd.evidence, Evidence::Unknown);
+    }
+
+    trait ResultExt<T, E> {
+        fn unwrap_err_or_else<F: FnOnce() -> E>(self, f: F) -> E;
+    }
+    impl<T: std::fmt::Debug, E> ResultExt<T, E> for Result<T, E> {
+        fn unwrap_err_or_else<F: FnOnce() -> E>(self, f: F) -> E {
+            match self {
+                Err(e) => e,
+                Ok(v) => {
+                    let _ = f();
+                    panic!("expected Err, got Ok({v:?})");
+                }
+            }
+        }
+    }
+}

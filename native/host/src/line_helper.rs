@@ -479,7 +479,7 @@ mod display {
     use super::LineHelper;
     use monio_native_core::display::{DisplayInfo, DisplayProvider, Format, Region, Shot};
     use monio_native_core::error::{ErrorCode, RpcError};
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::path::Path;
     use std::time::Duration;
 
@@ -509,26 +509,7 @@ mod display {
         }
         fn displays(&self) -> Result<Vec<DisplayInfo>, RpcError> {
             let v = self.0.call("displays", json!({}), Duration::from_secs(3))?;
-            let f = |d: &Value, k: &str| d["frame"][k].as_f64().unwrap_or(0.0);
-            Ok(v["displays"]
-                .as_array()
-                .map(|a| a.as_slice())
-                .unwrap_or_default()
-                .iter()
-                .take(32)
-                .filter_map(|d| {
-                    Some(DisplayInfo {
-                        id: d["id"].as_str()?.chars().take(32).collect(),
-                        frame: [f(d, "x"), f(d, "y"), f(d, "w"), f(d, "h")],
-                        pixel_size: [
-                            d["pixelWidth"].as_u64()?.min(u32::MAX as u64) as u32,
-                            d["pixelHeight"].as_u64()?.min(u32::MAX as u64) as u32,
-                        ],
-                        scale: d["scale"].as_f64().unwrap_or(1.0),
-                        primary: d["primary"].as_bool().unwrap_or(false),
-                    })
-                })
-                .collect())
+            crate::display::parse_helper_displays(&v)
         }
         fn capture(
             &self,

@@ -1809,6 +1809,36 @@ fn need_session(s: &Option<Arc<Session>>) -> Result<Arc<Session>, RpcError> {
             .next("session.open")
     })
 }
+/// Read-only per-capability permission check that routes `screen.display.read` to the display
+/// backend (or explicit `unsupported` when not compiled in / unavailable) instead of asking the
+/// window-capture helper, which does not own the display capability.
+fn capability_permission(sh: &Shared, cap: &str) -> monio_native_core::permissions::Status {
+    if cap == "screen.display.read" {
+        #[cfg(feature = "display")]
+        {
+            return sh
+                .display
+                .permission_status()
+                .unwrap_or_else(|| sh.probe.check(cap));
+        }
+        #[cfg(not(feature = "display"))]
+        {
+            return monio_native_core::permissions::Status {
+                capability: cap.into(),
+                supported: false,
+                state: monio_native_core::permissions::State::Unsupported,
+                evidence: monio_native_core::permissions::Evidence::Inferred,
+                owner: None,
+                can_request: false,
+                next_actions: vec![],
+            };
+        }
+    }
+    sh.hub
+        .provider_permission(cap)
+        .unwrap_or_else(|| sh.probe.check(cap))
+}
+
 /// G12 report from the host's own read-only probes (helper preflight or the configured probe). Never prompts.
 fn permissions_report(sh: &Shared) -> monio_native_core::permissions_guide::PermissionsReport {
     use monio_native_core::permissions::State;
@@ -1825,6 +1855,18 @@ fn permissions_report(sh: &Shared) -> monio_native_core::permissions_guide::Perm
                 .and_then(|g| g.capabilities.first())
                 .copied()
                 .unwrap_or("");
+            if cap == "screen.display.read" {
+                #[cfg(feature = "display")]
+                if let Some(reading) = self.0.display.permission_reading() {
+                    return reading;
+                }
+                #[cfg(not(feature = "display"))]
+                return Reading {
+                    state: GrantState::Unsupported,
+                    evidence: monio_native_core::permissions::Evidence::Inferred,
+                    source: "monio-host display notCompiledIn".into(),
+                };
+            }
             let st = self
                 .0
                 .hub
@@ -2211,10 +2253,7 @@ fn dispatch(
                 return Ok(serde_json::to_value(permissions_report(sh)).unwrap());
             }
             let cap = param(&p, "capability")?;
-            let st = sh
-                .hub
-                .provider_permission(cap)
-                .unwrap_or_else(|| sh.probe.check(cap));
+            let st = capability_permission(sh, cap);
             Ok(serde_json::to_value(st).unwrap())
         }
         "targets.list" => {

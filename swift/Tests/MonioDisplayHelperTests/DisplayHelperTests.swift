@@ -127,6 +127,42 @@ final class DisplayProtocolTests: XCTestCase {
     XCTAssertEqual(out.last["id"] as? Int, 1)
   }
 
+  func testDisplaysJsonContractMatchesRustParserFixture() throws {
+    // Emit flat geometry keys (no nested `frame`), matching Rust `parse_helper_displays`.
+    final class ContractCapturer: DisplayCapturer {
+      func displays() throws -> [DisplayDesc] {
+        [
+          DisplayDesc(id: 1, x: 0, y: 0, w: 1024, h: 768, pixelWidth: 2048, pixelHeight: 1536, primary: true),
+          DisplayDesc(id: 2, x: -1920, y: -120, w: 1920, h: 1080, pixelWidth: 2880, pixelHeight: 1620, primary: false),
+        ]
+      }
+      func capture(display: DisplayDesc, region: PixelRegion) throws -> RawImage {
+        throw HelperError(code: "unsupported", msg: "not used")
+      }
+    }
+    let out = Out()
+    let core = DisplayHelperCore(capturer: ContractCapturer(), permission: Perm(granted: true), encoder: ImageIOEncoder(), send: { out.add($0) })
+    send(core, ["id": 1, "cmd": "displays"])
+    let ds = try XCTUnwrap(out.last["displays"] as? [[String: Any]])
+    XCTAssertEqual(ds.count, 2)
+    XCTAssertEqual(Set(ds[0].keys), ["id", "x", "y", "w", "h", "pixelWidth", "pixelHeight", "scale", "primary"])
+    XCTAssertNil(ds[0]["frame"], "helper wire output uses flat x/y/w/h keys")
+    XCTAssertEqual(ds[0]["id"] as? String, "1")
+    XCTAssertEqual(ds[0]["x"] as? Double, 0)
+    XCTAssertEqual(ds[0]["y"] as? Double, 0)
+    XCTAssertEqual(ds[0]["w"] as? Double, 1024)
+    XCTAssertEqual(ds[0]["h"] as? Double, 768)
+    XCTAssertEqual(ds[0]["pixelWidth"] as? Int, 2048)
+    XCTAssertEqual(ds[0]["pixelHeight"] as? Int, 1536)
+    XCTAssertEqual(ds[0]["scale"] as? Double, 2)
+    XCTAssertEqual(ds[0]["primary"] as? Bool, true)
+    XCTAssertEqual(ds[1]["id"] as? String, "2")
+    XCTAssertEqual(ds[1]["x"] as? Double, -1920)
+    XCTAssertEqual(ds[1]["y"] as? Double, -120)
+    XCTAssertEqual(ds[1]["scale"] as? Double, 1.5)
+    XCTAssertEqual(ds[1]["primary"] as? Bool, false)
+  }
+
   func testCaptureReturnsPngOfTheRegionSize() throws {
     let (core, out, c) = makeCore()
     send(core, cap("1", r(2000, 1500, 10, 8)))
