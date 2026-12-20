@@ -26,7 +26,13 @@ if listed) and writes one mp4/mov.
   (`sourceTrackIDForFrameTiming = invalid`), `frameDuration` from `RenderSettings.fps ?? video.fpsNominal ?? 30`
   (clamped 1...120), the manifest duration as the source duration, and a tail hold: a timeline piece reaching past the
   last video frame inserts the available video and stretches its last frame (`HoldPlan`) so the cursor keeps moving
-  over held footage. Projects with neither cursor nor zoom keep the old composition settings.
+  over held footage. Why: with source-driven timing, a static screen produces no new frames, so the drawn cursor and
+  the camera would freeze between screen changes and stop at the last frame. Fixed timing gives every output tick a
+  frame that is computed from the pointer track and the zoom state. Projects with neither cursor nor zoom keep the old
+  composition settings.
+- ranges: `CursorLook.scale` is valid 0.25...8 (default 1.5); a zoom region's `scale` is valid 1...16 (the Studio UI
+  offers 1.2...4) and its focus must lie inside 0...1. Out-of-range values block the export (`badCursorScale`,
+  `badZoomRegion`).
 - audio gain/mute per manifest track id through `AVMutableAudioMix`.
 - output goes to a hidden temp file beside the destination and is renamed on success: cancelling the Task, or any failure,
   leaves no file; an existing destination is refused (`ExportError.destinationExists`), never overwritten.

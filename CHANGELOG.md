@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Native screen recording and the MonioStudio editor (macOS). The `monio` crate API is unchanged.
+
+- Recording: a `cursor` option (`embedded` default, `separate`, `both`) on `record.start` and `monio_record_start`. `separate` and `both` write a `pointer.json` track (pointer positions, clicks, and the cursor kind over text or links) at `pointerHz` (30 to 125, default 120), and the video then carries no cursor. If the pointer cannot be read, the recording falls back to `embedded` and the reply says so (`cursorFallback`). Keys are never recorded.
+- Manifest: additive keys only (`cursorInVideo` on the video track; `coordinateSpace`, `space`, `sampleHz`, `clicks`, `visible` and `kind` in the pointer track). Schema versions stay at 1.
+- Editor: `cursor` (shape, size, show or hide) and `zoomRegion` (start, end, scale, focus; `auto` or `manual`) edit operations. Auto zoom is generated from clicks; a generated zoom that overlaps a zoom the user has edited is skipped.
+- Export and preview: the cursor is drawn at export when the video has none. Preview and export share one render plan, so the preview frame is the frame that export writes.
+- MonioStudio: the Record page has an "Editable cursor and auto zoom" option (on by default). The Edit page has Cursor and Zoom cards.
+- Troubleshooting for these features is in `skills/monio/SKILL.md`.
+
 ## 0.3.0
 
 - Complete the HarmonyOS PC/2-in-1 backend (`target_env = "ohos"`): add display enumeration (`displays`, `primary_display`, `display_at_point`), global `display_id` offset resolution in `mouse_position`, phased `scroll`, `media_key`, `MouseWheel` / `MouseDragged` / relative motion simulation, and explicit `Error::NotSupported` boundaries.
