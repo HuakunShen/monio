@@ -413,3 +413,9 @@ Zoom edits: a zoom you change by hand (start, end, scale, focus) becomes `manual
 - Cause: known limit. The pointer is mapped with the window bounds read during the take, and how the capture scales a window that is resized mid-take is not verified. The track stores the size at the start only, so the mapping can be wrong after a resize.
 - Confirm: `grep -o '"space"[^}]*}' <rec>/pointer.json` shows the size at the start only.
 - Fix: none yet. Record with the window at its final size, or record the display instead.
+
+### The exported video is blurry, especially when zoomed
+- Symptom: text looks soft in the export on a Retina display.
+- Cause: the take was captured at one pixel per point. A `cursor: "separate"` recording now defaults to the screen's own pixels; other modes, or an explicit `pixelScale`, keep what was asked.
+- Confirm: `ffprobe -v error -show_entries stream=width,height -of compact <rec>/video.mp4` and compare with the window or display size in points.
+- Fix: record again with `cursor: "separate"` and no `pixelScale`. An existing take cannot gain detail.

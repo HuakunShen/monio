@@ -2,7 +2,7 @@
 // SOURCES: `synthetic` (gradient frames + a sine tone from MonioRecorder, no capture API) and, since R5, `screen` / `window`
 // (ScreenCaptureKit, SCKSource.swift) plus the microphone. The helper only READS permission state (Permissions.swift) and
 // refuses `start` with `screenRecordingNotGranted` / `microphoneNotGranted`; it never asks and never starts by itself.
-// `start` spec for real sources adds: target {kind: display|window, id}, fps (30), pixelScale (1.0), showsCursor (true).
+// `start` spec for real sources adds: target {kind: display|window, id}, fps (30), pixelScale (1.0; native screen pixels when cursor is "separate"), showsCursor (true).
 //
 // Protocol, one JSON object per line, matched by "id":
 //   -> {"id":1,"cmd":"start","spec":{"recordingId":"<id>","dir":"<recordings dir>","video":true,"systemAudio":false,
@@ -276,6 +276,7 @@ final class RecordHelperCore: @unchecked Sendable {
     var scale = (spec["pixelScale"] as? NSNumber)?.doubleValue ?? 1.0
     guard scale.isFinite, scale > 0 else { throw bad("pixelScale must be a positive number") }
     scale = min(4, max(0.25, scale))
+    let scaleGiven = spec["pixelScale"] != nil
     var cursorMode: CursorMode = .embedded
     if let rawCursor = spec["cursor"] {
       guard let s = rawCursor as? String, let mode = CursorMode(rawValue: s) else {
@@ -303,6 +304,8 @@ final class RecordHelperCore: @unchecked Sendable {
       }
       annotationMode = s
     }
+    // A recording kept for editing (separate cursor) is zoomed later, so it defaults to the screen's own pixels (0).
+    if !scaleGiven && cursorMode == .separate { scale = 0 }
     var plan = SourcePlan(targetKind: nil, targetId: nil, video: video, systemAudio: system, mic: mic, fps: fps, pixelScale: scale,
                           showsCursor: showsCursor, cursorMode: cursorMode, pointerHz: pointerHz,
                           excludedWindowIDs: excludedWindowIDs, annotationMode: annotationMode)
