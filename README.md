@@ -166,7 +166,64 @@ target/debug/monio --runtime-dir /tmp/mh read 0 --out frame.bin
 cd ../swift && swift run monio-cursor demo      # the agent cursor
 ```
 
-Windows and Linux ports are in progress on separate branches; they are not part of this branch.
+Windows and Linux providers (`native/windows`, `native/linux`) cover only part of the capability groups; see
+[`native/PARITY.md`](native/PARITY.md). The recording editor described below is macOS only.
+
+### Screen recordings, editor and agent demos (macOS)
+
+- **Record** (host group `record`, off by default): `cursor` is `embedded` (default over RPC/MCP), `separate` (clean video
+  plus a `pointer.json` track; MonioStudio's default) or `both`. Keys are never recorded.
+- **Edit and export**: a drawn cursor (shape, size, show/hide), click rings, cursor smoothing, automatic zoom from clicks
+  and follow zoom, and a colour, gradient, image or desktop-picture backdrop. Trim, cut, speed, crop and annotations too.
+  Use the MonioStudio Edit page (`swift run --package-path swift monio-studio`), the `MonioEditorCore` /
+  `MonioEditorRender` libraries, or the headless CLI and stdio MCP server
+  [`monio-render`](swift/Sources/MonioRenderKit/README.md):
+
+  ```bash
+  swift build -c release --package-path swift --product monio-render
+  swift/.build/release/monio-render autozoom take.rec
+  swift/.build/release/monio-render export take.rec --out demo.mp4
+  swift/.build/release/monio-render mcp --root /ABSOLUTE/PATH/recordings
+  ```
+
+- **Agent demos** (MCP): input tools take `cursorMode`. `background` (default) does not move the real pointer. `virtual`
+  keeps delivery in the background and writes an eased cursor path into a recording started with
+  `pointer: "virtual"`; `monio_move` moves only that drawn cursor. `foreground` activates the window and moves the real
+  pointer; it needs the host grant `input.control.foreground` and `monio mcp --allow-foreground`. Commands are in
+  [`native/README.md`](native/README.md).
+
+Status: the virtual and foreground modes are covered by tests with simulated providers. The full `monio mcp` virtual
+chain on a real screen recording and the foreground path have not been run on a real machine. MonioStudio's Record page
+currently records synthetic frames only. There is no Windows or Linux recording editor.
+
+## Embedding monio in your app
+
+Pick the lowest layer that covers the need. On macOS, permissions belong to the app macOS holds responsible for the
+process; that a spawned host or helper is charged to your bundle is not verified, so test it in your signed build.
+
+| Need | Use | Platforms and permission |
+| :--- | :--- | :--- |
+| Global input listen, grab, inject | Rust crate `monio` in your process, or Swift product `MonioInput` | Crate: table above. Swift: macOS 13+. macOS needs Accessibility |
+| Click, type, scroll in one approved window (agents) | Host RPC `input.act` | macOS (others: `native/PARITY.md`). Accessibility |
+| Window frames | Host `targets.*` and frame subscription, or Swift `MonioCapture` | macOS; the host also has Linux X11. Screen Recording |
+| Display or region screenshot | Host group `display` (`display.capture`, `display.snapshot`) | macOS, Linux X11. Screen Recording on macOS |
+| Screen recording | Host group `record` (`record.start` ...) with `monio-record-helper`. `MonioRecorder` is only the file writer: you feed it buffers | macOS. Screen Recording, Microphone |
+| Edit and export a recording | Swift `MonioEditorCore` + `MonioEditorRender`, or `monio-render` as a subprocess | macOS. No permission |
+| Accessibility tree | Host RPC `ui.snapshot`, `ui.element` (group `ui-tree`); there is no Swift library product | macOS (others: `native/PARITY.md`). Accessibility |
+| Permission status | Host RPC `permissions.check`, or Swift `MonioPermissionKit` (`MonioConsent` for read-only checks) | macOS; other systems report not applicable or unsupported |
+
+- **Host clients**: Rust `monio-native-client` (`native/client`), TypeScript `bindings/ts` (Node 22.18+), Swift
+  `MonioHostClient`. `HostHandle` in each (Swift product `MonioHostHandle`) starts and restarts a private `monio-host`
+  from your app bundle. These are used from a checkout (a path dependency such as `.package(path: ".../monio/swift")`);
+  call `host.describe` first and feature-detect.
+- **Recording indicator**: the host refuses to record without one. The `monio-host` command line offers only a
+  debug-build `stderr` indicator, so a shipping app installs its own through `RecordConfig.indicator` of
+  `monio-native-host`.
+- **Build yourself**: your screenshot and recording UI, the recording indicator and controls, window approval, and where
+  files go (`record.release` hands a finished recording to you). `MonioPickerUI` (region selection) and
+  `MonioPermissionGuide` are optional pieces; MonioStudio and the sample apps are reference code.
+
+More on trimming builds and host lifetime: [`native/EMBEDDING.md`](native/EMBEDDING.md).
 
 ## Ecosystem
 

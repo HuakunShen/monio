@@ -49,6 +49,9 @@ UI, input and coordinates
 Batching
 - [U. `batch.run` refused or a step failed: `tooManySteps`, `nestedBatch`, `notBatchable`, `batchResultTooLarge`](#u-batchrun-refused-or-a-step-failed)
 
+Screen recording picture, cursor and zoom
+- [Cursor, zoom, blur, synthetic picture, agent cursor modes](#screen-recording-cursor-and-zoom-troubleshooting)
+
 Contributors
 - [T. Host tests fail spuriously (build-order pitfall)](#t-host-tests-fail-spuriously-build-order-pitfall)
 - [U. `permissions open` refused: "stdin is not a terminal"](#u-permissions-open-refused-stdin-is-not-a-terminal)
@@ -384,6 +387,12 @@ Cursor modes: `embedded` (default for RPC and MCP) keeps the cursor in the video
 
 Zoom edits: a zoom you change by hand (start, end, scale, focus) becomes `manual`. "Generate from clicks" skips any generated zoom that overlaps a manual one, so it does not stack a new zoom over an edited one. Use "Remove automatic zooms" to clear only the generated ones.
 
+### The recording shows generated frames, not the screen
+- Symptom: a finished recording shows a moving gradient and a tone instead of the screen, or MonioStudio's Record page is badged SIMULATED.
+- Cause: the host runs a synthetic recorder. `monio-host` records the real screen only with `--record-provider real`; `--record-helper` alone or `--record-provider synthetic` generates frames. MonioStudio always starts it that way today.
+- Confirm: `ps -axo command | grep '[m]onio-host'` shows the record flags, and `host.describe` reports the record provider and `simulated`.
+- Fix: in MonioStudio there is none yet. With your own host, start it with `--record-provider real --record-helper <ABS> --recordings-dir <ABS>` and an indicator (from the command line only `--record-indicator stderr`, debug builds only). `[OWNER DECISION]` A real recording captures the user's screen.
+
 ### The exported video has no cursor
 - Symptom: the video file you play or share has no pointer, or the Studio export shows no cursor.
 - Cause: a `separate` recording was taken straight from `video.mp4`, which never contains the cursor, or it was exported by a Studio build that predates the pointer track.
@@ -429,6 +438,6 @@ Zoom edits: a zoom you change by hand (start, end, scale, focus) becomes `manual
 ### Foreground cursor mode refused
 - Symptom: a call with `cursorMode: "foreground"` fails with `notAuthorized` + `notGranted`, `unsupported` + `foregroundModeUnsupported`, or stops with `conflict` + `targetNotFrontmost`.
 - Cause: `notGranted`: foreground needs both the host operator's `--grant input.control.foreground` and an MCP server started with `--allow-foreground`. `foregroundModeUnsupported`: the input provider has no foreground mode (only the macOS input helper and the test provider have it). `targetNotFrontmost`: another window (a dialog, a notification, another app) was frontmost under the point or took focus, so the helper stopped before sending a button, wheel or key event.
-- Confirm: read-only, `monio --runtime-dir <runtime-dir> permissions input.control.foreground` shows whether the host grants it; the refusal's `reason` names which case it is.
+- Confirm: read the refusal's `reason`, which names the case. `ps -axo command | grep '[m]onio'` shows whether the running host's `--grant` lists `input.control.foreground` and the MCP server has `--allow-foreground`.
 - Fix: `notGranted`: ask the user whether the agent may take the real pointer, then add the grant and the flag. Or use `cursorMode: "virtual"` with a `pointer: "virtual"` recording, which never moves the real pointer. `targetNotFrontmost`: close or move the covering window, then retry; never retry in a loop while the user is working.
 - Marker: `[OWNER DECISION]` for granting foreground.

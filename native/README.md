@@ -21,9 +21,9 @@ never trusts client identity claims.
 ## Recording and trajectory (groups `record` and `trajectory`)
 Two optional groups, off by default and compiled only with the cargo features `record` and `trajectory`. A recording of
 one approved window and an agent audit folder start only from an explicit RPC on a session that holds the capability;
-the host never starts either by itself. Everything here is SIMULATED (synthetic recorder with placeholder bytes,
-synthetic providers); the REAL recorder helper is not merged. Embedder duties, retention and `.partial` recovery are in
-`EMBEDDING.md` ("Recording and trajectory").
+the host never starts either by itself. The default providers are synthetic; the host records the real screen only with
+`--record-provider real --record-helper ABS_PATH` (Swift `monio-record-helper`, macOS). Embedder duties, retention and
+`.partial` recovery are in `EMBEDDING.md` ("Recording and trajectory").
 
 ## Gate (one command)
 
@@ -248,6 +248,8 @@ monio --runtime-dir DIR mcp --tools monio_list_targets,monio_get_window_state,mo
 - Swift: `MonioRecordHelper/VirtualPointer.swift` (planner on `MonioAgentCursor.MotionPlanner`, helper command `pointer`
   in the one-shot and `--worker-v2` protocols); `MonioInputHelper/Foreground.swift` (`ForegroundDriver` over a
   `ForegroundSystem` seam; the real system lists windows front to back with `CGWindowListCopyWindowInfo`).
+- The recorder also needs an indicator: from the command line only `--record-indicator stderr`, which a release host
+  refuses, so use a debug build (or install `RecordConfig.indicator` in your own host binary).
 - Status: **SIMULATED** tests pass: `host/tests/input_cursor_modes.rs` (SyntheticInput + SyntheticRecorder: exact forwarded
   actions, ownership, refusals, capability gating), `host/tests/cursor_modes_e2e.rs` (host + real `monio-record-helper` on its
   synthetic source + `monio mcp`: eased track, exact click, no real-pointer reads, foreground gating), Swift
