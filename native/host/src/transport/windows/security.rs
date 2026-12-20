@@ -11,6 +11,7 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+    LABEL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenSessionId,
     TokenUser,
@@ -32,6 +33,10 @@ const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
 /// Exact narrowed access mask for pool handle 0 after Phase-2 DACL tightening (`B3-4`):
 /// read/write/EA/attributes + `READ_CONTROL` + `SYNCHRONIZE`, without `WRITE_DAC` or `0x0004`.
 const PIPE_NARROWED_ACCESS: u32 = 0x0012_019B;
+/// Security descriptor components checked during Phase-2 read-back verification (`B3-5`).
+const HARDENED_PIPE_SD_INFO: OBJECT_SECURITY_INFORMATION = OBJECT_SECURITY_INFORMATION(
+    OWNER_SECURITY_INFORMATION.0 | DACL_SECURITY_INFORMATION.0 | LABEL_SECURITY_INFORMATION.0,
+);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostTokenFacts {
@@ -171,8 +176,8 @@ pub(crate) fn build_pipe_sddl(facts: &HostTokenFacts) -> String {
 ///    (`0x0012019B` + `(A;;RC;;;OW)`),
 /// 2. calls `DisconnectNamedPipe` on every instance (severs any foreign `WRITE_DAC` handle opened
 ///    during Phase 1 so later `SetSecurityInfo` fails with `ERROR_PIPE_NOT_CONNECTED` = 233),
-/// 3. verifies the read-back DACL matches the expected hardened DACL via
-///    [`verify_hardened_pipe_dacl`], and
+/// 3. verifies the read-back owner, protected DACL, and mandatory integrity label match the
+///    expected hardened security descriptor via [`verify_hardened_pipe_dacl`] (`B3-5`), and
 /// 4. replaces handle 0 via [`narrow_pipe_handle`] (`DuplicateHandle(..., 0x0012_019B, FALSE, 0)`)
 ///    and closes the original handle so zero `WRITE_DAC` right remains for the host's lifetime.
 pub(crate) fn build_pipe_init_sddl(facts: &HostTokenFacts) -> String {
@@ -182,14 +187,14 @@ pub(crate) fn build_pipe_init_sddl(facts: &HostTokenFacts) -> String {
     )
 }
 
-fn dacl_sddl_from_sd(sd: PSECURITY_DESCRIPTOR) -> io::Result<String> {
+fn pipe_security_sddl_from_sd(sd: PSECURITY_DESCRIPTOR) -> io::Result<String> {
     let mut p = PWSTR::null();
     let mut len = 0u32;
     unsafe {
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
             sd,
             SDDL_REVISION_1,
-            DACL_SECURITY_INFORMATION,
+            HARDENED_PIPE_SD_INFO,
             &mut p,
             Some(&mut len),
         )
@@ -206,14 +211,15 @@ fn dacl_sddl_from_sd(sd: PSECURITY_DESCRIPTOR) -> io::Result<String> {
     }
 }
 
-/// Reads back the canonical DACL SDDL string from a live kernel handle via `GetSecurityInfo`.
+/// Reads back the canonical `OWNER | DACL | LABEL` SDDL string from a live kernel handle via
+/// `GetSecurityInfo` (`B3-5`).
 pub(crate) fn read_pipe_dacl_sddl(handle: HANDLE) -> io::Result<String> {
     let mut sd = PSECURITY_DESCRIPTOR::default();
     let rc = unsafe {
         GetSecurityInfo(
             handle,
             SE_KERNEL_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            HARDENED_PIPE_SD_INFO,
             None,
             None,
             None,
@@ -225,18 +231,36 @@ pub(crate) fn read_pipe_dacl_sddl(handle: HANDLE) -> io::Result<String> {
         return Err(io::Error::from_raw_os_error(rc.0 as i32));
     }
     let _guard = SecurityDescriptor(sd);
-    dacl_sddl_from_sd(sd)
+    pipe_security_sddl_from_sd(sd)
 }
 
-/// Verifies that `handle`'s live DACL matches `hardened_sddl` after canonicalization by Windows.
+/// Normalizes only the kernel-applied `SE_SACL_AUTO_INHERITED` header flag (`)S:AI(` -> `)S:(`).
+///
+/// Windows 11 NPFS sets `SE_SACL_AUTO_INHERITED` on newly created named pipes even when created
+/// with an explicit `S:(ML;;NWNR;;;ME)` label and no inherited (`ID`) ACEs. `O:`, `D:P(...)`,
+/// other SACL flags, and every ACE body (including `NWNR`, `ME`, and any `ID` ACE flag) are
+/// compared verbatim.
+fn normalize_pipe_sacl_auto_inherited(sddl: &str) -> String {
+    if let Some((prefix, rest)) = sddl.split_once(")S:AI(") {
+        format!("{prefix})S:({rest}")
+    } else {
+        sddl.to_string()
+    }
+}
+
+/// Verifies that `handle`'s live owner, protected DACL, and mandatory integrity label match
+/// `hardened_sddl` after canonicalization by Windows (`B3-5`).
 pub(crate) fn verify_hardened_pipe_dacl(handle: HANDLE, hardened_sddl: &str) -> io::Result<()> {
     let expected_sd = parse_sddl(hardened_sddl)?;
-    let expected = dacl_sddl_from_sd(expected_sd.0)?;
-    let actual = read_pipe_dacl_sddl(handle)?;
+    let expected = normalize_pipe_sacl_auto_inherited(&pipe_security_sddl_from_sd(expected_sd.0)?);
+    let actual_raw = read_pipe_dacl_sddl(handle)?;
+    let actual = normalize_pipe_sacl_auto_inherited(&actual_raw);
     if actual != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("pipe DACL readback mismatch: got {actual}, expected {expected}"),
+            format!(
+                "pipe security descriptor readback mismatch: got {actual_raw}, expected {expected}"
+            ),
         ));
     }
     Ok(())
