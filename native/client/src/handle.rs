@@ -94,6 +94,9 @@ type Listener = Arc<dyn Fn(&HostEvent) + Send + Sync>;
 
 struct Inner {
     opts: HostOptions,
+    /// Startup-time canonical snapshot of `opts.host_bin` so later symlink retargeting
+    /// cannot make a different binary match this live handle.
+    launch_host_bin_key: PathBuf,
     state: Mutex<State>,
     /// Bumped BEFORE a restart kills the old child. Clients from `connect` hold the value they saw, so their next
     /// call fails `stopped` + `hostRestarted` instead of a generic I/O error, and they never reach the new child.
@@ -121,19 +124,19 @@ fn canonical_bin_key(path: &std::path::Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn options_conflict_reason(existing: &HostOptions, requested: &HostOptions) -> Option<String> {
+/// Returns a redacted conflict summary naming only the differing field(s) (`host_bin`, `args`)
+/// without echoing paths or argument values, so neither `Display` nor `Debug` can leak them.
+fn options_conflict_reason(
+    launch_host_bin_key: &std::path::Path,
+    existing_args: &[String],
+    requested: &HostOptions,
+) -> Option<String> {
     let mut diffs = Vec::new();
-    let existing_bin = canonical_bin_key(&existing.host_bin);
-    let requested_bin = canonical_bin_key(&requested.host_bin);
-    if existing_bin != requested_bin {
-        diffs.push(format!(
-            "host_bin ({} != {})",
-            existing_bin.display(),
-            requested_bin.display()
-        ));
+    if launch_host_bin_key != canonical_bin_key(&requested.host_bin) {
+        diffs.push("host_bin");
     }
-    if existing.args != requested.args {
-        diffs.push(format!("args ({:?} != {:?})", existing.args, requested.args));
+    if existing_args != requested.args.as_slice() {
+        diffs.push("args");
     }
     if diffs.is_empty() {
         None
@@ -362,14 +365,18 @@ impl HostHandle {
         if let Some(inner) = reg.get(&opts.runtime_dir).and_then(Weak::upgrade)
             && inner.is_running()
         {
-            if let Some(reason) = options_conflict_reason(&inner.opts, &opts) {
+            if let Some(reason) =
+                options_conflict_reason(&inner.launch_host_bin_key, &inner.opts.args, &opts)
+            {
                 return Err(HostError::OptionsMismatch(reason));
             }
             return Ok(HostHandle { inner });
         }
+        let launch_host_bin_key = canonical_bin_key(&opts.host_bin);
         let (child, pid, token) = launch(&opts)?;
         let inner = Arc::new(Inner {
             opts: opts.clone(),
+            launch_host_bin_key,
             state: Mutex::new(State {
                 child: Some(child),
                 pid,
@@ -516,43 +523,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn options_conflict_reason_matches_same_and_rejects_diffs() {
+    fn options_conflict_reason_redacts_paths_and_args_in_display_and_debug() {
         let dir = PathBuf::from("/tmp/monio-opt-test-rt");
-        let base = HostOptions::new("/tmp/monio-bin-a", &dir)
-            .with_args(["--synthetic".into(), "--grant".into(), "screen.read".into()]);
-        assert_eq!(options_conflict_reason(&base, &base), None);
+        let old_bin = "/tmp/OLD_SENTINEL_BIN_ALPHA";
+        let new_bin = "/tmp/NEW_SENTINEL_BIN_BETA";
+        let old_arg = "OLD_SENTINEL_ARG_ALPHA";
+        let new_arg = "NEW_SENTINEL_ARG_BETA";
 
-        let diff_bin = HostOptions::new("/tmp/monio-bin-b", &dir)
-            .with_args(["--synthetic".into(), "--grant".into(), "screen.read".into()]);
-        let reason_bin = options_conflict_reason(&base, &diff_bin).unwrap();
-        assert!(reason_bin.contains("host_bin"), "{reason_bin}");
+        let base = HostOptions::new(old_bin, &dir)
+            .with_args(["--synthetic".into(), old_arg.into()]);
+        let launch_key = canonical_bin_key(&base.host_bin);
+        assert_eq!(options_conflict_reason(&launch_key, &base.args, &base), None);
 
-        let diff_args = HostOptions::new("/tmp/monio-bin-a", &dir)
-            .with_args(["--synthetic".into(), "--grant".into(), "metadata.list".into()]);
-        let reason_args = options_conflict_reason(&base, &diff_args).unwrap();
-        assert!(reason_args.contains("args"), "{reason_args}");
+        let diff_all = HostOptions::new(new_bin, &dir)
+            .with_args(["--synthetic".into(), new_arg.into()]);
+        let reason = options_conflict_reason(&launch_key, &base.args, &diff_all).unwrap();
+        assert_eq!(reason, "host_bin, args");
 
-        let err = HostError::OptionsMismatch(reason_args);
-        assert!(err.to_string().contains("host options mismatch"));
+        let err = HostError::OptionsMismatch(reason);
+        let displayed = err.to_string();
+        let debugged = format!("{err:?}");
+        for text in [&displayed, &debugged] {
+            assert!(text.contains("host_bin"), "{text}");
+            assert!(text.contains("args"), "{text}");
+            assert!(!text.contains(old_bin), "leaked old bin in {text}");
+            assert!(!text.contains(new_bin), "leaked new bin in {text}");
+            assert!(!text.contains(old_arg), "leaked old arg in {text}");
+            assert!(!text.contains(new_arg), "leaked new arg in {text}");
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn options_conflict_reason_accepts_symlink_equivalent_host_bin() {
+    fn options_conflict_snapshot_accepts_alias_and_rejects_retargeted_symlink() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!("monio-hh-opt-sym-{stamp}"));
         std::fs::create_dir_all(&root).unwrap();
-        let bin = root.join("monio-host");
-        let link = root.join("monio-host-link");
-        std::fs::write(&bin, b"stub").unwrap();
-        std::os::unix::fs::symlink(&bin, &link).unwrap();
+        let target1 = root.join("target1");
+        let target2 = root.join("target2");
+        let alias_a = root.join("aliasA");
+        let alias_b = root.join("aliasB");
+        std::fs::write(&target1, b"stub1").unwrap();
+        std::fs::write(&target2, b"stub2").unwrap();
+        std::os::unix::fs::symlink(&target1, &alias_a).unwrap();
+        std::os::unix::fs::symlink(&target1, &alias_b).unwrap();
 
-        let opts_a = HostOptions::new(&bin, root.join("rt"));
-        let opts_b = HostOptions::new(&link, root.join("rt"));
-        assert_eq!(options_conflict_reason(&opts_a, &opts_b), None);
+        // Snapshot captured at startup time against aliasA -> target1.
+        let opts_a = HostOptions::new(&alias_a, root.join("rt"));
+        let launch_key = canonical_bin_key(&opts_a.host_bin);
+
+        // Caller 2 via aliasB -> target1 matches the startup snapshot.
+        let opts_b = HostOptions::new(&alias_b, root.join("rt"));
+        assert_eq!(options_conflict_reason(&launch_key, &opts_a.args, &opts_b), None);
+
+        // Repoint BOTH aliasA (original launch symlink) and aliasB to target2.
+        // Comparing against the startup snapshot must still reject target2!
+        std::fs::remove_file(&alias_a).unwrap();
+        std::fs::remove_file(&alias_b).unwrap();
+        std::os::unix::fs::symlink(&target2, &alias_a).unwrap();
+        std::os::unix::fs::symlink(&target2, &alias_b).unwrap();
+
+        let reason_a = options_conflict_reason(&launch_key, &opts_a.args, &opts_a).unwrap();
+        let reason_b = options_conflict_reason(&launch_key, &opts_a.args, &opts_b).unwrap();
+        assert_eq!(reason_a, "host_bin");
+        assert_eq!(reason_b, "host_bin");
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -606,4 +606,122 @@ final class HostHandleTests: XCTestCase {
     XCTAssertNotEqual(h2!.pid, pid1)
     XCTAssertEqual(h2!.generation, 1)
   }
+
+  func testOptionsMismatchRedactsOldAndNewSentinelsInDescriptionAndDebug() throws {
+    let base = try scratchRoot("opt-redact")
+    var h1: HostHandle?
+    defer {
+      try? h1?.stop()
+      h1 = nil
+      try? FileManager.default.removeItem(at: base)
+    }
+
+    let oldBinSentinel = "OLD_SENTINEL_BIN_ALPHA"
+    let newBinSentinel = "NEW_SENTINEL_BIN_BETA"
+    let oldArgSentinel = "OLD_SENTINEL_ARG_ALPHA"
+    let newArgSentinel = "NEW_SENTINEL_ARG_BETA"
+    let oldApproverSentinel = "OLD_SENTINEL_APPROVER_ALPHA"
+    let newApproverSentinel = "NEW_SENTINEL_APPROVER_BETA"
+
+    let stubHost = base.appendingPathComponent("stub-host.sh")
+    try Data("#!/bin/sh\necho ready >&2\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n".utf8).write(to: stubHost)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubHost.path)
+
+    let oldBinLink = base.appendingPathComponent(oldBinSentinel)
+    let newBinPath = base.appendingPathComponent(newBinSentinel)
+    let oldApprover = base.appendingPathComponent(oldApproverSentinel)
+    let newApprover = base.appendingPathComponent(newApproverSentinel)
+    try FileManager.default.createSymbolicLink(at: oldBinLink, withDestinationURL: stubHost)
+    try Data("#!/bin/sh\nexit 1\n".utf8).write(to: oldApprover)
+    try Data("#!/bin/sh\nexit 1\n".utf8).write(to: newApprover)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: oldApprover.path)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: newApprover.path)
+
+    let rt = base.appendingPathComponent("rt")
+    h1 = try HostHandle.start(HostOptions(
+      hostBinary: oldBinLink,
+      runtimeDir: rt,
+      extraArguments: ["--synthetic", oldArgSentinel],
+      targetApproverBinary: oldApprover
+    ))
+
+    let conflicting = HostOptions(
+      hostBinary: newBinPath,
+      runtimeDir: rt,
+      extraArguments: ["--synthetic", newArgSentinel],
+      targetApproverBinary: newApprover
+    )
+    var captured: Error?
+    XCTAssertThrowsError(try HostHandle.start(conflicting)) { captured = $0 }
+    guard let err = captured as? HostError, case .optionsMismatch = err else {
+      return XCTFail("expected HostError.optionsMismatch, got \(String(describing: captured))")
+    }
+
+    let descriptionText = String(describing: err)
+    let debugText = String(reflecting: err)
+    for text in [descriptionText, debugText] {
+      XCTAssertTrue(text.contains("hostBinary"))
+      XCTAssertTrue(text.contains("extraArguments"))
+      XCTAssertTrue(text.contains("targetApproverBinary"))
+      for secret in [oldBinSentinel, newBinSentinel, oldArgSentinel, newArgSentinel, oldApproverSentinel, newApproverSentinel] {
+        XCTAssertFalse(text.contains(secret), "redaction failed for sentinel")
+      }
+    }
+  }
+
+  func testSymlinkAliasReusesHandleAndRetargetedSymlinkIsRejected() throws {
+    let bin = try hostBinaryOrSkip()
+    let base = try scratchRoot("opt-retarget")
+    var h1: HostHandle?
+    var h2: HostHandle?
+    defer {
+      try? h2?.stop()
+      try? h1?.stop()
+      h2 = nil
+      h1 = nil
+      try? FileManager.default.removeItem(at: base)
+    }
+
+    let target2 = base.appendingPathComponent("target2-host")
+    try Data("#!/bin/sh\necho ready >&2\nexit 0\n".utf8).write(to: target2)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target2.path)
+
+    let aliasA = base.appendingPathComponent("aliasA")
+    let aliasB = base.appendingPathComponent("aliasB")
+    try FileManager.default.createSymbolicLink(at: aliasA, withDestinationURL: bin)
+    try FileManager.default.createSymbolicLink(at: aliasB, withDestinationURL: bin)
+
+    let rt = base.appendingPathComponent("rt")
+    let args = ["--synthetic", "--approve", "all", "--grant", "screen.read"]
+    h1 = try HostHandle.start(HostOptions(hostBinary: aliasA, runtimeDir: rt, extraArguments: args))
+    let originalPid = h1!.pid
+
+    // aliasB -> target1 reuses the exact same handle & PID.
+    h2 = try HostHandle.start(HostOptions(hostBinary: aliasB, runtimeDir: rt, extraArguments: args))
+    XCTAssertTrue(h1 === h2)
+    XCTAssertEqual(h2!.pid, originalPid)
+
+    // Repoint BOTH aliasA (original startup symlink) and aliasB to target2 while live.
+    try FileManager.default.removeItem(at: aliasA)
+    try FileManager.default.removeItem(at: aliasB)
+    try FileManager.default.createSymbolicLink(at: aliasA, withDestinationURL: target2)
+    try FileManager.default.createSymbolicLink(at: aliasB, withDestinationURL: target2)
+
+    for retargeted in [aliasA, aliasB] {
+      XCTAssertThrowsError(try HostHandle.start(HostOptions(
+        hostBinary: retargeted, runtimeDir: rt, extraArguments: args
+      ))) { error in
+        guard case HostError.optionsMismatch(let fields) = error else {
+          return XCTFail("expected HostError.optionsMismatch, got \(error)")
+        }
+        XCTAssertEqual(fields, "hostBinary")
+      }
+    }
+
+    // Original live handle, identity, and child PID stay completely unchanged.
+    XCTAssertTrue(h1!.isRunning)
+    XCTAssertTrue(h1 === h2)
+    XCTAssertEqual(h1!.pid, originalPid)
+    XCTAssertEqual(h1!.generation, 1)
+  }
 }

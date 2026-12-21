@@ -360,22 +360,22 @@ final class HostCore: @unchecked Sendable {
     self.launchApproverKey = options.targetApproverBinary.map(registryKey)
   }
 
-  /// Returns a conflict description if `requested` differs from this handle's launch options.
+  /// Returns a redacted conflict summary naming only the differing option field(s)
+  /// (`hostBinary`, `extraArguments`, `targetApproverBinary`) without echoing any paths or
+  /// argument values, so neither `description` nor `Debug` output can leak caller values.
   /// Compares canonicalized `hostBinary`, exact ordered `extraArguments`, and optional
   /// canonicalized `targetApproverBinary`. `environment` comparison is intentionally deferred
   /// pending a separate API decision.
   func optionsConflictReason(for requested: HostOptions) -> String? {
     var diffs: [String] = []
-    let requestedBin = registryKey(requested.hostBinary)
-    if launchHostBinaryKey != requestedBin {
-      diffs.append("hostBinary (\(launchHostBinaryKey) != \(requestedBin))")
+    if launchHostBinaryKey != registryKey(requested.hostBinary) {
+      diffs.append("hostBinary")
     }
     if options.extraArguments != requested.extraArguments {
-      diffs.append("extraArguments (\(options.extraArguments) != \(requested.extraArguments))")
+      diffs.append("extraArguments")
     }
-    let requestedApprover = requested.targetApproverBinary.map(registryKey)
-    if launchApproverKey != requestedApprover {
-      diffs.append("targetApproverBinary (\(launchApproverKey ?? "nil") != \(requestedApprover ?? "nil"))")
+    if launchApproverKey != requested.targetApproverBinary.map(registryKey) {
+      diffs.append("targetApproverBinary")
     }
     return diffs.isEmpty ? nil : diffs.joined(separator: ", ")
   }
