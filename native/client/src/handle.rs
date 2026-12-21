@@ -31,6 +31,8 @@ pub enum HostError {
     Spawn(String),
     /// Connecting or other I/O against the host failed.
     Io(String),
+    /// Another live host already owns this runtime dir with different launch options.
+    OptionsMismatch(String),
 }
 
 impl std::fmt::Display for HostError {
@@ -40,6 +42,7 @@ impl std::fmt::Display for HostError {
             HostError::NotRunning => write!(f, "host is not running"),
             HostError::Spawn(s) => write!(f, "cannot start host: {s}"),
             HostError::Io(s) => write!(f, "host i/o: {s}"),
+            HostError::OptionsMismatch(s) => write!(f, "host options mismatch: {s}"),
         }
     }
 }
@@ -112,6 +115,31 @@ fn registry() -> &'static Mutex<HashMap<PathBuf, Weak<Inner>>> {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn canonical_bin_key(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn options_conflict_reason(existing: &HostOptions, requested: &HostOptions) -> Option<String> {
+    let mut diffs = Vec::new();
+    let existing_bin = canonical_bin_key(&existing.host_bin);
+    let requested_bin = canonical_bin_key(&requested.host_bin);
+    if existing_bin != requested_bin {
+        diffs.push(format!(
+            "host_bin ({} != {})",
+            existing_bin.display(),
+            requested_bin.display()
+        ));
+    }
+    if existing.args != requested.args {
+        diffs.push(format!("args ({:?} != {:?})", existing.args, requested.args));
+    }
+    if diffs.is_empty() {
+        None
+    } else {
+        Some(diffs.join(", "))
+    }
 }
 
 fn rejects_caller_token_fd(args: &[String]) -> Result<(), HostError> {
@@ -325,13 +353,18 @@ impl Drop for Inner {
 }
 
 impl HostHandle {
-    /// Start a host for `opts.runtime_dir`, or return the live handle that already owns it.
+    /// Start a host for `opts.runtime_dir`, or return the live handle that already owns it
+    /// when launch options match (`host_bin` canonicalized and exact ordered `args`).
+    /// Returns `HostError::OptionsMismatch` if the live handle was started with differing options.
     /// Concurrent callers are serialized by the registry lock, so only one child is spawned.
     pub fn start(opts: HostOptions) -> Result<HostHandle, HostError> {
         let mut reg = lock(registry());
         if let Some(inner) = reg.get(&opts.runtime_dir).and_then(Weak::upgrade)
             && inner.is_running()
         {
+            if let Some(reason) = options_conflict_reason(&inner.opts, &opts) {
+                return Err(HostError::OptionsMismatch(reason));
+            }
             return Ok(HostHandle { inner });
         }
         let (child, pid, token) = launch(&opts)?;
@@ -475,5 +508,52 @@ impl HostHandle {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_conflict_reason_matches_same_and_rejects_diffs() {
+        let dir = PathBuf::from("/tmp/monio-opt-test-rt");
+        let base = HostOptions::new("/tmp/monio-bin-a", &dir)
+            .with_args(["--synthetic".into(), "--grant".into(), "screen.read".into()]);
+        assert_eq!(options_conflict_reason(&base, &base), None);
+
+        let diff_bin = HostOptions::new("/tmp/monio-bin-b", &dir)
+            .with_args(["--synthetic".into(), "--grant".into(), "screen.read".into()]);
+        let reason_bin = options_conflict_reason(&base, &diff_bin).unwrap();
+        assert!(reason_bin.contains("host_bin"), "{reason_bin}");
+
+        let diff_args = HostOptions::new("/tmp/monio-bin-a", &dir)
+            .with_args(["--synthetic".into(), "--grant".into(), "metadata.list".into()]);
+        let reason_args = options_conflict_reason(&base, &diff_args).unwrap();
+        assert!(reason_args.contains("args"), "{reason_args}");
+
+        let err = HostError::OptionsMismatch(reason_args);
+        assert!(err.to_string().contains("host options mismatch"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn options_conflict_reason_accepts_symlink_equivalent_host_bin() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("monio-hh-opt-sym-{stamp}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let bin = root.join("monio-host");
+        let link = root.join("monio-host-link");
+        std::fs::write(&bin, b"stub").unwrap();
+        std::os::unix::fs::symlink(&bin, &link).unwrap();
+
+        let opts_a = HostOptions::new(&bin, root.join("rt"));
+        let opts_b = HostOptions::new(&link, root.join("rt"));
+        assert_eq!(options_conflict_reason(&opts_a, &opts_b), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

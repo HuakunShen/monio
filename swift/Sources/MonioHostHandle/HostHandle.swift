@@ -42,6 +42,8 @@ public enum HostError: Error, Equatable, CustomStringConvertible {
   case spawn(String)
   /// Connecting or other I/O against the host failed.
   case io(String)
+  /// Another live host already owns this runtime dir with different launch options.
+  case optionsMismatch(String)
 
   public var description: String {
     switch self {
@@ -49,6 +51,7 @@ public enum HostError: Error, Equatable, CustomStringConvertible {
     case .notRunning: return "host is not running"
     case .spawn(let s): return "cannot start host: \(s)"
     case .io(let s): return "host i/o: \(s)"
+    case .optionsMismatch(let s): return "host options mismatch: \(s)"
     }
   }
 }
@@ -340,6 +343,8 @@ private func randomHex(_ n: Int) -> String {
 /// Shared state of one host. It never refers to the `HostHandle`, so dropping the handle can stop the child.
 final class HostCore: @unchecked Sendable {
   let options: HostOptions
+  let launchHostBinaryKey: String
+  let launchApproverKey: String?
   private let lock = NSLock()
   private var child: ChildProcess?
   private var token = ""
@@ -349,7 +354,31 @@ final class HostCore: @unchecked Sendable {
   private var observers: [UUID: @Sendable (HostEvent) -> Void] = [:]
   private var streams: [UUID: AsyncStream<HostEvent>.Continuation] = [:]
 
-  init(options: HostOptions) { self.options = options }
+  init(options: HostOptions) {
+    self.options = options
+    self.launchHostBinaryKey = registryKey(options.hostBinary)
+    self.launchApproverKey = options.targetApproverBinary.map(registryKey)
+  }
+
+  /// Returns a conflict description if `requested` differs from this handle's launch options.
+  /// Compares canonicalized `hostBinary`, exact ordered `extraArguments`, and optional
+  /// canonicalized `targetApproverBinary`. `environment` comparison is intentionally deferred
+  /// pending a separate API decision.
+  func optionsConflictReason(for requested: HostOptions) -> String? {
+    var diffs: [String] = []
+    let requestedBin = registryKey(requested.hostBinary)
+    if launchHostBinaryKey != requestedBin {
+      diffs.append("hostBinary (\(launchHostBinaryKey) != \(requestedBin))")
+    }
+    if options.extraArguments != requested.extraArguments {
+      diffs.append("extraArguments (\(options.extraArguments) != \(requested.extraArguments))")
+    }
+    let requestedApprover = requested.targetApproverBinary.map(registryKey)
+    if launchApproverKey != requestedApprover {
+      diffs.append("targetApproverBinary (\(launchApproverKey ?? "nil") != \(requestedApprover ?? "nil"))")
+    }
+    return diffs.isEmpty ? nil : diffs.joined(separator: ", ")
+  }
 
   private func exitHandler() -> @Sendable (ChildProcess, HostExitStatus) -> Void {
     return { [weak self] child, status in self?.childExited(child, status) }
@@ -590,14 +619,24 @@ public final class HostHandle: @unchecked Sendable {
 
   deinit { try? core.stop() }
 
-  /// Starts a host for `options.runtimeDir`, or returns the live handle that already owns it.
-  /// Concurrent callers are serialized by the registry lock, so only one child is spawned.
+  /// Starts a host for `options.runtimeDir`, or returns the live handle that already owns it
+  /// when launch options match (`hostBinary` and `targetApproverBinary` canonicalized, plus
+  /// exact ordered `extraArguments`). If the live handle was started with differing options,
+  /// throws `HostError.optionsMismatch` without spawning a second child or modifying the live
+  /// handle. Note: `environment` comparison is intentionally deferred pending a separate API
+  /// decision. Concurrent callers are serialized by the registry lock, so only one child is
+  /// spawned.
   public static func start(_ options: HostOptions) throws -> HostHandle {
     let reg = HostRegistry.shared
     reg.lock.lock()
     defer { reg.lock.unlock() }
     let key = registryKey(options.runtimeDir)
-    if let live = reg.table[key]?.handle, live.isRunning { return live }
+    if let live = reg.table[key]?.handle, live.isRunning {
+      if let reason = live.core.optionsConflictReason(for: options) {
+        throw HostError.optionsMismatch(reason)
+      }
+      return live
+    }
     let core = HostCore(options: options)
     try core.launchFirst()
     let handle = HostHandle(core: core)

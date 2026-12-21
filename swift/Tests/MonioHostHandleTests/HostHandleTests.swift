@@ -411,4 +411,199 @@ final class HostHandleTests: XCTestCase {
     XCTAssertTrue(handles.allSatisfy { $0 === handles[0] }, "every start returns the same handle")
     try handles[0].stop()
   }
+
+  func testSharedOptionsSymlinkEquivalentPathsReuseOneHandle() throws {
+    let bin = try hostBinaryOrSkip()
+    let base = try scratchRoot("opt-same")
+    var h1: HostHandle?
+    var h2: HostHandle?
+    defer {
+      try? h2?.stop()
+      try? h1?.stop()
+      h2 = nil
+      h1 = nil
+      try? FileManager.default.removeItem(at: base)
+    }
+
+    let approver = base.appendingPathComponent("approver.sh")
+    try Data("#!/bin/sh\nexit 1\n".utf8).write(to: approver)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: approver.path)
+
+    let binLink = base.appendingPathComponent("monio-host-link")
+    let approverLink = base.appendingPathComponent("approver-link.sh")
+    try FileManager.default.createSymbolicLink(at: binLink, withDestinationURL: bin)
+    try FileManager.default.createSymbolicLink(at: approverLink, withDestinationURL: approver)
+
+    let rt = base.appendingPathComponent("rt")
+    let args = ["--synthetic", "--grant", "screen.read"]
+    h1 = try HostHandle.start(HostOptions(
+      hostBinary: bin, runtimeDir: rt, extraArguments: args, targetApproverBinary: approver))
+    // Symlink-equivalent hostBinary & targetApproverBinary plus different environment must still share.
+    h2 = try HostHandle.start(HostOptions(
+      hostBinary: binLink, runtimeDir: rt, extraArguments: args,
+      environment: ProcessInfo.processInfo.environment.merging(["MONIO_ENV_PROBE": "1"]) { _, new in new },
+      targetApproverBinary: approverLink))
+    XCTAssertTrue(h1 === h2)
+    XCTAssertEqual(h1?.pid, h2?.pid)
+    XCTAssertEqual(h1?.generation, 1)
+  }
+
+  func testSharedOptionsMismatchThrowsTypedErrorWithoutReplacingLiveChild() throws {
+    let bin = try hostBinaryOrSkip()
+    let base = try scratchRoot("opt-diff")
+    var h1: HostHandle?
+    defer {
+      try? h1?.stop()
+      h1 = nil
+      try? FileManager.default.removeItem(at: base)
+    }
+
+    let approverA = base.appendingPathComponent("approver-a.sh")
+    let approverB = base.appendingPathComponent("approver-b.sh")
+    try Data("#!/bin/sh\nexit 1\n".utf8).write(to: approverA)
+    try Data("#!/bin/sh\nexit 1\n".utf8).write(to: approverB)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: approverA.path)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: approverB.path)
+
+    let rt = base.appendingPathComponent("rt")
+    let baseArgs = ["--synthetic", "--approve", "all", "--grant", "screen.read"]
+    h1 = try HostHandle.start(HostOptions(
+      hostBinary: bin, runtimeDir: rt, extraArguments: baseArgs, targetApproverBinary: nil))
+    let originalPid = h1!.pid
+
+    // 1. Differing hostBinary
+    let diffBinOpts = HostOptions(
+      hostBinary: base.appendingPathComponent("other-monio-host"),
+      runtimeDir: rt, extraArguments: baseArgs, targetApproverBinary: nil)
+    XCTAssertThrowsError(try HostHandle.start(diffBinOpts)) { error in
+      guard case HostError.optionsMismatch(let msg) = error else {
+        return XCTFail("expected HostError.optionsMismatch, got \(error)")
+      }
+      XCTAssertTrue(msg.contains("hostBinary"), "expected hostBinary in \(msg)")
+    }
+
+    // 2. Differing extraArguments
+    let diffArgsOpts = HostOptions(
+      hostBinary: bin, runtimeDir: rt,
+      extraArguments: ["--synthetic", "--approve", "none", "--grant", "metadata.list"],
+      targetApproverBinary: nil)
+    XCTAssertThrowsError(try HostHandle.start(diffArgsOpts)) { error in
+      guard case HostError.optionsMismatch(let msg) = error else {
+        return XCTFail("expected HostError.optionsMismatch, got \(error)")
+      }
+      XCTAssertTrue(msg.contains("extraArguments"), "expected extraArguments in \(msg)")
+    }
+
+    // 3. Differing targetApproverBinary (nil vs path A)
+    let diffApproverNilOpts = HostOptions(
+      hostBinary: bin, runtimeDir: rt, extraArguments: baseArgs, targetApproverBinary: approverA)
+    XCTAssertThrowsError(try HostHandle.start(diffApproverNilOpts)) { error in
+      guard case HostError.optionsMismatch(let msg) = error else {
+        return XCTFail("expected HostError.optionsMismatch, got \(error)")
+      }
+      XCTAssertTrue(msg.contains("targetApproverBinary"), "expected targetApproverBinary in \(msg)")
+    }
+
+    // Live handle must remain untouched.
+    XCTAssertTrue(h1!.isRunning)
+    XCTAssertEqual(h1!.pid, originalPid)
+    XCTAssertEqual(h1!.generation, 1)
+
+    // 4. Differing targetApproverBinary (path A vs path B) after restart with approverA
+    try h1!.stop()
+    let approverArgs = ["--synthetic", "--grant", "screen.read"]
+    var hA: HostHandle? = try HostHandle.start(HostOptions(
+      hostBinary: bin, runtimeDir: rt, extraArguments: approverArgs, targetApproverBinary: approverA))
+    defer { try? hA?.stop(); hA = nil }
+    let diffApproverBOpts = HostOptions(
+      hostBinary: bin, runtimeDir: rt, extraArguments: approverArgs, targetApproverBinary: approverB)
+    XCTAssertThrowsError(try HostHandle.start(diffApproverBOpts)) { error in
+      guard case HostError.optionsMismatch(let msg) = error else {
+        return XCTFail("expected HostError.optionsMismatch, got \(error)")
+      }
+      XCTAssertTrue(msg.contains("targetApproverBinary"), "expected targetApproverBinary in \(msg)")
+    }
+    XCTAssertTrue(hA!.isRunning)
+  }
+
+  func testConcurrentStartsWithMismatchedOptionsSpawnOneChildAndRejectConflicts() throws {
+    let bin = try hostBinaryOrSkip()
+    let base = try scratchRoot("opt-race")
+    var handles: [HostHandle] = []
+    defer {
+      for h in handles { try? h.stop() }
+      handles.removeAll()
+      try? FileManager.default.removeItem(at: base)
+    }
+
+    let rt = base.appendingPathComponent("rt")
+    let optsA = HostOptions(
+      hostBinary: bin, runtimeDir: rt,
+      extraArguments: ["--synthetic", "--approve", "all", "--grant", "screen.read"])
+    let optsB = HostOptions(
+      hostBinary: bin, runtimeDir: rt,
+      extraArguments: ["--synthetic", "--approve", "none", "--grant", "metadata.list"])
+
+    let gate = DispatchSemaphore(value: 0)
+    let group = DispatchGroup()
+    let lock = NSLock()
+    var mismatches = 0
+    var otherErrors: [Error] = []
+
+    for i in 0..<8 {
+      let opts = i.isMultiple(of: 2) ? optsA : optsB
+      group.enter()
+      Thread {
+        gate.wait()
+        do {
+          let h = try HostHandle.start(opts)
+          lock.lock(); handles.append(h); lock.unlock()
+        } catch HostError.optionsMismatch {
+          lock.lock(); mismatches += 1; lock.unlock()
+        } catch {
+          lock.lock(); otherErrors.append(error); lock.unlock()
+        }
+        group.leave()
+      }.start()
+    }
+    for _ in 0..<8 { gate.signal() }
+    group.wait()
+
+    XCTAssertTrue(otherErrors.isEmpty, "unexpected errors: \(otherErrors)")
+    XCTAssertEqual(handles.count, 4, "exactly one option group (4 threads) must succeed")
+    XCTAssertEqual(mismatches, 4, "the conflicting option group (4 threads) must fail with optionsMismatch")
+    XCTAssertEqual(Set(handles.map(\.pid)).count, 1)
+    XCTAssertTrue(handles.allSatisfy { $0 === handles[0] })
+    XCTAssertTrue(handles.allSatisfy { $0.generation == 1 })
+  }
+
+  func testStartWithDifferentOptionsSucceedsAfterStop() throws {
+    let bin = try hostBinaryOrSkip()
+    let base = try scratchRoot("opt-after-stop")
+    var h1: HostHandle?
+    var h2: HostHandle?
+    defer {
+      try? h2?.stop()
+      try? h1?.stop()
+      h2 = nil
+      h1 = nil
+      try? FileManager.default.removeItem(at: base)
+    }
+
+    let rt = base.appendingPathComponent("rt")
+    h1 = try HostHandle.start(HostOptions(
+      hostBinary: bin, runtimeDir: rt,
+      extraArguments: ["--synthetic", "--approve", "all", "--grant", "screen.read"]))
+    let pid1 = h1!.pid
+    try h1!.stop()
+    XCTAssertFalse(h1!.isRunning)
+
+    h2 = try HostHandle.start(HostOptions(
+      hostBinary: bin, runtimeDir: rt,
+      extraArguments: ["--synthetic", "--approve", "none", "--grant", "metadata.list"]))
+    XCTAssertTrue(h2!.isRunning)
+    XCTAssertFalse(h2 === h1)
+    XCTAssertNotEqual(h2!.pid, pid1)
+    XCTAssertEqual(h2!.generation, 1)
+  }
 }
