@@ -195,7 +195,7 @@ async fn agent_demo_recording_with_a_virtual_cursor_simulated() {
         .await
         .unwrap();
     assert!(t.get("track").is_none(), "{t}");
-    // Foreground was not allowed for this MCP server: typed refusal, nothing moved.
+    // Foreground was not allowed for this MCP server (and is disabled in release builds): typed refusal, nothing moved.
     let e = call(
         &m,
         "monio_move",
@@ -203,12 +203,17 @@ async fn agent_demo_recording_with_a_virtual_cursor_simulated() {
     )
     .await
     .unwrap_err();
+    let (expected_code, expected_reason) = if cfg!(debug_assertions) {
+        ("notAuthorized", "notGranted")
+    } else {
+        ("unsupported", "foregroundModeUnsupported")
+    };
     assert_eq!(
         (e["tool"].as_str(), e["code"].as_str(), e["reason"].as_str()),
         (
             Some("monio_move"),
-            Some("notAuthorized"),
-            Some("notGranted")
+            Some(expected_code),
+            Some(expected_reason)
         ),
         "{e}"
     );
@@ -236,20 +241,38 @@ async fn agent_demo_recording_with_a_virtual_cursor_simulated() {
     assert_eq!((last_up.x, last_up.y), (140.0 / 320.0, 140.0 / 180.0));
     let _ = m.0.cancel().await;
 
-    // --allow-foreground asks for the capability, but this host's operator did not grant it: still refused.
-    let m = mcp(&h, &["--tools", TOOLS, "--allow-foreground"]).await;
-    let targets = call(&m, "monio_list_targets", json!({})).await.unwrap();
-    let e = call(
-        &m,
-        "monio_click",
-        json!({"target": targets[0]["target"], "x": 5, "y": 5, "cursorMode": "foreground"}),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(e["reason"], "notGranted", "{e}");
-    let _ = m.0.cancel().await;
+    if cfg!(debug_assertions) {
+        // --allow-foreground asks for the capability, but this host's operator did not grant it: still refused.
+        let m = mcp(&h, &["--tools", TOOLS, "--allow-foreground"]).await;
+        let targets = call(&m, "monio_list_targets", json!({})).await.unwrap();
+        let e = call(
+            &m,
+            "monio_click",
+            json!({"target": targets[0]["target"], "x": 5, "y": 5, "cursorMode": "foreground"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e["reason"], "notGranted", "{e}");
+        let _ = m.0.cancel().await;
+    } else {
+        // Release builds refuse --allow-foreground up front with exit code 2.
+        let cli = PathBuf::from(env!("CARGO_BIN_EXE_monio-host")).with_file_name("monio");
+        let out = Command::new(cli)
+            .args(["--runtime-dir", h.rt.to_str().unwrap(), "mcp"])
+            .args(["--tools", TOOLS, "--allow-foreground"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("disabled in release builds"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test(flavor = "current_thread")]
 async fn foreground_mode_over_mcp_needs_both_grants_simulated() {
     let h = host(

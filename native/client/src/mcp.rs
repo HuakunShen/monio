@@ -1752,6 +1752,8 @@ impl Server {
     /// use `cursorMode: foreground` (activate the window, move the real pointer). The host still decides: without
     /// its operator's `--grant input.control.foreground` the capability is denied and every foreground call is
     /// refused `notAuthorized` + `notGranted`. Needs an input-control tool in the selection.
+    /// Disabled in release builds (`!cfg!(debug_assertions)`), where this returns `Err`, pending R16-1/R16-2
+    /// foreground isolation hardening.
     pub fn allow_foreground(mut self) -> Result<Self, String> {
         if !cfg!(debug_assertions) {
             return Err(
@@ -1946,7 +1948,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "input-control")]
+    #[cfg(all(feature = "input-control", debug_assertions))]
     #[test]
     fn foreground_is_opt_in_and_needs_an_input_tool() {
         let s = Server::new(Path::new("/nonexistent"))
@@ -1986,6 +1988,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(a.cursor_mode.as_deref(), Some("virtual"));
+    }
+
+    #[cfg(all(feature = "input-control", not(debug_assertions)))]
+    #[test]
+    fn allow_foreground_is_refused_in_release() {
+        let e = Server::new(Path::new("/nonexistent"))
+            .select_tools(&["monio_click".to_string(), "monio_move".to_string()])
+            .unwrap()
+            .allow_foreground()
+            .err()
+            .unwrap();
+        assert!(e.contains("disabled in release builds"), "{e}");
     }
 
     #[cfg(feature = "record")]

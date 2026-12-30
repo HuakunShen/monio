@@ -30,7 +30,7 @@ use std::path::PathBuf;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: monio --runtime-dir DIR [--token-env NAME] <mcp [--http [PORT]] [--tools a,b] [--allow-foreground]|status|permissions [capability]|targets|batch FILE.json|script FILE.json|read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]>\n       monio [--runtime-dir DIR] permissions guide [--json] [--simulate SPEC] [--platform macos|windows|linux]\n       monio permissions open <screenRecording|accessibility|inputMonitoring|microphone|camera>"
+        "usage: monio --runtime-dir DIR [--token-env NAME] <mcp [--http [PORT]] [--tools a,b] [--allow-foreground]|status|permissions [capability]|targets|batch FILE.json|script FILE.json|read <index|target-id> [--out FILE] [--count N] [--timeout-ms MS]>\n       (--allow-foreground is disabled in release builds pending R16-1/R16-2 foreground isolation hardening)\n       monio [--runtime-dir DIR] permissions guide [--json] [--simulate SPEC] [--platform macos|windows|linux]\n       monio permissions open <screenRecording|accessibility|inputMonitoring|microphone|camera>"
     );
     std::process::exit(2)
 }

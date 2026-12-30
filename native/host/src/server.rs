@@ -201,7 +201,6 @@ fn group_state(sh: &Shared, id: &str) -> &'static str {
     }
 }
 
-/// Why a capability cannot be granted by this build (None: the build can grant it).
 pub const FOREGROUND_RELEASE_DISABLED_MSG: &str = "foreground input mode is disabled in release builds pending R16-1/R16-2 foreground isolation hardening";
 
 #[cfg(feature = "input-control")]
@@ -209,6 +208,7 @@ fn foreground_enabled(sh: &Shared) -> bool {
     cfg!(debug_assertions) && sh.foreground_enabled.load(Ordering::SeqCst)
 }
 
+/// Why a capability cannot be granted by this build (None: the build can grant it).
 fn missing_reason(sh: &Shared, capability: &str) -> Option<&'static str> {
     #[cfg(feature = "input-control")]
     if capability == "input.control.foreground" && !foreground_enabled(sh) {
@@ -2143,7 +2143,7 @@ fn dispatch(
                     "unknown capability",
                 ));
             }
-            // Additive: why each denied capability was denied (notCompiledIn, backendUnavailable, notGranted, policy).
+            // Additive: why each denied capability was denied (notCompiledIn, backendUnavailable, notGranted, policy, foregroundModeUnsupported).
             let mut reasons = serde_json::Map::new();
             for c in &unknown {
                 reasons.insert(c.clone(), json!("unknownCapability"));

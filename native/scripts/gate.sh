@@ -80,6 +80,31 @@ if [ "$(uname -s)" = "Darwin" ] && command -v swift >/dev/null 2>&1; then
     --filter "MonioStudioTests|MonioRecordManifestTests|MonioRecorderTests|MonioMenuHelperTests|MonioEncodeHelperTests|MonioCursorHelperTests|MonioScrollHelperTests|MonioWindowManageHelperTests|MonioDisplayHelperTests"
 fi
 
+# Release foreground gate CLI refusal probes (Item 547 B4-2): separate target dir so debug profiles stay intact.
+run_release_fg_probes() {
+  export CARGO_TARGET_DIR="${GATE}-release"
+  echo "=== release foreground gate probes target=$CARGO_TARGET_DIR"
+  step "release build host+cli" cargo build --release -p monio-native-host --bin monio-host -p monio-native-client --bin monio
+  local rel_host="${GATE}-release/release/monio-host"
+  local rel_cli="${GATE}-release/release/monio"
+  local probe_rt
+  probe_rt="$(mktemp -d "${TMPDIR}/monio-rel-fg-XXXXXX")" || { echo "    FAIL: mktemp probe_rt"; fail=1; return; }
+  step "release host --grant input.control.foreground exits 2" bash -c '
+    err=$("$1" --synthetic --grant input.control.foreground 2>&1)
+    rc=$?
+    [ "$rc" -eq 2 ] || { echo "expected exit 2, got $rc: $err" >&2; exit 1; }
+    printf "%s\n" "$err" | grep -q "disabled in release builds" || { echo "unexpected stderr: $err" >&2; exit 1; }
+  ' _ "$rel_host"
+  step "release cli mcp --allow-foreground exits 2" bash -c '
+    err=$("$1" --runtime-dir "$2" mcp --tools monio_list_targets,monio_click --allow-foreground 2>&1)
+    rc=$?
+    [ "$rc" -eq 2 ] || { echo "expected exit 2, got $rc: $err" >&2; exit 1; }
+    printf "%s\n" "$err" | grep -q "disabled in release builds" || { echo "unexpected stderr: $err" >&2; exit 1; }
+  ' _ "$rel_cli" "$probe_rt"
+  rm -rf "$probe_rt"
+}
+run_release_fg_probes
+
 # Only ORPHANS (parent pid 1) that were not there before count as leaks: hosts that another session or lane
 # started in the meantime have live parents. Allow a few seconds for a clean shutdown first.
 sleep 5

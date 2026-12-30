@@ -188,18 +188,21 @@ fn actions_deliver_and_refuse_simulated() {
         json!({"op": "click", "elementToken": tok(&s2, 2), "target": cc}),
     ));
     assert_eq!(e.reason.as_deref(), Some("elementOutsideWindow"));
-    // B ignores background pixel events: foreground needed, refused without the foreground capability even when asked.
+    // B ignores background pixel events: foreground needed, refused without the foreground capability even when asked
+    // (in release builds, allowForeground: true is refused up front with unsupported + foregroundModeUnsupported).
     c.pick(&TargetRef(b.clone())).unwrap();
     for allow in [false, true] {
         let e = rpc_err(act(
             &mut c,
             json!({"op": "click", "target": b, "x": 5, "y": 5, "allowForeground": allow}),
         ));
-        assert_eq!(
-            e.reason.as_deref(),
-            Some("foregroundRequired"),
-            "allow={allow}"
-        );
+        let (expected_code, expected_reason) = if allow && !cfg!(debug_assertions) {
+            (ErrorCode::Unsupported, "foregroundModeUnsupported")
+        } else {
+            (ErrorCode::NotAuthorized, "foregroundRequired")
+        };
+        assert_eq!(e.code, expected_code, "allow={allow}");
+        assert_eq!(e.reason.as_deref(), Some(expected_reason), "allow={allow}");
     }
     assert_eq!(
         inp.log().len(),
@@ -224,6 +227,7 @@ fn actions_deliver_and_refuse_simulated() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn foreground_needs_flag_and_capability_simulated() {
     let inp = Arc::new(SyntheticInput::lab());
