@@ -509,6 +509,15 @@ pub trait RecorderProvider: Send {
     fn pause(&mut self, h: &RecorderHandle) -> Result<(), RecordError>;
     fn resume(&mut self, h: &RecorderHandle) -> Result<(), RecordError>;
     fn stop(&mut self, h: &RecorderHandle) -> Result<RecordOutcome, RecordError>;
+    /// Like [`Self::stop`], supplying the finalization reason so providers can write it into
+    /// `manifest.json` before atomically publishing `<id>.rec`. Legacy providers inherit [`Self::stop`].
+    fn stop_with_reason(
+        &mut self,
+        h: &RecorderHandle,
+        _reason: RecordReason,
+    ) -> Result<RecordOutcome, RecordError> {
+        self.stop(h)
+    }
     fn state(&mut self, h: &RecorderHandle) -> RecordState;
     /// Write one agent action into a `PointerSource::Virtual` recording; returns the samples written (0 while paused).
     fn virtual_pointer(
@@ -525,6 +534,10 @@ pub trait RecordJobHandle: Send + Sync {
     fn pause(&self) -> Result<(), RecordError>;
     fn resume(&self) -> Result<(), RecordError>;
     fn stop(&self) -> Result<RecordOutcome, RecordError>;
+    /// See [`RecorderProvider::stop_with_reason`].
+    fn stop_with_reason(&self, _reason: RecordReason) -> Result<RecordOutcome, RecordError> {
+        self.stop()
+    }
     fn state(&self) -> RecordState;
     /// See [`RecorderProvider::virtual_pointer`].
     fn virtual_pointer(&self, _a: &VirtualPointerAction) -> Result<u32, RecordError> {
@@ -967,9 +980,28 @@ impl RecorderProvider for SyntheticRecorder {
     }
 
     fn stop(&mut self, h: &RecorderHandle) -> Result<RecordOutcome, RecordError> {
+        self.stop_with_reason(h, RecordReason::Requested)
+    }
+
+    fn stop_with_reason(
+        &mut self,
+        h: &RecorderHandle,
+        reason: RecordReason,
+    ) -> Result<RecordOutcome, RecordError> {
         self.poll();
-        self.live_for(h)?;
-        self.finish(RecordEvent::Stop)
+        let ev = if self.live_for(h)?.outcome.is_some() {
+            // Keep terminal/idempotent stop calls no-ops through RecordMachine.
+            RecordEvent::Stop
+        } else {
+            match reason {
+                RecordReason::Requested => RecordEvent::Stop,
+                RecordReason::SessionEnded => RecordEvent::SessionEnded,
+                RecordReason::SourceLost => RecordEvent::SourceLost,
+                RecordReason::WriterFailed => RecordEvent::WriterError,
+                other => RecordEvent::Limit(other),
+            }
+        };
+        self.finish(ev)
     }
 
     fn state(&mut self, h: &RecorderHandle) -> RecordState {
@@ -1708,6 +1740,50 @@ mod tests {
         let a = r.stop(&h).unwrap();
         let b = r.stop(&h).unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn synthetic_stop_with_reason_publishes_final_reason_without_patch() {
+        let d = tmp();
+        let (mut r, c) = synth();
+        let h = r.start(spec(&d, 100)).unwrap();
+        c.advance(1200);
+        let o = r.stop_with_reason(&h, RecordReason::SessionEnded).unwrap();
+        assert_eq!(
+            (o.state, o.reason, o.duration_ms),
+            (S::Done, Some(RecordReason::SessionEnded), 1200)
+        );
+        assert_eq!(o.dir, final_dir(&d, &h.id));
+        assert!(!h.partial_dir.exists());
+        let m = manifest_of(&o.dir);
+        assert_eq!(m["complete"], true);
+        assert_eq!(m["reason"], "sessionEnded");
+        // Calling stop_with_reason again with a different reason stays idempotent.
+        let again = r.stop_with_reason(&h, RecordReason::HostExit).unwrap();
+        assert_eq!(again, o);
+        assert_eq!(manifest_of(&o.dir)["reason"], "sessionEnded");
+
+        // Also cover HostExit and an already-expired media limit followed by stop_with_reason.
+        let h2 = r.start(spec(&d, 5)).unwrap();
+        c.advance(1000);
+        r.pause(&h2).unwrap();
+        c.advance(500);
+        let o2 = r.stop_with_reason(&h2, RecordReason::HostExit).unwrap();
+        assert_eq!(
+            (o2.state, o2.reason),
+            (S::Done, Some(RecordReason::HostExit))
+        );
+        assert_eq!(o2.duration_ms, 1000);
+        assert_eq!(manifest_of(&o2.dir)["reason"], "hostExit");
+
+        let h3 = r.start(spec(&d, 5)).unwrap();
+        c.advance(6000);
+        let o3 = r.stop_with_reason(&h3, RecordReason::HostExit).unwrap();
+        assert_eq!(
+            (o3.state, o3.reason),
+            (S::Done, Some(RecordReason::LimitReached))
+        );
+        assert_eq!(manifest_of(&o3.dir)["reason"], "limitReached");
     }
 
     #[test]

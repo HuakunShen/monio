@@ -100,6 +100,13 @@ impl JobHandle {
         }
     }
 
+    fn stop_with_reason(&self, reason: RecordReason) -> Result<RecordOutcome, RecordError> {
+        match self {
+            Self::Legacy(p, h) => lock(p).stop_with_reason(h, reason),
+            Self::Concurrent(j) => j.stop_with_reason(reason),
+        }
+    }
+
     fn state(&self) -> RecordState {
         match self {
             Self::Legacy(p, h) => lock(p).state(h),
@@ -759,6 +766,24 @@ impl RecordHost {
         })
     }
 
+    fn stop_reason(why: &str) -> Option<RecordReason> {
+        match why {
+            "requested" => Some(RecordReason::Requested),
+            "maxDuration" => Some(RecordReason::MaxDuration),
+            "maxBytes" => Some(RecordReason::MaxBytes),
+            "diskLow" => Some(RecordReason::DiskLow),
+            "limitReached" => Some(RecordReason::LimitReached),
+            "sessionEnded" => Some(RecordReason::SessionEnded),
+            "hostExit" => Some(RecordReason::HostExit),
+            "sourceLost" => Some(RecordReason::SourceLost),
+            "sourceFailed" => Some(RecordReason::SourceFailed),
+            "startTimeout" => Some(RecordReason::StartTimeout),
+            "writerFailed" => Some(RecordReason::WriterFailed),
+            "crash" => Some(RecordReason::Crash),
+            _ => None,
+        }
+    }
+
     fn settle_inner(
         &self,
         r: &mut JobInner,
@@ -773,6 +798,8 @@ impl RecordHost {
                 let provider_reason = o.reason.filter(|x| *x != RecordReason::Requested);
                 r.reason = Some(provider_reason.map(|x| x.as_str()).unwrap_or(why));
                 if provider_reason.is_none() && why != "requested" && o.state == RecordState::Done {
+                    // Fallback for legacy/external providers whose stop ignores `reason`, and
+                    // host-only reasons (e.g. `indicatorFailed`) with no `RecordReason` variant.
                     let _ = patch_manifest(&o.dir, "reason", json!(why));
                 }
                 r.outcome = Some(o);
@@ -813,7 +840,10 @@ impl RecordHost {
         };
         let _ = self.emit_ind_update(&ind);
         let out = match handle {
-            Some(h) => h.stop(),
+            Some(h) => match Self::stop_reason(why) {
+                Some(reason) => h.stop_with_reason(reason),
+                None => h.stop(),
+            },
             None => Err(RecordError::Unsupported),
         };
         let end_seq = {
