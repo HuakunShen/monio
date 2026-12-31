@@ -229,7 +229,8 @@ picks a mode with the optional parameter `cursorMode` (RPC `input.act` and the M
   `notAuthorized` + `notGranted` (next `session.open`). A provider without the mode answers `unsupported` +
   `foregroundModeUnsupported`. **Release builds disable `input.control.foreground`, `cursorMode: "foreground"`, legacy
   `allowForeground: true`, and `monio mcp --allow-foreground`** (`unsupported` + `foregroundModeUnsupported` / CLI exit 2)
-  pending `R16-1`/`R16-2` foreground isolation hardening. This is separate from the older `allowForeground` fallback flag.
+  pending `R16-1`/`R16-2` foreground isolation hardening; release builds therefore also disable all real Windows input
+  (`Win32InputProvider` requires foreground mode) until that hardening lands. This is separate from the older `allowForeground` fallback flag.
 
 `record.start` / `monio_record_start` take `pointer: "sampled"` (default, the real pointer as before) or `"virtual"`;
 `virtual` needs `cursor: "separate"` (`badRequest` + `virtualPointerNeedsSeparateCursor`). Input results carry
