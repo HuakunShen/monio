@@ -530,13 +530,16 @@ mod tests {
         let old_arg = "OLD_SENTINEL_ARG_ALPHA";
         let new_arg = "NEW_SENTINEL_ARG_BETA";
 
-        let base = HostOptions::new(old_bin, &dir)
-            .with_args(["--synthetic".into(), old_arg.into()]);
+        let base =
+            HostOptions::new(old_bin, &dir).with_args(["--synthetic".into(), old_arg.into()]);
         let launch_key = canonical_bin_key(&base.host_bin);
-        assert_eq!(options_conflict_reason(&launch_key, &base.args, &base), None);
+        assert_eq!(
+            options_conflict_reason(&launch_key, &base.args, &base),
+            None
+        );
 
-        let diff_all = HostOptions::new(new_bin, &dir)
-            .with_args(["--synthetic".into(), new_arg.into()]);
+        let diff_all =
+            HostOptions::new(new_bin, &dir).with_args(["--synthetic".into(), new_arg.into()]);
         let reason = options_conflict_reason(&launch_key, &base.args, &diff_all).unwrap();
         assert_eq!(reason, "host_bin, args");
 
@@ -577,7 +580,10 @@ mod tests {
 
         // Caller 2 via aliasB -> target1 matches the startup snapshot.
         let opts_b = HostOptions::new(&alias_b, root.join("rt"));
-        assert_eq!(options_conflict_reason(&launch_key, &opts_a.args, &opts_b), None);
+        assert_eq!(
+            options_conflict_reason(&launch_key, &opts_a.args, &opts_b),
+            None
+        );
 
         // Repoint BOTH aliasA (original launch symlink) and aliasB to target2.
         // Comparing against the startup snapshot must still reject target2!
