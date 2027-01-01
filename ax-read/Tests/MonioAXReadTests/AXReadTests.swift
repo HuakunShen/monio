@@ -140,20 +140,46 @@ final class AXReadTests: XCTestCase {
 
     let pwLive = readElementLiveWithBackend(pw, deadlineNs: deadline, clock: clock.clock, backend: backend)
     XCTAssertEqual(pwLive.secure, .secure)
+    XCTAssertNil(pwLive.secureUnknownReason)
     XCTAssertNil(pwLive.valueState)
     XCTAssertNil(pwLive.value)
-    XCTAssertEqual(pwLive.focusedState, .value(true))
-    XCTAssertEqual(pwLive.selectedState, .attributeAbsent)
+    XCTAssertNil(pwLive.focusedState)
+    XCTAssertNil(pwLive.focused)
+    XCTAssertNil(pwLive.selectedState)
+    XCTAssertNil(pwLive.selected)
 
     let unkLive = readElementLiveWithBackend(unk, deadlineNs: deadline, clock: clock.clock, backend: backend)
     XCTAssertEqual(unkLive.secure, .unknown)
+    XCTAssertEqual(unkLive.secureUnknownReason, .readFailed)
     XCTAssertNil(unkLive.valueState)
     XCTAssertNil(unkLive.value)
-    XCTAssertEqual(unkLive.focusedState, .readFailed(AXError.invalidUIElement.rawValue))
-    XCTAssertEqual(unkLive.selectedState, .value(false))
+    XCTAssertNil(unkLive.focusedState)
+    XCTAssertNil(unkLive.focused)
+    XCTAssertNil(unkLive.selectedState)
+    XCTAssertNil(unkLive.selected)
 
-    let valueQueries = backend.calls.filter { $0.kind == "attr:\(kAXValueAttribute)" }
-    XCTAssertTrue(valueQueries.isEmpty, "kAXValueAttribute must never be queried on protected elements")
+    let unkAmbig = FakeAXBackend.Node(
+      id: "unkAmbig",
+      attrs: [
+        kAXRoleAttribute: .success("AXUnknown" as CFString),
+        kAXSubroleAttribute: .attributeAbsent,
+        kAXValueAttribute: .success("AMBIG-SECRET" as CFString),
+        kAXFocusedAttribute: .success(kCFBooleanTrue),
+        kAXSelectedAttribute: .success(kCFBooleanTrue),
+      ]
+    )
+    let ambigLive = readElementLiveWithBackend(unkAmbig, deadlineNs: deadline, clock: clock.clock, backend: backend)
+    XCTAssertEqual(ambigLive.secure, .unknown)
+    XCTAssertEqual(ambigLive.secureUnknownReason, .ambiguousRoleOrSubrole)
+    XCTAssertNil(ambigLive.valueState)
+    XCTAssertNil(ambigLive.focusedState)
+    XCTAssertNil(ambigLive.selectedState)
+
+    // Fail-closed: on `.secure` and BOTH `.unknown` causes, NOTHING besides role and subrole is queried.
+    let extraQueries = backend.calls.filter {
+      $0.kind != "attr:\(kAXRoleAttribute)" && $0.kind != "attr:\(kAXSubroleAttribute)"
+    }
+    XCTAssertTrue(extraQueries.isEmpty, "must read NOTHING besides role and subrole on protected/unknown elements: \(extraQueries)")
   }
 
   // MARK: - (a) & (d) 3-state outcome on ALL read kinds (text, frame, focused, selected, children)
@@ -481,6 +507,194 @@ final class AXReadTests: XCTestCase {
     XCTAssertEqual(deadlineFromNow(seconds: 2e9, clock: clock.clock), UInt64.max)
     XCTAssertEqual(deadlineFromNow(seconds: -5.0, clock: clock.clock), 1_000_000_000)
     XCTAssertEqual(deadlineFromNow(seconds: 0.5, clock: clock.clock), 1_500_000_000)
+  }
+
+  // MARK: - Pre-tag additions (includeValues, live field selection, CFBoolean text, unknown reason)
+
+  func testIncludeValuesDefaultsFalseAndOnlyQueriesStrictlyNotSecureWhenTrue() throws {
+    let clock = FakeClock()
+    let okField = FakeAXBackend.Node(
+      id: "ok",
+      attrs: [
+        kAXRoleAttribute: .success("AXTextField" as CFString),
+        kAXSubroleAttribute: .attributeAbsent,
+        kAXValueAttribute: .success("hello world" as CFString),
+      ]
+    )
+    let secRole = FakeAXBackend.Node(
+      id: "secRole",
+      attrs: [
+        kAXRoleAttribute: .success("AXSecureTextField" as CFString),
+        kAXSubroleAttribute: .attributeAbsent,
+        kAXValueAttribute: .success("ROLE-PW" as CFString),
+      ]
+    )
+    let unkFail = FakeAXBackend.Node(
+      id: "unkFail",
+      attrs: [
+        kAXRoleAttribute: .success("AXTextField" as CFString),
+        kAXSubroleAttribute: .readFailed(AXError.cannotComplete.rawValue),
+        kAXValueAttribute: .success("FAIL-PW" as CFString),
+      ]
+    )
+    let unkAmbig = FakeAXBackend.Node(
+      id: "unkAmbig",
+      attrs: [
+        kAXRoleAttribute: .success("AXUnknown" as CFString),
+        kAXSubroleAttribute: .attributeAbsent,
+        kAXValueAttribute: .success("AMBIG-PW" as CFString),
+      ]
+    )
+    let root = FakeAXBackend.Node(
+      id: "root",
+      attrs: [kAXRoleAttribute: .success("AXWindow" as CFString)],
+      childNodes: [okField, secRole, unkFail, unkAmbig]
+    )
+
+    // Default includeValues: false -> zero kAXValueAttribute queries
+    let bDefault = FakeAXBackend()
+    let sDefault = try snapshotElementWithBackend(root, backend: bDefault, clock: clock.clock)
+    XCTAssertTrue(bDefault.calls.filter { $0.kind == "attr:\(kAXValueAttribute)" }.isEmpty)
+    XCTAssertTrue(sDefault.elements.allSatisfy { $0.valueState == nil && $0.value == nil && $0.secureState == nil })
+
+    // includeValues: true with maxTextLength: 8 -> queries kAXValueAttribute ONLY on okField (and root AXWindow),
+    // NEVER on secRole, unkFail, or unkAmbig!
+    let bWithVals = FakeAXBackend()
+    let sWithVals = try snapshotElementWithBackend(
+      root,
+      limits: AXReadLimits(maxDepth: nil, maxElements: 10, maxTextLength: 8, timeoutSeconds: 1.0, traversalOrder: .breadthFirst, includeValues: true),
+      backend: bWithVals,
+      clock: clock.clock
+    )
+    let queriedNodes = Set(bWithVals.calls.filter { $0.kind == "attr:\(kAXValueAttribute)" }.map(\.node))
+    XCTAssertFalse(queriedNodes.contains("secRole"))
+    XCTAssertFalse(queriedNodes.contains("unkFail"))
+    XCTAssertFalse(queriedNodes.contains("unkAmbig"))
+    XCTAssertTrue(queriedNodes.contains("ok"))
+
+    XCTAssertEqual(sWithVals.elements[1].secureState, .notSecure)
+    XCTAssertEqual(sWithVals.elements[1].valueState, .value("hello wo"))
+    XCTAssertEqual(sWithVals.elements[1].value, "hello wo")
+    XCTAssertEqual(sWithVals.elements[2].secureState, .secure)
+    XCTAssertEqual(sWithVals.elements[2].roleState, .value("AXSecureTextField"))
+    XCTAssertNil(sWithVals.elements[2].valueState)
+    XCTAssertEqual(sWithVals.elements[3].secureState, .unknown)
+    XCTAssertEqual(sWithVals.elements[3].secureUnknownReason, .readFailed)
+    XCTAssertNil(sWithVals.elements[3].valueState)
+    XCTAssertEqual(sWithVals.elements[4].secureState, .unknown)
+    XCTAssertEqual(sWithVals.elements[4].secureUnknownReason, .ambiguousRoleOrSubrole)
+    XCTAssertNil(sWithVals.elements[4].valueState)
+  }
+
+  func testReadElementLiveRespectsCallerFieldSelection() {
+    let clock = FakeClock()
+    let deadline = deadlineFromNow(seconds: 1.0, clock: clock.clock)
+    let field = FakeAXBackend.Node(
+      id: "f",
+      attrs: [
+        kAXRoleAttribute: .success("AXCheckBox" as CFString),
+        kAXSubroleAttribute: .attributeAbsent,
+        kAXValueAttribute: .success(kCFBooleanTrue),
+        kAXFocusedAttribute: .success(kCFBooleanTrue),
+        kAXSelectedAttribute: .success(kCFBooleanFalse),
+      ]
+    )
+
+    let bValOnly = FakeAXBackend()
+    let rValOnly = readElementLiveWithBackend(field, fields: [.value], deadlineNs: deadline, clock: clock.clock, backend: bValOnly)
+    XCTAssertEqual(rValOnly.secure, .notSecure)
+    XCTAssertEqual(rValOnly.valueState, .value("1"))
+    XCTAssertNil(rValOnly.focusedState)
+    XCTAssertNil(rValOnly.selectedState)
+    XCTAssertEqual(
+      bValOnly.calls.map(\.kind),
+      ["attr:\(kAXRoleAttribute)", "attr:\(kAXSubroleAttribute)", "attr:\(kAXValueAttribute)"]
+    )
+
+    let bFocusOnly = FakeAXBackend()
+    let rFocusOnly = readElementLiveWithBackend(field, fields: [.focused], deadlineNs: deadline, clock: clock.clock, backend: bFocusOnly)
+    XCTAssertNil(rFocusOnly.valueState)
+    XCTAssertEqual(rFocusOnly.focusedState, .value(true))
+    XCTAssertNil(rFocusOnly.selectedState)
+    XCTAssertEqual(
+      bFocusOnly.calls.map(\.kind),
+      ["attr:\(kAXRoleAttribute)", "attr:\(kAXSubroleAttribute)", "attr:\(kAXFocusedAttribute)"]
+    )
+
+    let bNone = FakeAXBackend()
+    let rNone = readElementLiveWithBackend(field, fields: [], deadlineNs: deadline, clock: clock.clock, backend: bNone)
+    XCTAssertEqual(rNone.secure, .notSecure)
+    XCTAssertNil(rNone.valueState)
+    XCTAssertNil(rNone.focusedState)
+    XCTAssertNil(rNone.selectedState)
+    XCTAssertEqual(bNone.calls.map(\.kind), ["attr:\(kAXRoleAttribute)", "attr:\(kAXSubroleAttribute)"])
+  }
+
+  func testCFBooleanDecodesAsOneAndZeroInTextReads() {
+    XCTAssertEqual(text(kCFBooleanTrue), "1")
+    XCTAssertEqual(text(kCFBooleanFalse), "0")
+
+    let backend = FakeAXBackend()
+    let clock = FakeClock()
+    let deadline = deadlineFromNow(seconds: 1.0, clock: clock.clock)
+    let cbTrue = FakeAXBackend.Node(
+      id: "cbTrue",
+      attrs: [
+        kAXRoleAttribute: .success("AXCheckBox" as CFString),
+        kAXSubroleAttribute: .attributeAbsent,
+        kAXValueAttribute: .success(kCFBooleanTrue),
+      ]
+    )
+    let cbFalse = FakeAXBackend.Node(
+      id: "cbFalse",
+      attrs: [
+        kAXRoleAttribute: .success("AXCheckBox" as CFString),
+        kAXSubroleAttribute: .attributeAbsent,
+        kAXValueAttribute: .success(kCFBooleanFalse),
+      ]
+    )
+    XCTAssertEqual(
+      readElementLiveWithBackend(cbTrue, fields: [.value], deadlineNs: deadline, clock: clock.clock, backend: backend).valueState,
+      .value("1")
+    )
+    XCTAssertEqual(
+      readElementLiveWithBackend(cbFalse, fields: [.value], deadlineNs: deadline, clock: clock.clock, backend: backend).valueState,
+      .value("0")
+    )
+  }
+
+  func testClassifySecureDetailDistinguishesUnknownCauses() {
+    let roleErr = classifySecureDetail(role: .readFailed(AXError.cannotComplete.rawValue), subrole: .attributeAbsent)
+    XCTAssertEqual(roleErr, SecureClassification(state: .unknown, unknownReason: .readFailed))
+    XCTAssertTrue(roleErr.isProtected)
+
+    let subroleErr = classifySecureDetail(role: .value("AXTextField"), subrole: .readFailed(AXError.apiDisabled.rawValue))
+    XCTAssertEqual(subroleErr, SecureClassification(state: .unknown, unknownReason: .readFailed))
+    XCTAssertTrue(subroleErr.isProtected)
+
+    let ambigAndErr = classifySecureDetail(role: .value("AXUnknown"), subrole: .readFailed(AXError.failure.rawValue))
+    XCTAssertEqual(ambigAndErr, SecureClassification(state: .unknown, unknownReason: .readFailed))
+    XCTAssertTrue(ambigAndErr.isProtected)
+
+    for (r, s) in [
+      (AXTextResult.attributeAbsent, AXTextResult.attributeAbsent),
+      (.value("AXUnknown"), .attributeAbsent),
+      (.value(""), .attributeAbsent),
+      (.value("AXTextField"), .value("")),
+    ] {
+      let d = classifySecureDetail(role: r, subrole: s)
+      XCTAssertEqual(d, SecureClassification(state: .unknown, unknownReason: .ambiguousRoleOrSubrole))
+      XCTAssertTrue(d.isProtected)
+    }
+
+    XCTAssertEqual(
+      classifySecureDetail(role: .readFailed(AXError.failure.rawValue), subrole: .value("AXSecureTextField")),
+      SecureClassification(state: .secure, unknownReason: nil)
+    )
+    XCTAssertEqual(
+      classifySecureDetail(role: .value("AXTextField"), subrole: .attributeAbsent),
+      SecureClassification(state: .notSecure, unknownReason: nil)
+    )
   }
 
   // MARK: - (g) Static check: zero _AXUIElementGetWindow references in ax-read/

@@ -79,19 +79,24 @@ public struct AXReadLimits: Equatable, Sendable {
   public var timeoutSeconds: TimeInterval
   /// Traversal order (defaults to `.breadthFirst` so deep branches cannot starve shallow buttons).
   public var traversalOrder: AXTraversalOrder
+  /// When `true`, traversal queries `kAXValueAttribute` ONLY on strictly `.notSecure` elements.
+  /// Defaults to `false` so traversal stays lightweight.
+  public var includeValues: Bool
 
   public init(
     maxDepth: Int? = nil,
     maxElements: Int = 500,
     maxTextLength: Int = maxText,
     timeoutSeconds: TimeInterval = 3.0,
-    traversalOrder: AXTraversalOrder = .breadthFirst
+    traversalOrder: AXTraversalOrder = .breadthFirst,
+    includeValues: Bool = false
   ) {
     self.maxDepth = maxDepth.map { max($0, 0) }
     self.maxElements = max(maxElements, 1)
     self.maxTextLength = max(maxTextLength, 1)
     self.timeoutSeconds = max(timeoutSeconds, 0.001)
     self.traversalOrder = traversalOrder
+    self.includeValues = includeValues
   }
 }
 
@@ -144,7 +149,7 @@ extension AXReadResult: Sendable where T: Sendable {}
 public typealias AXTextResult = AXReadResult<String>
 
 /// Three-state security classification for an accessibility element.
-/// Fail-closed invariant: both `.secure` and `.unknown` MUST redact element `value`.
+/// Fail-closed invariant: both `.secure` and `.unknown` MUST redact element `value` and skip live reads.
 public enum SecureState: String, Codable, Equatable, Sendable {
   case secure
   case notSecure
@@ -152,6 +157,39 @@ public enum SecureState: String, Codable, Equatable, Sendable {
 
   /// True for both `.secure` and `.unknown` (fail-closed).
   public var isProtected: Bool { self != .notSecure }
+}
+
+/// Explicit cause when `SecureState` is `.unknown`. Both causes remain strictly fail-closed (`isProtected == true`).
+public enum SecureUnknownReason: String, Codable, Equatable, Sendable {
+  /// An AX read error (or invalid type / nil result) occurred while reading role or subrole.
+  case readFailed
+  /// The app answered, but role was absent/`"AXUnknown"`/`""`, or subrole was empty `""`.
+  case ambiguousRoleOrSubrole
+}
+
+/// Detailed security classification preserving strict 3-state `SecureState` plus `unknownReason`.
+public struct SecureClassification: Equatable, Sendable {
+  public let state: SecureState
+  public let unknownReason: SecureUnknownReason?
+
+  /// Fail-closed: true for `.secure` and BOTH `.unknown` causes.
+  public var isProtected: Bool { state.isProtected }
+
+  public init(state: SecureState, unknownReason: SecureUnknownReason? = nil) {
+    self.state = state
+    self.unknownReason = state == .unknown ? unknownReason : nil
+  }
+}
+
+/// Caller-selectable fields for `readElementLive` / `readLive`.
+public struct AXLiveFields: OptionSet, Equatable, Sendable {
+  public let rawValue: Int
+  public init(rawValue: Int) { self.rawValue = rawValue }
+
+  public static let value = AXLiveFields(rawValue: 1 << 0)
+  public static let focused = AXLiveFields(rawValue: 1 << 1)
+  public static let selected = AXLiveFields(rawValue: 1 << 2)
+  public static let all: AXLiveFields = [.value, .focused, .selected]
 }
 
 /// Read-only backend seam enabling deterministic fake-based tests for errors, timeouts,
@@ -216,9 +254,11 @@ private func decodeText(_ raw: AXRawResult, maxLength: Int) -> AXTextResult {
   case .success(let v):
     guard let v else { return .readFailed(AXError.failure.rawValue) }
     let s: String
-    if let x = v as? String {
+    if CFGetTypeID(v) == CFBooleanGetTypeID() {
+      s = CFBooleanGetValue((v as! CFBoolean)) ? "1" : "0"
+    } else if let x = v as? String {
       s = x
-    } else if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+    } else if let n = v as? NSNumber {
       s = n.stringValue
     } else {
       return .readFailed(AXError.illegalArgument.rawValue)
@@ -348,9 +388,11 @@ public func attr(_ e: AXUIElement, _ name: String) -> CFTypeRef? {
 public func text(_ v: CFTypeRef?, maxLength: Int = maxText) -> String? {
   guard maxLength > 0, let v else { return nil }
   let s: String?
-  if let x = v as? String {
+  if CFGetTypeID(v) == CFBooleanGetTypeID() {
+    s = CFBooleanGetValue((v as! CFBoolean)) ? "1" : "0"
+  } else if let x = v as? String {
     s = x
-  } else if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+  } else if let n = v as? NSNumber {
     s = n.stringValue
   } else {
     s = nil
@@ -391,27 +433,37 @@ public func boolAttr(_ e: AXUIElement, _ name: String) -> Bool? {
 
 // MARK: - 3-State Fail-Closed Security Classifier
 
-/// Pure 3-state fail-closed classifier for `isSecure`.
-/// - If either `role` or `subrole` is `"AXSecureTextField"`, returns `.secure`.
-/// - If `role` is absent, failed, empty, or `"AXUnknown"`, returns `.unknown`.
-/// - If `subrole` read failed (any AX error other than `.noValue`/`.attributeUnsupported`) or is empty `""`,
-///   returns `.unknown`.
-/// - Only when `role` is positively known (not `"AXUnknown"`) and `subrole` is either a confirmed
-///   non-secure non-empty string or legitimately `.attributeAbsent`, returns `.notSecure`.
-public func classifySecure(role: AXTextResult, subrole: AXTextResult) -> SecureState {
-  if case .value("AXSecureTextField") = role { return .secure }
-  if case .value("AXSecureTextField") = subrole { return .secure }
+/// Detailed 3-state fail-closed classifier distinguishing the two causes of `.unknown`:
+/// - `.readFailed`: AX returned an error / invalid type / nil while reading `role` or `subrole`.
+/// - `.ambiguousRoleOrSubrole`: app answered, but `role` was absent/`"AXUnknown"`/`""`, or `subrole` was `""`.
+/// Both `.unknown` causes remain strictly protected (`isProtected == true`).
+public func classifySecureDetail(role: AXTextResult, subrole: AXTextResult) -> SecureClassification {
+  if case .value("AXSecureTextField") = role { return SecureClassification(state: .secure) }
+  if case .value("AXSecureTextField") = subrole { return SecureClassification(state: .secure) }
+  if case .readFailed = role {
+    return SecureClassification(state: .unknown, unknownReason: .readFailed)
+  }
+  if case .readFailed = subrole {
+    return SecureClassification(state: .unknown, unknownReason: .readFailed)
+  }
   guard case .value(let r) = role, !r.isEmpty, r != "AXUnknown" else {
-    return .unknown
+    return SecureClassification(state: .unknown, unknownReason: .ambiguousRoleOrSubrole)
   }
   switch subrole {
   case .value(let s):
-    return s.isEmpty ? .unknown : .notSecure
+    return s.isEmpty
+      ? SecureClassification(state: .unknown, unknownReason: .ambiguousRoleOrSubrole)
+      : SecureClassification(state: .notSecure)
   case .attributeAbsent:
-    return .notSecure
+    return SecureClassification(state: .notSecure)
   case .readFailed:
-    return .unknown
+    return SecureClassification(state: .unknown, unknownReason: .readFailed)
   }
+}
+
+/// Pure 3-state fail-closed classifier for `isSecure` (returns `.secure`, `.notSecure`, or `.unknown`).
+public func classifySecure(role: AXTextResult, subrole: AXTextResult) -> SecureState {
+  classifySecureDetail(role: role, subrole: subrole).state
 }
 
 /// Evaluates `isSecure` for an `AXUIElement` using 3-state fail-closed semantics.
@@ -644,6 +696,12 @@ public struct AXNodeRecordGeneric<Handle> {
   public let actionsState: AXReadResult<[String]>
   /// Outcome of reading `kAXChildrenAttribute` for this node (`.attributeAbsent` / `.value(count)` / `.readFailed(code)`).
   public let childrenCountState: AXReadResult<Int>
+  /// Populated ONLY when `includeValues == true` on traversal.
+  public let secureState: SecureState?
+  /// Explicit reason when `secureState == .unknown`.
+  public let secureUnknownReason: SecureUnknownReason?
+  /// Populated ONLY when `includeValues == true` AND `secureState == .notSecure`; `nil` otherwise.
+  public let valueState: AXTextResult?
 
   public var role: String {
     guard case .value(let r) = roleState, !r.isEmpty else { return "AXUnknown" }
@@ -661,6 +719,8 @@ public struct AXNodeRecordGeneric<Handle> {
   public var frame: [Double]? { frameState.value }
   public var actions: [String] { actionsState.value ?? [] }
   public var actionable: Bool { !actions.isEmpty }
+  /// Convenience value (`nil` when not queried, protected, absent, or failed).
+  public var value: String? { secureState == .notSecure ? valueState?.value : nil }
 
   public init(
     element: Handle,
@@ -673,7 +733,10 @@ public struct AXNodeRecordGeneric<Handle> {
     descriptionState: AXTextResult = .attributeAbsent,
     frameState: AXReadResult<[Double]> = .attributeAbsent,
     actionsState: AXReadResult<[String]> = .value([]),
-    childrenCountState: AXReadResult<Int> = .attributeAbsent
+    childrenCountState: AXReadResult<Int> = .attributeAbsent,
+    secureState: SecureState? = nil,
+    secureUnknownReason: SecureUnknownReason? = nil,
+    valueState: AXTextResult? = nil
   ) {
     self.element = element
     self.depth = depth
@@ -686,42 +749,53 @@ public struct AXNodeRecordGeneric<Handle> {
     self.frameState = frameState
     self.actionsState = actionsState
     self.childrenCountState = childrenCountState
+    self.secureState = secureState
+    self.secureUnknownReason = secureState == .unknown ? secureUnknownReason : nil
+    self.valueState = secureState == .notSecure ? valueState : nil
   }
 }
 
 public typealias AXNodeRecord = AXNodeRecordGeneric<AXUIElement>
 
-/// Live single-element read result: 3-state `isSecure`, `value` (redacted when protected),
-/// `focused`, and `selected`. (`settable` and `url`/link are deferred to Batch 2.)
+/// Live single-element read result: 3-state `isSecure` (with explicit `unknownReason`),
+/// and caller-selected optional `value`, `focused`, and `selected` states.
+/// Fail-closed: when `secure.isProtected`, NONE of `value`, `focused`, or `selected` are queried (`nil`).
 public struct AXLiveElementState: Equatable, Sendable {
   public let secure: SecureState
-  /// `nil` means redacted because `secure.isProtected` (`.secure` or `.unknown`).
+  public let secureUnknownReason: SecureUnknownReason?
+  /// `nil` means not queried (protected element OR omitted from caller `fields`).
   public let valueState: AXTextResult?
-  public let focusedState: AXReadResult<Bool>
-  public let selectedState: AXReadResult<Bool>
+  /// `nil` means not queried (protected element OR omitted from caller `fields`).
+  public let focusedState: AXReadResult<Bool>?
+  /// `nil` means not queried (protected element OR omitted from caller `fields`).
+  public let selectedState: AXReadResult<Bool>?
 
-  /// Convenience value (`nil` when protected, absent, or failed; `""` when confirmed non-secure and empty).
+  /// Convenience value (`nil` when protected, not queried, absent, or failed; `""` when confirmed non-secure and empty).
   public var value: String? { secure.isProtected ? nil : valueState?.value }
-  public var focused: Bool? { focusedState.value }
-  public var selected: Bool? { selectedState.value }
+  public var focused: Bool? { secure.isProtected ? nil : focusedState?.value }
+  public var selected: Bool? { secure.isProtected ? nil : selectedState?.value }
 
   public init(
     secure: SecureState,
+    secureUnknownReason: SecureUnknownReason? = nil,
     valueState: AXTextResult?,
-    focusedState: AXReadResult<Bool>,
-    selectedState: AXReadResult<Bool>
+    focusedState: AXReadResult<Bool>?,
+    selectedState: AXReadResult<Bool>?
   ) {
     self.secure = secure
+    self.secureUnknownReason = secure == .unknown ? secureUnknownReason : nil
     self.valueState = secure.isProtected ? nil : valueState
-    self.focusedState = focusedState
-    self.selectedState = selectedState
+    self.focusedState = secure.isProtected ? nil : focusedState
+    self.selectedState = secure.isProtected ? nil : selectedState
   }
 }
 
 /// Live single-element re-read with per-call monotonic remaining-time timeout.
-/// Evaluates `isSecure` fresh every call; when `.secure` or `.unknown`, NEVER queries `kAXValueAttribute`.
+/// Evaluates `isSecure` fresh every call; when `.secure` or either `.unknown` cause, reads NOTHING
+/// besides `role` and `subrole` (never queries `kAXValueAttribute`, `kAXFocusedAttribute`, or `kAXSelectedAttribute`).
 public func readElementLiveWithBackend<B: AXElementReadable>(
   _ element: B.Handle,
+  fields: AXLiveFields = .all,
   maxTextLength: Int = maxText,
   deadlineNs: UInt64,
   clock: MonotonicClock = .system,
@@ -736,22 +810,36 @@ public func readElementLiveWithBackend<B: AXElementReadable>(
     timedCopyAttribute(element, name: kAXSubroleAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend),
     maxLength: maxSubroleLength
   )
-  let sec = classifySecure(role: roleRes, subrole: subroleRes)
-  let focusedRes = decodeBool(
-    timedCopyAttribute(element, name: kAXFocusedAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend)
-  )
-  let selectedRes = decodeBool(
-    timedCopyAttribute(element, name: kAXSelectedAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend)
-  )
-  // Fail-closed invariant: NEVER query value when `.secure` or `.unknown`.
-  let valueRes: AXTextResult? = sec.isProtected
-    ? nil
-    : decodeText(
+  let secDetail = classifySecureDetail(role: roleRes, subrole: subroleRes)
+  // Fail-closed invariant: on `.secure` or either `.unknown` cause, read NOTHING besides role and subrole.
+  guard !secDetail.isProtected else {
+    return AXLiveElementState(
+      secure: secDetail.state,
+      secureUnknownReason: secDetail.unknownReason,
+      valueState: nil,
+      focusedState: nil,
+      selectedState: nil
+    )
+  }
+  let focusedRes: AXReadResult<Bool>? = fields.contains(.focused)
+    ? decodeBool(
+      timedCopyAttribute(element, name: kAXFocusedAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend)
+    )
+    : nil
+  let selectedRes: AXReadResult<Bool>? = fields.contains(.selected)
+    ? decodeBool(
+      timedCopyAttribute(element, name: kAXSelectedAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend)
+    )
+    : nil
+  let valueRes: AXTextResult? = fields.contains(.value)
+    ? decodeText(
       timedCopyAttribute(element, name: kAXValueAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend),
       maxLength: cap
     )
+    : nil
   return AXLiveElementState(
-    secure: sec,
+    secure: secDetail.state,
+    secureUnknownReason: nil,
     valueState: valueRes,
     focusedState: focusedRes,
     selectedState: selectedRes
@@ -760,12 +848,14 @@ public func readElementLiveWithBackend<B: AXElementReadable>(
 
 public func readElementLive(
   _ element: AXUIElement,
+  fields: AXLiveFields = .all,
   maxTextLength: Int = maxText,
   timeoutSeconds: TimeInterval = 1.0,
   clock: MonotonicClock = .system
 ) -> AXLiveElementState {
   readElementLiveWithBackend(
     element,
+    fields: fields,
     maxTextLength: maxTextLength,
     deadlineNs: deadlineFromNow(seconds: timeoutSeconds, clock: clock),
     clock: clock,
@@ -774,14 +864,16 @@ public func readElementLive(
 }
 
 extension AXNodeRecordGeneric where Handle == AXUIElement {
-  /// Re-reads `secure`, `value`, `focused`, and `selected` live from this retained `AXUIElement`.
+  /// Re-reads caller-selected live fields (`value`, `focused`, `selected`) plus fresh 3-state `isSecure`.
   public func readLive(
+    fields: AXLiveFields = .all,
     maxTextLength: Int = maxText,
     timeoutSeconds: TimeInterval = 1.0,
     clock: MonotonicClock = .system
   ) -> AXLiveElementState {
     readElementLive(
       element,
+      fields: fields,
       maxTextLength: maxTextLength,
       timeoutSeconds: timeoutSeconds,
       clock: clock
@@ -807,6 +899,7 @@ private func readNodeWithChildren<B: AXElementReadable>(
   index: Int,
   parentIndex: Int?,
   maxTextLength: Int,
+  includeValues: Bool,
   deadlineNs: UInt64,
   clock: MonotonicClock,
   backend: B
@@ -820,6 +913,18 @@ private func readNodeWithChildren<B: AXElementReadable>(
     timedCopyAttribute(e, name: kAXSubroleAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend),
     maxLength: maxSubroleLength
   )
+  let secDetail: SecureClassification? = includeValues
+    ? classifySecureDetail(role: roleRes, subrole: subroleRes)
+    : nil
+  let valueRes: AXTextResult?
+  if let secDetail, !secDetail.isProtected {
+    valueRes = decodeText(
+      timedCopyAttribute(e, name: kAXValueAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend),
+      maxLength: cap
+    )
+  } else {
+    valueRes = nil
+  }
   let titleRes = decodeText(
     timedCopyAttribute(e, name: kAXTitleAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend),
     maxLength: cap
@@ -859,14 +964,18 @@ private func readNodeWithChildren<B: AXElementReadable>(
     descriptionState: descRes,
     frameState: decodeFrame(posRaw, sizeRaw),
     actionsState: actionsRes,
-    childrenCountState: countState
+    childrenCountState: countState,
+    secureState: secDetail?.state,
+    secureUnknownReason: secDetail?.unknownReason,
+    valueState: valueRes
   )
   return (node, kids)
 }
 
 /// Strictly read-only AX tree snapshot starting from a caller-matched `rootElement`.
 /// - Defaults to BFS traversal with `parentIndex` and unlimited depth (`maxDepth: nil`).
-/// - Traversal does NOT query `focused`, `selected`, `value`, or `isSecure` (those run on `readElementLive`).
+/// - Traversal does NOT query `focused` or `selected`; `kAXValueAttribute` is queried only when
+///   `limits.includeValues == true` AND `classifySecureDetail(role:subrole:)` returns `.notSecure`.
 /// - Optional `pid` + `expectedStartTime` verification runs before and after walking when supplied.
 public func snapshotElementWithBackend<B: AXElementReadable>(
   _ rootElement: B.Handle,
@@ -928,6 +1037,7 @@ public func snapshotElementWithBackend<B: AXElementReadable>(
       index: idx,
       parentIndex: entry.parentIndex,
       maxTextLength: limits.maxTextLength,
+      includeValues: limits.includeValues,
       deadlineNs: deadlineNs,
       clock: clock,
       backend: backend
