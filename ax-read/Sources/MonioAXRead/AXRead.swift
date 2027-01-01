@@ -294,11 +294,8 @@ private func decodeBool(_ raw: AXRawResult) -> AXReadResult<Bool> {
     return .readFailed(code)
   case .success(let v):
     guard let v else { return .readFailed(AXError.failure.rawValue) }
-    if let n = v as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() {
-      return .value(n.boolValue)
-    }
-    if let b = v as? Bool {
-      return .value(b)
+    if CFGetTypeID(v) == CFBooleanGetTypeID() {
+      return .value(CFBooleanGetValue((v as! CFBoolean)))
     }
     return .readFailed(AXError.illegalArgument.rawValue)
   }
@@ -566,20 +563,29 @@ public func owner(_ wid: CGWindowID) -> WindowInfo? {
 
 // MARK: - Item 7: Public App Window Listing
 
-/// One AX window listed via public APIs only (element handle, 3-state frame, 3-state title).
+/// One AX window listed via public APIs only (element handle, 3-state frame, 3-state title, 3-state minimized).
 public struct AXAppWindowRecord<Handle> {
   public let element: Handle
   /// Three-state `[x, y, width, height]`. Never collapses unreadable bounds to `[0, 0, 0, 0]`.
   public let frameState: AXReadResult<[Double]>
   public let titleState: AXTextResult
+  /// Three-state `kAXMinimizedAttribute`. Never collapses absent or failed reads to `false`.
+  public let minimizedState: AXReadResult<Bool>
 
   public var frame: [Double]? { frameState.value }
   public var title: String? { titleState.value }
+  public var minimized: Bool? { minimizedState.value }
 
-  public init(element: Handle, frameState: AXReadResult<[Double]>, titleState: AXTextResult) {
+  public init(
+    element: Handle,
+    frameState: AXReadResult<[Double]>,
+    titleState: AXTextResult,
+    minimizedState: AXReadResult<Bool> = .attributeAbsent
+  ) {
     self.element = element
     self.frameState = frameState
     self.titleState = titleState
+    self.minimizedState = minimizedState
   }
 }
 
@@ -633,11 +639,13 @@ public func listAppWindowsWithBackend<B: AXElementReadable>(
     let rawPos = timedCopyAttribute(w, name: kAXPositionAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend)
     let rawSize = timedCopyAttribute(w, name: kAXSizeAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend)
     let rawTitle = timedCopyAttribute(w, name: kAXTitleAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend)
+    let rawMinimized = timedCopyAttribute(w, name: kAXMinimizedAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend)
     out.append(
       AXAppWindowRecord(
         element: w,
         frameState: decodeFrame(rawPos, rawSize),
-        titleState: decodeText(rawTitle, maxLength: limits.maxTextLength)
+        titleState: decodeText(rawTitle, maxLength: limits.maxTextLength),
+        minimizedState: decodeBool(rawMinimized)
       )
     )
   }

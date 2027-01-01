@@ -759,6 +759,64 @@ final class AXReadTests: XCTestCase {
     }
   }
 
+  // MARK: - Pre-tag addition: kAXMinimizedAttribute 3-state on AXAppWindowRecord
+
+  func testListAppWindowsMinimizedStateAndTimeout() throws {
+    let clock = FakeClock(startNs: 1_000_000_000)
+    let backend = FakeAXBackend()
+
+    let wTrue = FakeAXBackend.Node(id: "wTrue", attrs: [kAXMinimizedAttribute: .success(kCFBooleanTrue)])
+    let wFalse = FakeAXBackend.Node(id: "wFalse", attrs: [kAXMinimizedAttribute: .success(kCFBooleanFalse)])
+    let wAbsent = FakeAXBackend.Node(id: "wAbsent", attrs: [kAXMinimizedAttribute: .attributeAbsent])
+    let wFailed = FakeAXBackend.Node(id: "wFailed", attrs: [kAXMinimizedAttribute: .readFailed(AXError.cannotComplete.rawValue)])
+    let wBadStr = FakeAXBackend.Node(id: "wBadStr", attrs: [kAXMinimizedAttribute: .success("false" as CFString)])
+    let wBadNum = FakeAXBackend.Node(id: "wBadNum", attrs: [kAXMinimizedAttribute: .success(NSNumber(value: 1))])
+
+    let app = FakeAXBackend.Node(
+      id: "app",
+      attrs: [kAXWindowsAttribute: .success([wTrue, wFalse, wAbsent, wFailed, wBadStr, wBadNum] as AnyObject)]
+    )
+    let wins = try listAppWindowsWithBackend(appElement: app, pid: 42, backend: backend, clock: clock.clock)
+    XCTAssertEqual(wins.count, 6)
+    XCTAssertEqual(wins[0].minimizedState, .value(true))
+    XCTAssertEqual(wins[0].minimized, true)
+    XCTAssertEqual(wins[1].minimizedState, .value(false))
+    XCTAssertEqual(wins[1].minimized, false)
+    XCTAssertEqual(wins[2].minimizedState, .attributeAbsent)
+    XCTAssertNil(wins[2].minimized)
+    XCTAssertEqual(wins[3].minimizedState, .readFailed(AXError.cannotComplete.rawValue))
+    XCTAssertNil(wins[3].minimized)
+    XCTAssertEqual(wins[4].minimizedState, .readFailed(AXError.illegalArgument.rawValue))
+    XCTAssertNil(wins[4].minimized)
+    XCTAssertEqual(wins[5].minimizedState, .readFailed(AXError.illegalArgument.rawValue))
+    XCTAssertNil(wins[5].minimized)
+
+    // Timeout exhaustion right before kAXMinimizedAttribute must yield .readFailed(cannotComplete), never false.
+    let slowClock = FakeClock(startNs: 5_000_000_000)
+    let slowBackend = FakeAXBackend()
+    var callCount = 0
+    slowBackend.onBeforeCall = {
+      callCount += 1
+      // 1=windows, 2=pos, 3=size, 4=title -> exhaust right before call 5 (minimized)
+      if callCount == 4 { slowClock.advance(ms: 200) }
+    }
+    let slowApp = FakeAXBackend.Node(id: "slowApp", attrs: [kAXWindowsAttribute: .success([wFalse] as AnyObject)])
+    let slowWins = try listAppWindowsWithBackend(
+      appElement: slowApp,
+      pid: 42,
+      limits: AXReadLimits(timeoutSeconds: 0.1),
+      backend: slowBackend,
+      clock: slowClock.clock
+    )
+    XCTAssertEqual(slowWins.count, 1)
+    XCTAssertEqual(slowWins[0].minimizedState, .readFailed(AXError.cannotComplete.rawValue))
+    XCTAssertNil(slowWins[0].minimized)
+    XCTAssertTrue(
+      slowBackend.calls.filter { $0.kind == "attr:\(kAXMinimizedAttribute)" }.isEmpty,
+      "kAXMinimizedAttribute must not be issued after monotonic deadline is exhausted"
+    )
+  }
+
   // MARK: - (g) Static check: zero _AXUIElementGetWindow references in ax-read/
 
   func testMonioAXReadHasZeroPrivateWindowIDReferences() throws {
