@@ -402,6 +402,87 @@ final class AXReadTests: XCTestCase {
     XCTAssertNil(text(long, maxLength: 0))
   }
 
+  // MARK: - P2-1 regression: small maxTextLength must never truncate role/subrole or leak secure value
+
+  func testSmallMaxTextLengthDoesNotTruncateSecureRoleOrSubrole() throws {
+    let backend = FakeAXBackend()
+    let clock = FakeClock()
+    let deadline = deadlineFromNow(seconds: 1.0, clock: clock.clock)
+
+    let secureByRole = FakeAXBackend.Node(
+      id: "secRole",
+      attrs: [
+        kAXRoleAttribute: .success("AXSecureTextField" as CFString),
+        kAXSubroleAttribute: .attributeAbsent,
+        kAXValueAttribute: .success("ROLE-SECRET" as CFString),
+      ]
+    )
+    let secureBySubrole = FakeAXBackend.Node(
+      id: "secSubrole",
+      attrs: [
+        kAXRoleAttribute: .success("AXTextField" as CFString),
+        kAXSubroleAttribute: .success("AXSecureTextField" as CFString),
+        kAXValueAttribute: .success("SUBROLE-SECRET" as CFString),
+      ]
+    )
+    let root = FakeAXBackend.Node(
+      id: "root",
+      attrs: [kAXRoleAttribute: .success("AXWindow" as CFString)],
+      childNodes: [secureByRole, secureBySubrole]
+    )
+
+    // Live single-element reads with maxTextLength: 8 (< len("AXSecureTextField") == 17)
+    let liveRole = readElementLiveWithBackend(
+      secureByRole,
+      maxTextLength: 8,
+      deadlineNs: deadline,
+      clock: clock.clock,
+      backend: backend
+    )
+    XCTAssertEqual(liveRole.secure, .secure)
+    XCTAssertNil(liveRole.valueState)
+    XCTAssertNil(liveRole.value)
+
+    let liveSubrole = readElementLiveWithBackend(
+      secureBySubrole,
+      maxTextLength: 8,
+      deadlineNs: deadline,
+      clock: clock.clock,
+      backend: backend
+    )
+    XCTAssertEqual(liveSubrole.secure, .secure)
+    XCTAssertNil(liveSubrole.valueState)
+    XCTAssertNil(liveSubrole.value)
+
+    // Traversal (readNodeWithChildren) with maxTextLength: 8 preserves full role and subrole strings
+    let snap = try snapshotElementWithBackend(
+      root,
+      limits: AXReadLimits(maxDepth: nil, maxElements: 10, maxTextLength: 8, timeoutSeconds: 1.0, traversalOrder: .breadthFirst),
+      backend: backend,
+      clock: clock.clock
+    )
+    XCTAssertEqual(snap.elements[1].roleState, .value("AXSecureTextField"))
+    XCTAssertEqual(snap.elements[1].role, "AXSecureTextField")
+    XCTAssertEqual(snap.elements[2].roleState, .value("AXTextField"))
+    XCTAssertEqual(snap.elements[2].subroleState, .value("AXSecureTextField"))
+    XCTAssertEqual(snap.elements[2].subrole, "AXSecureTextField")
+
+    let valueQueries = backend.calls.filter { $0.kind == "attr:\(kAXValueAttribute)" }
+    XCTAssertTrue(valueQueries.isEmpty, "kAXValueAttribute must never be queried on AXSecureTextField even with maxTextLength: 8")
+  }
+
+  // MARK: - P3-1 regression: non-finite / huge timeout values saturate instead of trapping
+
+  func testDeadlineFromNowHandlesNonFiniteAndHugeSeconds() {
+    let clock = FakeClock(startNs: 1_000_000_000)
+    XCTAssertEqual(deadlineFromNow(seconds: .infinity, clock: clock.clock), UInt64.max)
+    XCTAssertEqual(deadlineFromNow(seconds: -.infinity, clock: clock.clock), UInt64.max)
+    XCTAssertEqual(deadlineFromNow(seconds: .nan, clock: clock.clock), UInt64.max)
+    XCTAssertEqual(deadlineFromNow(seconds: 2e9, clock: clock.clock), UInt64.max)
+    XCTAssertEqual(deadlineFromNow(seconds: -5.0, clock: clock.clock), 1_000_000_000)
+    XCTAssertEqual(deadlineFromNow(seconds: 0.5, clock: clock.clock), 1_500_000_000)
+  }
+
   // MARK: - (g) Static check: zero _AXUIElementGetWindow references in ax-read/
 
   func testMonioAXReadHasZeroPrivateWindowIDReferences() throws {

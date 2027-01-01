@@ -27,6 +27,7 @@ import Foundation
 public let maxText = 512
 public let maxActions = 64
 public let maxActionLength = 64
+public let maxRoleLength = 64
 public let maxSubroleLength = 64
 
 /// Monotonic clock source (nanoseconds since arbitrary boot epoch; immune to wall-clock jumps).
@@ -51,8 +52,9 @@ public func remainingTimeoutSeconds(deadlineNs: UInt64, nowNs: UInt64) -> Float?
   return Float(max(secs, 0.001))
 }
 
-/// Computes a monotonic deadline `seconds` from `clock.nowNs()`, saturating on overflow.
+/// Computes a monotonic deadline `seconds` from `clock.nowNs()`, saturating on overflow or non-finite input.
 public func deadlineFromNow(seconds: TimeInterval, clock: MonotonicClock = .system) -> UInt64 {
+  guard seconds.isFinite, seconds <= 1e9 else { return UInt64.max }
   let clamped = max(seconds, 0.0)
   let deltaNs = UInt64((clamped * 1_000_000_000.0).rounded(.up))
   let (deadline, overflow) = clock.nowNs().addingReportingOverflow(deltaNs)
@@ -371,7 +373,7 @@ public func frameResult(_ e: AXUIElement) -> AXReadResult<[Double]> {
 }
 
 public func role(_ e: AXUIElement) -> String {
-  text(attr(e, kAXRoleAttribute)) ?? "AXUnknown"
+  text(attr(e, kAXRoleAttribute), maxLength: maxRoleLength) ?? "AXUnknown"
 }
 
 public func subrole(_ e: AXUIElement) -> String? {
@@ -416,7 +418,7 @@ public func classifySecure(role: AXTextResult, subrole: AXTextResult) -> SecureS
 public func isSecure(_ e: AXUIElement) -> SecureState {
   let b = SystemAXBackend()
   return classifySecure(
-    role: decodeText(b.copyAttribute(e, name: kAXRoleAttribute), maxLength: maxText),
+    role: decodeText(b.copyAttribute(e, name: kAXRoleAttribute), maxLength: maxRoleLength),
     subrole: decodeText(b.copyAttribute(e, name: kAXSubroleAttribute), maxLength: maxSubroleLength)
   )
 }
@@ -728,7 +730,7 @@ public func readElementLiveWithBackend<B: AXElementReadable>(
   let cap = max(maxTextLength, 1)
   let roleRes = decodeText(
     timedCopyAttribute(element, name: kAXRoleAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend),
-    maxLength: cap
+    maxLength: maxRoleLength
   )
   let subroleRes = decodeText(
     timedCopyAttribute(element, name: kAXSubroleAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend),
@@ -812,7 +814,7 @@ private func readNodeWithChildren<B: AXElementReadable>(
   let cap = max(maxTextLength, 1)
   let roleRes = decodeText(
     timedCopyAttribute(e, name: kAXRoleAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend),
-    maxLength: cap
+    maxLength: maxRoleLength
   )
   let subroleRes = decodeText(
     timedCopyAttribute(e, name: kAXSubroleAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend),
