@@ -122,6 +122,12 @@ pub struct TargetInfo {
     pub geometry_revision: u64,
     /// Present only after the target is approved for the session (titles are sensitive).
     pub title: Option<String>,
+    /// Process id owning this target, when reported by the backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
+    /// Opaque OS process start-time token (e.g. macOS `sec.usec` from `proc_pidinfo`) to guard against PID reuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_start_time: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -320,6 +320,8 @@ impl Provider for X11Provider {
                 title: w.title,
                 size: w.size,
                 geometry_revision: s.revision,
+                pid: None,
+                proc_start_time: None,
             });
         }
         out

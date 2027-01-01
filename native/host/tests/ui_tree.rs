@@ -308,3 +308,93 @@ async fn mcp_get_window_state_simulated() {
     let _ = mcp.kill().await;
     stop(host, dir);
 }
+
+#[test]
+fn helper_ui_tree_fail_closed_and_rich_element_fields() {
+    use monio_native_core::uitree::{SecureState, UiLimits, UiTreeProvider, enforce};
+    use monio_native_host::line_helper::HelperUiTree;
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = tmp("uit-sec");
+    let script = d.join("fake_ui.py");
+    let code = r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    c = json.loads(line)
+    if c["cmd"] == "snapshot":
+        els = [
+            {
+                "depth": 0, "role": "AXTextField", "subrole": "AXSecureTextField",
+                "label": "PW", "value": "LEAK-SECURE", "url": "https://secret.example/pw",
+                "settable": True, "focused": True, "selected": False,
+                "actions": ["AXConfirm"], "frame": [0, 0, 100, 20],
+                "actionable": True, "secure": True, "secureState": "secure"
+            },
+            {
+                "depth": 0, "role": "AXTextField", "label": "UnknownSec",
+                "value": "LEAK-UNKNOWN", "url": "https://secret.example/unk",
+                "settable": True, "focused": False, "selected": False,
+                "frame": [0, 24, 100, 20], "actionable": False,
+                "secure": False, "secureState": "unknown"
+            },
+            {
+                "depth": 0, "role": "AXTextField", "label": "MissingSec",
+                "value": "LEAK-MISSING", "url": "https://secret.example/miss",
+                "settable": True, "frame": [0, 48, 100, 20], "actionable": False
+            },
+            {
+                "depth": 0, "role": "AXLink", "subrole": "AXTextLink",
+                "label": "Docs", "value": "Read docs", "url": "https://example.com/docs",
+                "settable": False, "focused": False, "selected": True,
+                "actions": ["AXPress", "AXShowMenu"], "frame": [0, 72, 100, 20],
+                "actionable": True, "secure": False, "secureState": "notSecure"
+            },
+        ]
+        sys.stdout.buffer.write(json.dumps({"id": c["id"], "elements": els, "truncated": False}).encode() + b"\n")
+        sys.stdout.buffer.flush()
+"#;
+    std::fs::write(&script, code).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let prov = HelperUiTree::spawn(&script).unwrap();
+    let tree = enforce(
+        prov.snapshot("1", UiLimits::clamp(None, None)).unwrap(),
+        UiLimits::clamp(None, None),
+    );
+    assert_eq!(tree.elements.len(), 4);
+
+    // secure
+    assert_eq!(tree.elements[0].secure, SecureState::Secure);
+    assert_eq!(tree.elements[0].value, None);
+    assert_eq!(tree.elements[0].url, None);
+    assert_eq!(tree.elements[0].settable, None);
+    assert_eq!(
+        tree.elements[0].subrole.as_deref(),
+        Some("AXSecureTextField")
+    );
+    assert_eq!(tree.elements[0].focused, Some(true));
+    // unknown (even with adversarial secure: false)
+    assert_eq!(tree.elements[1].secure, SecureState::Unknown);
+    assert_eq!(tree.elements[1].value, None);
+    assert_eq!(tree.elements[1].url, None);
+    assert_eq!(tree.elements[1].settable, None);
+    // missing both secure and secureState -> unknown (fail closed!)
+    assert_eq!(tree.elements[2].secure, SecureState::Unknown);
+    assert_eq!(tree.elements[2].value, None);
+    assert_eq!(tree.elements[2].url, None);
+    assert_eq!(tree.elements[2].settable, None);
+    // confirmed notSecure -> full info returned
+    assert_eq!(tree.elements[3].secure, SecureState::NotSecure);
+    assert_eq!(tree.elements[3].value.as_deref(), Some("Read docs"));
+    assert_eq!(
+        tree.elements[3].url.as_deref(),
+        Some("https://example.com/docs")
+    );
+    assert_eq!(tree.elements[3].subrole.as_deref(), Some("AXTextLink"));
+    assert_eq!(tree.elements[3].actions, vec!["AXPress", "AXShowMenu"]);
+    assert_eq!(tree.elements[3].settable, Some(false));
+    assert_eq!(tree.elements[3].focused, Some(false));
+    assert_eq!(tree.elements[3].selected, Some(true));
+    drop(prov);
+    let _ = std::fs::remove_dir_all(&d);
+}

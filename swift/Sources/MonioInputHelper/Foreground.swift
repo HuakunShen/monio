@@ -14,6 +14,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import MonioAgentCursor
+import MonioAXPrivateWindow
 import MonioAXRead
 
 struct ForegroundRefusal: Error, Equatable {
@@ -175,7 +176,9 @@ final class ForegroundDriver {
 final class SystemForeground: ForegroundSystem {
   func activate(pid: pid_t, window: CGWindowID) {
     NSRunningApplication(processIdentifier: pid)?.activate()
-    if let w = axWindow(window) { AXUIElementPerformAction(w, kAXRaiseAction as CFString) }
+    if let w = axWindow(window, windowIDLookup: privateAXWindowID) {
+      AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+    }
   }
   func pointer() -> CGPoint? { CGEvent(source: nil)?.location }
   private func normalWindows() -> [[String: Any]] {

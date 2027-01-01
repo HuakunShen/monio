@@ -201,7 +201,7 @@ impl SyntheticInput {
         })?;
         let w = a.window_id.as_str();
         if let Some(e) = &a.element
-            && e.element.secure
+            && e.element.secure.is_protected()
             && matches!(a.op.as_str(), "type" | "set_value")
         {
             return Err(secure_field());
@@ -289,7 +289,7 @@ impl InputProvider for SyntheticInput {
         })?;
         let w = a.window_id.as_str();
         if let Some(e) = &a.element
-            && e.element.secure
+            && e.element.secure.is_protected()
             && matches!(a.op.as_str(), "type" | "set_value")
         {
             return Err(secure_field());

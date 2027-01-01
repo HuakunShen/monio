@@ -2270,6 +2270,8 @@ fn dispatch(
                     app: d.app,
                     geometry_revision: d.geometry_revision,
                     title: None,
+                    pid: d.pid,
+                    proc_start_time: d.proc_start_time,
                 })
                 .collect();
             Ok(json!({"targets": v}))
@@ -2660,6 +2662,9 @@ fn dispatch(
                         "frame": {"x": w.frame[0], "y": w.frame[1], "w": w.frame[2], "h": w.frame[3]},
                         "target": t.map(|t| t.0.clone()), "approved": ok,
                     });
+                    if let Some(st) = w.proc_start_time {
+                        o["procStartTime"] = json!(st);
+                    }
                     if ok {
                         o["title"] = json!(w.title);
                     }
@@ -2723,10 +2728,12 @@ fn dispatch(
                 .iter()
                 .enumerate()
                 .map(|(i, e)| {
-                    json!({"elementToken": format!("{sid}:{i}"), "index": i, "parent": par[i], "depth": e.depth,
-                        "role": e.role, "label": e.label, "value": e.value,
-                        "frame": {"x": e.frame[0], "y": e.frame[1], "w": e.frame[2], "h": e.frame[3]},
-                        "actionable": e.actionable, "secure": e.secure})
+                    let mut o = serde_json::Map::new();
+                    o.insert("elementToken".into(), json!(format!("{sid}:{i}")));
+                    o.insert("index".into(), json!(i));
+                    o.insert("parent".into(), json!(par[i]));
+                    insert_ui_element_fields(&mut o, e);
+                    Value::Object(o)
                 })
                 .collect();
             Ok(
@@ -2761,12 +2768,12 @@ fn dispatch(
                 .next("targets.pick"));
             }
             sh.hub.resolve(&s.id, &r)?; // window gone or replaced: staleTarget
-            Ok(
-                json!({"elementToken": tok, "index": i, "target": r.0, "depth": e.depth, "role": e.role,
-                "label": e.label, "value": e.value,
-                "frame": {"x": e.frame[0], "y": e.frame[1], "w": e.frame[2], "h": e.frame[3]},
-                "actionable": e.actionable}),
-            )
+            let mut o = serde_json::Map::new();
+            o.insert("elementToken".into(), json!(tok));
+            o.insert("index".into(), json!(i));
+            o.insert("target".into(), json!(r.0));
+            insert_ui_element_fields(&mut o, &e);
+            Ok(Value::Object(o))
         }
         #[cfg(feature = "input-control")]
         "input.act" => input_act(sh, session, &p),
@@ -4349,7 +4356,7 @@ impl crate::trajectory::TurnEnv for TrajEnv<'_> {
                 monio_native_core::trajectory::ElementInfo {
                     role: r.element.role,
                     label: r.element.label,
-                    secure: r.element.secure,
+                    secure: r.element.secure.is_protected(),
                 },
             ))
         }
@@ -4375,6 +4382,50 @@ impl crate::trajectory::TurnEnv for TrajEnv<'_> {
         }
         let (meta, bytes) = self.sh.hub.subscription(sub)?.latest()?;
         (meta.target.0 == target).then_some((meta.format, bytes))
+    }
+}
+
+#[cfg(feature = "ui-tree")]
+fn insert_ui_element_fields(
+    o: &mut serde_json::Map<String, Value>,
+    e: &monio_native_core::uitree::UiElement,
+) {
+    let protected = e.secure.is_protected();
+    o.insert("depth".into(), json!(e.depth));
+    o.insert("role".into(), json!(e.role));
+    o.insert("label".into(), json!(e.label));
+    o.insert(
+        "value".into(),
+        if protected {
+            Value::Null
+        } else {
+            json!(e.value)
+        },
+    );
+    o.insert(
+        "frame".into(),
+        json!({"x": e.frame[0], "y": e.frame[1], "w": e.frame[2], "h": e.frame[3]}),
+    );
+    o.insert("actionable".into(), json!(e.actionable));
+    o.insert("secure".into(), json!(protected));
+    o.insert("secureState".into(), json!(e.secure));
+    if let Some(sr) = &e.subrole {
+        o.insert("subrole".into(), json!(sr));
+    }
+    if !e.actions.is_empty() {
+        o.insert("actions".into(), json!(e.actions));
+    }
+    if !protected && let Some(settable) = e.settable {
+        o.insert("settable".into(), json!(settable));
+    }
+    if let Some(focused) = e.focused {
+        o.insert("focused".into(), json!(focused));
+    }
+    if let Some(selected) = e.selected {
+        o.insert("selected".into(), json!(selected));
+    }
+    if !protected && let Some(url) = &e.url {
+        o.insert("url".into(), json!(url));
     }
 }
 
@@ -4444,7 +4495,9 @@ fn input_act(
         .next("targets.pick"));
     }
     let d = sh.hub.resolve(&s.id, &target)?;
-    if element.as_ref().is_some_and(|e| e.element.secure)
+    if element
+        .as_ref()
+        .is_some_and(|e| e.element.secure.is_protected())
         && matches!(op.as_str(), "type" | "set_value")
     {
         return Err(secure_field());

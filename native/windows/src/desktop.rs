@@ -123,6 +123,7 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     out.push(WindowInfo {
         id: format!("{}", hwnd.0 as usize),
         pid: pid as i32,
+        proc_start_time: None,
         app,
         title,
         on_screen: true,

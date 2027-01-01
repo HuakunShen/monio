@@ -120,6 +120,8 @@ fn make_source(id: &str, inc: u64, app: &str, title: &str, geom: u64) -> SourceD
         title: title.into(),
         size: [320, 240],
         geometry_revision: geom,
+        pid: None,
+        proc_start_time: None,
     }
 }
 

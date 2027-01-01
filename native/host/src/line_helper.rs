@@ -238,6 +238,10 @@ mod window {
                     Some(WindowInfo {
                         id: w["id"].as_str()?.chars().take(32).collect(),
                         pid: w["pid"].as_i64()? as i32,
+                        proc_start_time: w["procStartTime"]
+                            .as_str()
+                            .filter(|x| !x.is_empty())
+                            .map(|x| x.chars().take(64).collect()),
                         app: s(w, "app", 128),
                         title: s(w, "title", 256),
                         on_screen: w["onScreen"].as_bool().unwrap_or(false),
@@ -353,7 +357,10 @@ pub use uitree::HelperUiTree;
 mod uitree {
     use super::LineHelper;
     use monio_native_core::error::RpcError;
-    use monio_native_core::uitree::{UiElement, UiLimits, UiTree, UiTreeProvider};
+    use monio_native_core::uitree::{
+        MAX_ACTION_LEN, MAX_ACTIONS, MAX_SUBROLE, SecureState, UiElement, UiLimits, UiTree,
+        UiTreeProvider,
+    };
     use serde_json::{Value, json};
     use std::path::Path;
     use std::time::Duration;
@@ -388,6 +395,21 @@ mod uitree {
                 .take(l.max_elements)
                 .map(|e| {
                     let f = |i: usize| e["frame"][i].as_f64().unwrap_or(0.0);
+                    let secure =
+                        SecureState::from_wire(e["secureState"].as_str(), e["secure"].as_bool());
+                    let actions: Vec<String> = e["actions"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .take(MAX_ACTIONS)
+                                .map(|a| a.chars().take(MAX_ACTION_LEN).collect())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let actionable =
+                        e["actionable"].as_bool().unwrap_or(false) || !actions.is_empty();
+                    let protected = secure.is_protected();
                     UiElement {
                         depth: e["depth"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
                         role: e["role"]
@@ -397,10 +419,23 @@ mod uitree {
                             .take(64)
                             .collect(),
                         label: s(e, "label"),
-                        value: s(e, "value"),
+                        value: if protected { None } else { s(e, "value") },
                         frame: [f(0), f(1), f(2), f(3)],
-                        actionable: e["actionable"].as_bool().unwrap_or(false),
-                        secure: e["secure"].as_bool().unwrap_or(false),
+                        actionable,
+                        secure,
+                        subrole: e["subrole"]
+                            .as_str()
+                            .filter(|x| !x.is_empty())
+                            .map(|x| x.chars().take(MAX_SUBROLE).collect()),
+                        actions,
+                        settable: if protected {
+                            None
+                        } else {
+                            e["settable"].as_bool()
+                        },
+                        focused: e["focused"].as_bool(),
+                        selected: e["selected"].as_bool(),
+                        url: if protected { None } else { s(e, "url") },
                     }
                 })
                 .collect();

@@ -63,9 +63,38 @@ public enum MonioHostClientError: Error, Equatable, CustomStringConvertible {
   }
 }
 
+public enum HostSecureState: String, Sendable, Equatable {
+  case secure
+  case notSecure
+  case unknown
+
+  /// Fail-closed: both `.secure` and `.unknown` protect element value/url and block input.
+  public var isProtected: Bool { self != .notSecure }
+}
+
 public struct HostTarget: Sendable, Equatable {
   public let target: String, kind: String, app: String, title: String?
   public let geometryRevision: Int
+  public let pid: Int32?
+  public let procStartTime: String?
+
+  public init(
+    target: String,
+    kind: String,
+    app: String,
+    title: String?,
+    geometryRevision: Int,
+    pid: Int32? = nil,
+    procStartTime: String? = nil
+  ) {
+    self.target = target
+    self.kind = kind
+    self.app = app
+    self.title = title
+    self.geometryRevision = geometryRevision
+    self.pid = pid
+    self.procStartTime = procStartTime
+  }
 }
 
 public struct HostObsPublication: Sendable, Equatable {
@@ -487,8 +516,19 @@ public final class MonioHostClient: @unchecked Sendable {
       throw MonioHostClientError.protocolViolation("bad targets")
     }
     return arr.map {
-      HostTarget(target: $0["target"] as? String ?? "", kind: $0["kind"] as? String ?? "", app: $0["app"] as? String ?? "",
-                 title: $0["title"] as? String, geometryRevision: ($0["geometryRevision"] as? NSNumber)?.intValue ?? 0)
+      let pidNum = ($0["pid"] as? NSNumber).flatMap {
+        CFGetTypeID($0) != CFBooleanGetTypeID() && $0.int64Value > 0 && $0.int64Value <= Int64(Int32.max)
+          ? Int32($0.int64Value) : nil
+      }
+      return HostTarget(
+        target: $0["target"] as? String ?? "",
+        kind: $0["kind"] as? String ?? "",
+        app: $0["app"] as? String ?? "",
+        title: $0["title"] as? String,
+        geometryRevision: ($0["geometryRevision"] as? NSNumber)?.intValue ?? 0,
+        pid: pidNum,
+        procStartTime: $0["procStartTime"] as? String
+      )
     }
   }
   public func pick(_ target: String) throws { try call("targets.pick", ["target": target]) }

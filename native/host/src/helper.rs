@@ -521,6 +521,8 @@ impl Provider for HelperProvider {
                         w["h"].as_u64().unwrap_or(0) as u32,
                     ],
                     geometry_revision: 0,
+                    pid: None,
+                    proc_start_time: None,
                 })
             })
             .collect();

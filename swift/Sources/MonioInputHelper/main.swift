@@ -21,6 +21,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import MonioAXPrivateWindow
 import MonioAXRead
 
 struct Refusal: Error {
@@ -97,7 +98,9 @@ func typeText(_ r: Route, _ s: String) {
 
 /// Re-walk the window to the snapshot's element and check it is still the same one (role and frame).
 func resolve(_ wid: CGWindowID, _ el: [String: Any]) throws -> AXUIElement {
-  guard let root = axWindow(wid) else { throw refuse("notFound", "window has no accessibility element") }
+  guard let root = axWindow(wid, windowIDLookup: privateAXWindowID) else {
+    throw refuse("notFound", "window has no accessibility element")
+  }
   guard let index = el["index"] as? Int, let maxDepth = el["maxDepth"] as? Int, let wantRole = el["role"] as? String,
     let wantFrame = el["frame"] as? [Double], wantFrame.count == 4
   else { throw refuse("badRequest", "bad element reference") }
@@ -134,7 +137,7 @@ func act(_ c: [String: Any]) throws -> [String: Any] {
   }
   let op = c["op"] as? String ?? ""
   let element = try (c["element"] as? [String: Any]).map { try resolve(wid, $0) }
-  if let e = element, ["type", "set_value"].contains(op), isSecure(e) {
+  if let e = element, ["type", "set_value"].contains(op), isSecure(e).isProtected {
     throw refuse("secureField", "secure text fields are never typed into or set")
   }
   let fgAllowed = c["foregroundAllowed"] as? Bool == true
@@ -162,7 +165,9 @@ func act(_ c: [String: Any]) throws -> [String: Any] {
   func route() throws -> Route {
     if fgAllowed {
       NSRunningApplication(processIdentifier: win.pid)?.activate()
-      if let w = axWindow(wid) { AXUIElementPerformAction(w, kAXRaiseAction as CFString) }
+      if let w = axWindow(wid, windowIDLookup: privateAXWindowID) {
+        AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+      }
       usleep(200_000)
       usedForeground = true
       return Route(pid: win.pid, wid: wid, foreground: true)
@@ -271,7 +276,7 @@ func act(_ c: [String: Any]) throws -> [String: Any] {
     }
     // No element: the app's focused element receives the text; refuse when that is a password field.
     if let f = attr(app, kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID(),
-      isSecure(f as! AXUIElement)
+      isSecure(f as! AXUIElement).isProtected
     {
       throw refuse("secureField", "the focused element is a secure text field")
     }
@@ -339,7 +344,7 @@ func foregroundMode(
     case "type":
       guard let s = c["text"] as? String else { throw refuse("badRequest", "type needs text") }
       if element == nil, let f = attr(AXUIElementCreateApplication(win.pid), kAXFocusedUIElementAttribute),
-        CFGetTypeID(f) == AXUIElementGetTypeID(), isSecure(f as! AXUIElement)
+        CFGetTypeID(f) == AXUIElementGetTypeID(), isSecure(f as! AXUIElement).isProtected
       {
         throw refuse("secureField", "the focused element is a secure text field")
       }

@@ -19,6 +19,10 @@ pub struct SourceDesc {
     pub title: String,
     pub size: [u32; 2],
     pub geometry_revision: u64,
+    /// Process id owning this window, when reported by the backend.
+    pub pid: Option<i32>,
+    /// Opaque OS process start-time token (e.g. macOS `sec.usec` from `proc_pidinfo`) to detect PID reuse.
+    pub proc_start_time: Option<String>,
 }
 
 pub struct RawFrame {
@@ -254,6 +258,8 @@ impl Hub {
             app: d.app.clone(),
             geometry_revision: d.geometry_revision,
             title: with_title.then(|| d.title.clone()),
+            pid: d.pid,
+            proc_start_time: d.proc_start_time.clone(),
         })
     }
 
@@ -538,6 +544,8 @@ impl SyntheticProvider {
             title: title.into(),
             size: [64, 48],
             geometry_revision: 1,
+            pid: None,
+            proc_start_time: None,
         });
     }
     pub fn close(&self, id: &str) {
@@ -559,6 +567,8 @@ impl SyntheticProvider {
             title,
             size: [64, 48],
             geometry_revision: 1,
+            pid: None,
+            proc_start_time: None,
         });
     }
     pub fn marker(&self, id: &str) -> String {

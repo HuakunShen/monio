@@ -4,6 +4,7 @@
 //! is `notFound` + reason `unknownElementToken` (no detail: another session's ids are never confirmed).
 //! Platform providers implement [`UiTreeProvider`]; [`SyntheticUiTree`] is SIMULATED.
 use crate::error::{ErrorCode, RpcError};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -11,11 +12,55 @@ pub const DEFAULT_MAX_DEPTH: u32 = 32;
 pub const MAX_MAX_DEPTH: u32 = 64;
 pub const DEFAULT_MAX_ELEMENTS: usize = 500;
 pub const MAX_MAX_ELEMENTS: usize = 2000;
-/// Longest label or value kept per element (characters).
+/// Longest label, value, or URL kept per element (characters).
 pub const MAX_TEXT: usize = 512;
+pub const MAX_SUBROLE: usize = 64;
+pub const MAX_ACTIONS: usize = 64;
+pub const MAX_ACTION_LEN: usize = 64;
 /// Live snapshots per session (one per window normally); the oldest beyond this is replaced.
 pub const MAX_LIVE_PER_SESSION: usize = 16;
 const MAX_REPLACED: usize = 1024;
+
+/// Three-state security classification of a UI element.
+/// Fail-closed invariant: both `Secure` and `Unknown` redact value/url/settable and refuse input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SecureState {
+    /// Positively confirmed password / secure text field.
+    Secure,
+    /// Positively confirmed non-secure element.
+    NotSecure,
+    /// Security status could not be determined (AX error or missing wire field): fail closed.
+    #[default]
+    Unknown,
+}
+
+impl SecureState {
+    /// True for both `Secure` and `Unknown` (fail-closed).
+    pub fn is_protected(self) -> bool {
+        !matches!(self, Self::NotSecure)
+    }
+
+    /// Parses wire fields fail-closed: missing, invalid, or conflicting flags never coerce to `NotSecure`.
+    pub fn from_wire(secure_state: Option<&str>, secure_bool: Option<bool>) -> Self {
+        let by_state = match secure_state {
+            Some("secure") => Some(Self::Secure),
+            Some("notSecure") => Some(Self::NotSecure),
+            Some("unknown") => Some(Self::Unknown),
+            Some(_) => return Self::Unknown,
+            None => None,
+        };
+        match (by_state, secure_bool) {
+            (Some(Self::Secure), _) => Self::Secure,
+            (Some(Self::Unknown), _) => Self::Unknown,
+            (Some(Self::NotSecure), Some(true)) => Self::Secure,
+            (Some(Self::NotSecure), _) => Self::NotSecure,
+            (None, Some(true)) => Self::Secure,
+            (None, Some(false)) => Self::NotSecure,
+            (None, None) => Self::Unknown,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiElement {
@@ -28,8 +73,20 @@ pub struct UiElement {
     pub frame: [f64; 4],
     /// The element offers at least one action (press, increment, ...).
     pub actionable: bool,
-    /// A secure text field (password): its value is never returned, typed into or set.
-    pub secure: bool,
+    /// Three-state security status: `Secure` and `Unknown` never expose value/url or accept text input.
+    pub secure: SecureState,
+    /// Optional AX subrole (e.g. `AXSearchField`, `AXCloseButton`).
+    pub subrole: Option<String>,
+    /// Available AX action names (e.g. `["AXPress", "AXShowMenu"]`).
+    pub actions: Vec<String>,
+    /// Whether `kAXValueAttribute` is settable (omitted when protected or unsupported).
+    pub settable: Option<bool>,
+    /// Per-element `kAXFocusedAttribute`, when reported.
+    pub focused: Option<bool>,
+    /// Per-element `kAXSelectedAttribute`, when reported.
+    pub selected: Option<bool>,
+    /// Element URL (`kAXURLAttribute`), when present and element is confirmed `NotSecure`.
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -84,11 +141,26 @@ pub fn enforce(mut t: UiTree, l: UiLimits) -> UiTree {
         }
     };
     for e in &mut t.elements {
-        if e.secure {
-            e.value = None; // a password field's value never leaves the host
+        if e.secure.is_protected() {
+            e.value = None; // secure or unknown-security value never leaves the host
+            e.url = None;
+            e.settable = None;
         }
         cap(&mut e.label);
         cap(&mut e.value);
+        cap(&mut e.url);
+        if let Some(sr) = &mut e.subrole
+            && sr.chars().count() > MAX_SUBROLE
+        {
+            *sr = sr.chars().take(MAX_SUBROLE).collect();
+        }
+        e.actions.truncate(MAX_ACTIONS);
+        for a in &mut e.actions {
+            if a.chars().count() > MAX_ACTION_LEN {
+                *a = a.chars().take(MAX_ACTION_LEN).collect();
+            }
+        }
+        e.actionable |= !e.actions.is_empty();
         e.role = e.role.chars().take(64).collect();
     }
     t
@@ -118,7 +190,13 @@ pub struct FixtureNode {
     pub value: Option<String>,
     pub frame: [f64; 4],
     pub actionable: bool,
-    pub secure: bool,
+    pub secure: SecureState,
+    pub subrole: Option<String>,
+    pub actions: Vec<String>,
+    pub settable: Option<bool>,
+    pub focused: Option<bool>,
+    pub selected: Option<bool>,
+    pub url: Option<String>,
     pub children: Vec<FixtureNode>,
 }
 
@@ -134,7 +212,19 @@ fn node(
         value: None,
         frame,
         actionable: matches!(role, "AXButton" | "AXTextField" | "AXRow"),
-        secure: false,
+        secure: SecureState::NotSecure,
+        subrole: None,
+        actions: match role {
+            "AXButton" => vec!["AXPress".into()],
+            _ => vec![],
+        },
+        settable: match role {
+            "AXTextField" => Some(true),
+            _ => None,
+        },
+        focused: None,
+        selected: None,
+        url: None,
         children,
     }
 }
@@ -156,6 +246,12 @@ pub fn flatten(root: &FixtureNode, l: UiLimits) -> UiTree {
             frame: n.frame,
             secure: n.secure,
             actionable: n.actionable,
+            subrole: n.subrole.clone(),
+            actions: n.actions.clone(),
+            settable: n.settable,
+            focused: n.focused,
+            selected: n.selected,
+            url: n.url.clone(),
         });
         if !n.children.is_empty() {
             if d >= l.max_depth {
@@ -193,7 +289,8 @@ impl SyntheticUiTree {
             [100.0, 260.0, 160.0, 22.0],
             vec![],
         );
-        password.secure = true;
+        password.secure = SecureState::Secure;
+        password.subrole = Some("AXSecureTextField".into());
         password.value = Some("hunter2".into()); // must never be returned
         let a = node(
             "AXWindow",
@@ -444,8 +541,85 @@ mod tests {
             value: None,
             frame: [0.0; 4],
             actionable: false,
-            secure: false,
+            secure: SecureState::NotSecure,
+            subrole: None,
+            actions: vec![],
+            settable: None,
+            focused: None,
+            selected: None,
+            url: None,
         }
+    }
+
+    #[test]
+    fn secure_state_fail_closed_parsing_and_redaction() {
+        assert_eq!(
+            SecureState::from_wire(Some("secure"), Some(false)),
+            SecureState::Secure
+        );
+        assert_eq!(
+            SecureState::from_wire(Some("unknown"), Some(false)),
+            SecureState::Unknown
+        );
+        assert_eq!(
+            SecureState::from_wire(Some("notSecure"), Some(true)),
+            SecureState::Secure
+        );
+        assert_eq!(
+            SecureState::from_wire(Some("garbage"), Some(false)),
+            SecureState::Unknown
+        );
+        assert_eq!(SecureState::from_wire(None, None), SecureState::Unknown);
+        assert_eq!(
+            SecureState::from_wire(None, Some(true)),
+            SecureState::Secure
+        );
+        assert_eq!(
+            SecureState::from_wire(None, Some(false)),
+            SecureState::NotSecure
+        );
+        assert_eq!(
+            SecureState::from_wire(Some("notSecure"), None),
+            SecureState::NotSecure
+        );
+        assert!(SecureState::Secure.is_protected());
+        assert!(SecureState::Unknown.is_protected());
+        assert!(!SecureState::NotSecure.is_protected());
+
+        let mut sec = el(0);
+        sec.secure = SecureState::Secure;
+        sec.value = Some("pw-secret".into());
+        sec.url = Some("https://secret.example/token".into());
+        sec.settable = Some(true);
+
+        let mut unk = el(0);
+        unk.secure = SecureState::Unknown;
+        unk.value = Some("maybe-secret".into());
+        unk.url = Some("https://unknown.example/token".into());
+        unk.settable = Some(true);
+
+        let mut ok = el(0);
+        ok.secure = SecureState::NotSecure;
+        ok.value = Some("hello".into());
+        ok.url = Some("https://example.com".into());
+        ok.settable = Some(true);
+
+        let out = enforce(
+            UiTree {
+                elements: vec![sec, unk, ok],
+                truncated: false,
+            },
+            UiLimits::clamp(None, None),
+        );
+        assert_eq!(out.elements[0].value, None);
+        assert_eq!(out.elements[0].url, None);
+        assert_eq!(out.elements[0].settable, None);
+        assert_eq!(out.elements[1].value, None);
+        assert_eq!(out.elements[1].url, None);
+        assert_eq!(out.elements[1].settable, None);
+        assert_eq!(out.elements[2].value.as_deref(), Some("hello"));
+        assert_eq!(out.elements[2].url.as_deref(), Some("https://example.com"));
+        assert_eq!(out.elements[2].settable, Some(true));
     }
 
     #[test]

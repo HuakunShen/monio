@@ -82,7 +82,24 @@ function parseVersion(s: string): { major: number; minor: number } | null {
   return m ? { major: Number(m[1]), minor: Number(m[2]) } : null;
 }
 
-export interface TargetInfo { target: string; kind: string; app: string; geometryRevision: number; title: string | null }
+/** Three-state security classification for a UI element (fail-closed: `secure` and `unknown` both redact value/url and refuse input). */
+export type SecureState = "secure" | "notSecure" | "unknown";
+export interface TargetInfo {
+  target: string; kind: string; app: string; geometryRevision: number; title: string | null;
+  pid?: number; procStartTime?: string;
+}
+export interface WindowInfo {
+  windowId: string; pid: number; procStartTime?: string; app: string; onScreen: boolean;
+  frame: { x: number; y: number; w: number; h: number };
+  target: string | null; approved: boolean; title?: string;
+}
+export interface UiElementInfo {
+  elementToken: string; index: number; parent?: number | null; target?: string; depth: number;
+  role: string; label: string | null; value: string | null;
+  frame: { x: number; y: number; w: number; h: number };
+  actionable: boolean; secure: boolean; secureState: SecureState;
+  subrole?: string; actions?: string[]; settable?: boolean; focused?: boolean; selected?: boolean; url?: string;
+}
 export interface BatchStep { method: string; params?: Record<string, unknown> }
 export interface BatchOptions { stopOnError?: boolean; maxSteps?: number; signal?: AbortSignal }
 export type BatchStepResult = { ok: true; result: unknown } | { ok: false; error: MonioError };

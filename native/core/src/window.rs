@@ -14,6 +14,8 @@ pub struct WindowInfo {
     /// Native window id as a string (macOS CGWindowID; the same id the capture provider uses for that window).
     pub id: String,
     pub pid: i32,
+    /// Opaque OS process start-time token (e.g. macOS `sec.usec` from `proc_pidinfo`) to detect PID reuse.
+    pub proc_start_time: Option<String>,
     pub app: String,
     /// Provider-side title; the host strips it unless the window is approved for the session.
     pub title: String,
@@ -37,9 +39,10 @@ pub struct SyntheticWindows {
 
 impl SyntheticWindows {
     pub fn lab() -> Self {
-        let w = |id: &str, pid, app: &str, title: &str, on: bool, x: f64| WindowInfo {
+        let w = |id: &str, pid: i32, app: &str, title: &str, on: bool, x: f64| WindowInfo {
             id: id.into(),
             pid,
+            proc_start_time: Some(format!("1700000000.{pid:06}")),
             app: app.into(),
             title: title.into(),
             on_screen: on,

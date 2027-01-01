@@ -3,6 +3,7 @@
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import MonioAXPrivateWindow
 import MonioAXRead
 @preconcurrency import ScreenCaptureKit
 
@@ -86,7 +87,7 @@ final class SCKWindowScroller: WindowScrollBackend {
   }
 
   private func stepVerticalAXScrollBar(windowId: CGWindowID, winHeight: CGFloat, deltaY: Int) -> Bool {
-    guard let root = axWindow(windowId) else { return false }
+    guard let root = axWindow(windowId, windowIDLookup: privateAXWindowID) else { return false }
     var bestBar: AXUIElement?
     var bestHeight = 0.0
     walk(root, maxDepth: 24, deadline: Date().addingTimeInterval(2)) { el, _, _ in

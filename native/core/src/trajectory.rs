@@ -435,6 +435,21 @@ pub fn redact_params(method: &str, p: &Value, secure: bool) -> Value {
     Value::Object(o)
 }
 
+fn is_element_protected(e: &Value) -> bool {
+    let by_state = match e.get("secureState").and_then(Value::as_str) {
+        Some("secure") => Some(true),
+        Some("notSecure") => Some(false),
+        Some(_) => return true,
+        None => None,
+    };
+    let by_bool = e.get("secure").and_then(Value::as_bool);
+    match (by_state, by_bool) {
+        (Some(true), _) | (_, Some(true)) => true,
+        (Some(false), _) | (None, Some(false)) => false,
+        (None, None) => true,
+    }
+}
+
 fn redact_element(e: &Value) -> Value {
     let mut o = Map::new();
     copy(
@@ -446,14 +461,22 @@ fn redact_element(e: &Value) -> Value {
             "parent",
             "depth",
             "role",
+            "subrole",
             "label",
             "frame",
             "actionable",
+            "actions",
+            "settable",
+            "focused",
+            "selected",
             "secure",
+            "secureState",
         ],
     );
-    let secure = e.get("secure").and_then(Value::as_bool) == Some(true);
-    if !secure && let Some(n) = e.get("value").and_then(char_len) {
+    let protected = is_element_protected(e);
+    if protected {
+        o.remove("settable");
+    } else if let Some(n) = e.get("value").and_then(char_len) {
         o.insert("valueLength".into(), json!(n));
     }
     Value::Object(o)
@@ -869,16 +892,32 @@ mod tests {
     #[test]
     fn trees_and_elements_never_carry_values_or_titles() {
         let snap = json!({"snapshot":"s1","target":"t","windowId":"A","app":"App","title":"Secret Title",
-            "elements":[{"elementToken":"s1:0","role":"AXTextField","label":"Name","value":"MARKER-1","secure":false},
-                        {"elementToken":"s1:1","role":"AXTextField","label":"Password","value":"hunter2","secure":true}]});
+            "elements":[{"elementToken":"s1:0","role":"AXTextField","label":"Name","value":"MARKER-1","secure":false,"secureState":"notSecure"},
+                        {"elementToken":"s1:1","role":"AXTextField","label":"Password","value":"hunter2","secure":true,"secureState":"secure"},
+                        {"elementToken":"s1:2","role":"AXTextField","label":"UnknownSec","value":"MAYBE","url":"https://secret.example/tok","settable":true,"secure":false,"secureState":"unknown"},
+                        {"elementToken":"s1:3","role":"AXTextField","label":"MissingSec","value":"LEGACY","url":"https://secret.example/leg","settable":true}]});
         let (sum, tree) = redact_result("ui.snapshot", &snap, true);
         let all = format!("{sum}{}", tree.clone().unwrap());
         assert!(
-            !all.contains("MARKER-1") && !all.contains("hunter2") && !all.contains("Secret Title"),
+            !all.contains("MARKER-1")
+                && !all.contains("hunter2")
+                && !all.contains("MAYBE")
+                && !all.contains("LEGACY")
+                && !all.contains("secret.example")
+                && !all.contains("Secret Title"),
             "{all}"
         );
-        assert_eq!(tree.unwrap()["elements"][0]["valueLength"], 8);
-        assert_eq!(sum["elementCount"], 2);
+        let t_els = tree.unwrap()["elements"].as_array().unwrap().clone();
+        assert_eq!(t_els[0]["valueLength"], 8);
+        assert!(t_els[1].get("valueLength").is_none());
+        assert!(t_els[2].get("valueLength").is_none());
+        assert!(t_els[2].get("url").is_none());
+        assert!(t_els[2].get("settable").is_none());
+        assert_eq!(t_els[2]["secureState"], "unknown");
+        assert!(t_els[3].get("valueLength").is_none());
+        assert!(t_els[3].get("url").is_none());
+        assert!(t_els[3].get("settable").is_none());
+        assert_eq!(sum["elementCount"], 4);
         let (_, none) = redact_result("ui.snapshot", &snap, false);
         assert!(none.is_none());
         let wl = json!({"windows":[{"windowId":"A","app":"X","title":"T-SECRET","approved":true}]});
