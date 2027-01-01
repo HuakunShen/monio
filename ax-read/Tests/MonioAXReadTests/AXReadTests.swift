@@ -697,6 +697,68 @@ final class AXReadTests: XCTestCase {
     )
   }
 
+  // MARK: - P2-2 regression: CFBoolean / NSNumber on role or subrole must fail closed
+
+  func testNonStringRoleOrSubroleFailsClosedInLiveAndTraversal() throws {
+    let clock = FakeClock()
+    let deadline = deadlineFromNow(seconds: 1.0, clock: clock.clock)
+
+    let cases: [(String, AXRawResult, AXRawResult)] = [
+      ("boolTrueRole", .success(kCFBooleanTrue), .attributeAbsent),
+      ("boolFalseRole", .success(kCFBooleanFalse), .attributeAbsent),
+      ("boolTrueSubrole", .success("AXTextField" as CFString), .success(kCFBooleanTrue)),
+      ("boolFalseSubrole", .success("AXTextField" as CFString), .success(kCFBooleanFalse)),
+      ("numRole", .success(NSNumber(value: 123)), .attributeAbsent),
+      ("numSubrole", .success("AXTextField" as CFString), .success(NSNumber(value: 0))),
+    ]
+
+    for (id, roleVal, subroleVal) in cases {
+      let node = FakeAXBackend.Node(
+        id: id,
+        attrs: [
+          kAXRoleAttribute: roleVal,
+          kAXSubroleAttribute: subroleVal,
+          kAXValueAttribute: .success("NEVER-LEAK" as CFString),
+          kAXFocusedAttribute: .success(kCFBooleanTrue),
+          kAXSelectedAttribute: .success(kCFBooleanTrue),
+        ]
+      )
+
+      // Live read must return .unknown(.readFailed) and make ZERO value/focused/selected queries.
+      let bLive = FakeAXBackend()
+      let live = readElementLiveWithBackend(node, fields: .all, deadlineNs: deadline, clock: clock.clock, backend: bLive)
+      XCTAssertEqual(live.secure, .unknown, "\(id) live secure")
+      XCTAssertEqual(live.secureUnknownReason, .readFailed, "\(id) live reason")
+      XCTAssertNil(live.valueState, "\(id) live valueState")
+      XCTAssertNil(live.focusedState, "\(id) live focusedState")
+      XCTAssertNil(live.selectedState, "\(id) live selectedState")
+      XCTAssertEqual(
+        bLive.calls.map(\.kind),
+        ["attr:\(kAXRoleAttribute)", "attr:\(kAXSubroleAttribute)"],
+        "\(id) must query only role and subrole"
+      )
+
+      // Traversal with includeValues: true must classify .unknown(.readFailed) and NEVER query value.
+      let bTrav = FakeAXBackend()
+      let root = FakeAXBackend.Node(
+        id: "root",
+        attrs: [kAXRoleAttribute: .success("AXWindow" as CFString)],
+        childNodes: [node]
+      )
+      let snap = try snapshotElementWithBackend(
+        root,
+        limits: AXReadLimits(maxDepth: nil, maxElements: 10, maxTextLength: 64, timeoutSeconds: 1.0, traversalOrder: .breadthFirst, includeValues: true),
+        backend: bTrav,
+        clock: clock.clock
+      )
+      XCTAssertEqual(snap.elements[1].secureState, .unknown, "\(id) traversal secureState")
+      XCTAssertEqual(snap.elements[1].secureUnknownReason, .readFailed, "\(id) traversal reason")
+      XCTAssertNil(snap.elements[1].valueState, "\(id) traversal valueState")
+      let valueQueries = bTrav.calls.filter { $0.node == id && $0.kind == "attr:\(kAXValueAttribute)" }
+      XCTAssertTrue(valueQueries.isEmpty, "\(id) must never query kAXValueAttribute during traversal")
+    }
+  }
+
   // MARK: - (g) Static check: zero _AXUIElementGetWindow references in ax-read/
 
   func testMonioAXReadHasZeroPrivateWindowIDReferences() throws {

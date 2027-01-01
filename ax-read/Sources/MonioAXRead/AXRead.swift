@@ -245,6 +245,24 @@ public struct SystemAXBackend: AXElementReadable, Sendable {
 
 // MARK: - Decoding Helpers
 
+/// Strict string-only decoder for security-critical identifiers (`kAXRoleAttribute`, `kAXSubroleAttribute`).
+/// Rejects `CFBoolean`, `NSNumber`, and any non-`String` value as `.readFailed(illegalArgument)` so a
+/// malformed role/subrole can never stringify into a fake non-secure role (P2-2).
+private func decodeStringAttr(_ raw: AXRawResult, maxLength: Int) -> AXTextResult {
+  switch raw {
+  case .attributeAbsent:
+    return .attributeAbsent
+  case .readFailed(let code):
+    return .readFailed(code)
+  case .success(let v):
+    guard let s = v as? String else {
+      return .readFailed(v == nil ? AXError.failure.rawValue : AXError.illegalArgument.rawValue)
+    }
+    if maxLength <= 0 { return .value("") }
+    return .value(String(s.prefix(maxLength)))
+  }
+}
+
 private func decodeText(_ raw: AXRawResult, maxLength: Int) -> AXTextResult {
   switch raw {
   case .attributeAbsent:
@@ -415,11 +433,12 @@ public func frameResult(_ e: AXUIElement) -> AXReadResult<[Double]> {
 }
 
 public func role(_ e: AXUIElement) -> String {
-  text(attr(e, kAXRoleAttribute), maxLength: maxRoleLength) ?? "AXUnknown"
+  guard let s = attr(e, kAXRoleAttribute) as? String, !s.isEmpty else { return "AXUnknown" }
+  return String(s.prefix(maxRoleLength))
 }
 
 public func subrole(_ e: AXUIElement) -> String? {
-  guard let s = text(attr(e, kAXSubroleAttribute)) else { return nil }
+  guard let s = attr(e, kAXSubroleAttribute) as? String, !s.isEmpty else { return nil }
   return String(s.prefix(maxSubroleLength))
 }
 
@@ -449,16 +468,12 @@ public func classifySecureDetail(role: AXTextResult, subrole: AXTextResult) -> S
   guard case .value(let r) = role, !r.isEmpty, r != "AXUnknown" else {
     return SecureClassification(state: .unknown, unknownReason: .ambiguousRoleOrSubrole)
   }
-  switch subrole {
-  case .value(let s):
+  if case .value(let s) = subrole {
     return s.isEmpty
       ? SecureClassification(state: .unknown, unknownReason: .ambiguousRoleOrSubrole)
       : SecureClassification(state: .notSecure)
-  case .attributeAbsent:
-    return SecureClassification(state: .notSecure)
-  case .readFailed:
-    return SecureClassification(state: .unknown, unknownReason: .readFailed)
   }
+  return SecureClassification(state: .notSecure)
 }
 
 /// Pure 3-state fail-closed classifier for `isSecure` (returns `.secure`, `.notSecure`, or `.unknown`).
@@ -470,8 +485,8 @@ public func classifySecure(role: AXTextResult, subrole: AXTextResult) -> SecureS
 public func isSecure(_ e: AXUIElement) -> SecureState {
   let b = SystemAXBackend()
   return classifySecure(
-    role: decodeText(b.copyAttribute(e, name: kAXRoleAttribute), maxLength: maxRoleLength),
-    subrole: decodeText(b.copyAttribute(e, name: kAXSubroleAttribute), maxLength: maxSubroleLength)
+    role: decodeStringAttr(b.copyAttribute(e, name: kAXRoleAttribute), maxLength: maxRoleLength),
+    subrole: decodeStringAttr(b.copyAttribute(e, name: kAXSubroleAttribute), maxLength: maxSubroleLength)
   )
 }
 
@@ -802,11 +817,11 @@ public func readElementLiveWithBackend<B: AXElementReadable>(
   backend: B
 ) -> AXLiveElementState {
   let cap = max(maxTextLength, 1)
-  let roleRes = decodeText(
+  let roleRes = decodeStringAttr(
     timedCopyAttribute(element, name: kAXRoleAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend),
     maxLength: maxRoleLength
   )
-  let subroleRes = decodeText(
+  let subroleRes = decodeStringAttr(
     timedCopyAttribute(element, name: kAXSubroleAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend),
     maxLength: maxSubroleLength
   )
@@ -905,11 +920,11 @@ private func readNodeWithChildren<B: AXElementReadable>(
   backend: B
 ) -> (node: AXNodeRecordGeneric<B.Handle>, children: [B.Handle]) where B.Handle: AnyObject {
   let cap = max(maxTextLength, 1)
-  let roleRes = decodeText(
+  let roleRes = decodeStringAttr(
     timedCopyAttribute(e, name: kAXRoleAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend),
     maxLength: maxRoleLength
   )
-  let subroleRes = decodeText(
+  let subroleRes = decodeStringAttr(
     timedCopyAttribute(e, name: kAXSubroleAttribute, deadlineNs: deadlineNs, clock: clock, backend: backend),
     maxLength: maxSubroleLength
   )
