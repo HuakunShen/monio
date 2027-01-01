@@ -21,9 +21,26 @@ func snapshot(_ wid: CGWindowID, maxDepth: Int, maxElements: Int) -> [String: An
     return ["error": "notFound", "msg": "window has no accessibility element"]
   }
   var out: [[String: Any]] = []
-  let r = walk(root, maxDepth: maxDepth, deadline: Date().addingTimeInterval(budget)) { e, d, idx in
+  let r = walk(root, maxDepth: maxDepth, deadline: Date().addingTimeInterval(budget)) { e, d, _ in
     if out.count >= maxElements { return false }
-    out.append(readElement(e, depth: d, index: idx).toDictionary())
+    let acts = actionNames(e)
+    let live = readElementLive(e)
+    let protected = live.secure.isProtected
+    var el: [String: Any] = [
+      "depth": d,
+      "role": role(e),
+      "frame": frameResult(e).value ?? [0.0, 0.0, 0.0, 0.0],
+      "actionable": !acts.isEmpty,
+      "secure": protected,
+      "secureState": live.secure.rawValue,
+    ]
+    if let l = text(attr(e, kAXTitleAttribute)) ?? text(attr(e, kAXDescriptionAttribute)) { el["label"] = l }
+    if let sr = subrole(e) { el["subrole"] = sr }
+    if !acts.isEmpty { el["actions"] = acts }
+    if let f = live.focused { el["focused"] = f }
+    if let sel = live.selected { el["selected"] = sel }
+    if !protected, let v = live.value, !v.isEmpty { el["value"] = v }
+    out.append(el)
     return true
   }
   return ["elements": out, "truncated": r.truncated || r.stopped]

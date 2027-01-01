@@ -40,8 +40,6 @@ let package = Package(
     .executable(name: "monio-consent-probe", targets: ["MonioConsentProbe"]),
     .executable(name: "monio-fixture-window", targets: ["MonioFixtureWindow"]),
     .executable(name: "monio-capture-helper", targets: ["MonioCaptureHelper"]),
-    // Read-only Accessibility tree library (zero private SPI by default; `_AXUIElementGetWindow` gated behind `MONIO_AX_PRIVATE_GET_WINDOW`).
-    .library(name: "MonioAXRead", targets: ["MonioAXRead"]),
     // Desktop-control group providers for monio-host, one product per group so a build without the group lacks
     // its OS symbols: `window` (CGWindowList) and `ui-tree` (AX).
     .executable(name: "monio-window-helper", targets: ["MonioWindowHelper"]),
@@ -89,6 +87,10 @@ let package = Package(
     // Headless editing and export of a recording for scripts and agents: a CLI and a stdio MCP server over the editor.
     .executable(name: "monio-render", targets: ["MonioRender"]),
   ],
+  dependencies: [
+    // Standalone AX reader package (`ax-read/` leaf name avoids conflicting with local `swift/` packages).
+    .package(path: "../ax-read"),
+  ],
   targets: [
     .target(name: "MonioInput"),
     .executableTarget(name: "MonioCaptureDemo", dependencies: ["MonioInput"]),
@@ -117,11 +119,9 @@ let package = Package(
     .executableTarget(name: "MonioWindowHelper"),
     .executableTarget(name: "MonioWindowManageHelper", swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioWindowManageHelperTests", dependencies: ["MonioWindowManageHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
-    .target(name: "MonioAXRead"),
     .target(name: "MonioAXPrivateWindow"),
-    .testTarget(name: "MonioAXReadTests", dependencies: ["MonioAXRead"]),
-    .executableTarget(name: "MonioUITree", dependencies: ["MonioAXRead", "MonioAXPrivateWindow"]),
-    .executableTarget(name: "MonioInputHelper", dependencies: ["MonioAXRead", "MonioAXPrivateWindow", "MonioAgentCursor"]),
+    .executableTarget(name: "MonioUITree", dependencies: [.product(name: "MonioAXRead", package: "ax-read"), "MonioAXPrivateWindow"]),
+    .executableTarget(name: "MonioInputHelper", dependencies: [.product(name: "MonioAXRead", package: "ax-read"), "MonioAXPrivateWindow", "MonioAgentCursor"]),
     .testTarget(name: "MonioInputHelperTests", dependencies: ["MonioInputHelper", "MonioAgentCursor"]),
     .executableTarget(name: "MonioDisplayHelper", exclude: ["README.md"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioDisplayHelperTests", dependencies: ["MonioDisplayHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
@@ -131,7 +131,7 @@ let package = Package(
     .testTarget(name: "MonioEncodeHelperTests", dependencies: ["MonioEncodeHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .executableTarget(name: "MonioCursorHelper", dependencies: ["MonioAgentCursor"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioCursorHelperTests", dependencies: ["MonioCursorHelper", "MonioAgentCursor"], swiftSettings: [.swiftLanguageMode(.v5)]),
-    .executableTarget(name: "MonioScrollHelper", dependencies: ["MonioAXRead", "MonioAXPrivateWindow"], swiftSettings: [.swiftLanguageMode(.v5)]),
+    .executableTarget(name: "MonioScrollHelper", dependencies: [.product(name: "MonioAXRead", package: "ax-read"), "MonioAXPrivateWindow"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioScrollHelperTests", dependencies: ["MonioScrollHelper"], swiftSettings: [.swiftLanguageMode(.v5)]),
     .testTarget(name: "MonioInputTests", dependencies: ["MonioInput"]),
     .testTarget(name: "MonioHostClientTests", dependencies: ["MonioHostClient", "MonioHostSource", "MonioMediaCore"]),

@@ -92,7 +92,7 @@ final class SCKWindowScroller: WindowScrollBackend {
     var bestHeight = 0.0
     walk(root, maxDepth: 24, deadline: Date().addingTimeInterval(2)) { el, _, _ in
       guard role(el) == "AXScrollBar" else { return true }
-      let f = frame(el)
+      guard let f = frameResult(el).value, f.count == 4 else { return true }
       guard f[3] > f[2], f[3] > bestHeight else { return true }
       var settable: DarwinBoolean = false
       guard AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success,

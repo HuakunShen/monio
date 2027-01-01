@@ -110,7 +110,8 @@ func resolve(_ wid: CGWindowID, _ el: [String: Any]) throws -> AXUIElement {
     return true
   }
   guard let e = found, role(e) == wantRole,
-    zip(frame(e), wantFrame).allSatisfy({ abs($0 - $1) < 2 })
+    let curFrame = frameResult(e).value,
+    zip(curFrame, wantFrame).allSatisfy({ abs($0 - $1) < 2 })
   else { throw refuse("stale", "the element changed since the snapshot; take a new ui.snapshot") }
   return e
 }
@@ -123,7 +124,7 @@ func actions(_ e: AXUIElement) -> [String] {
 func value(_ e: AXUIElement) -> String? { attr(e, kAXValueAttribute) as? String }
 
 func centre(_ e: AXUIElement) -> CGPoint {
-  let f = frame(e)
+  guard let f = frameResult(e).value, f.count == 4 else { return .zero }
   return CGPoint(x: f[0] + f[2] / 2, y: f[1] + f[3] / 2)
 }
 
